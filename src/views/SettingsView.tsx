@@ -1,0 +1,502 @@
+import React, { useEffect, useState } from "react";
+import { CheckCircle2, Download, Monitor, Plus, RefreshCw, Save, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { api, isTauriEnv } from "../api/tauri";
+import type { useAppUpdate } from "../hooks/useAppUpdate";
+import type {
+  AppConfig,
+  AudioDeviceInfo,
+  DisplayInfo,
+  DownloadProgress,
+  MediaServerKind,
+  NetworkShareKind,
+  ToolStatus,
+} from "../types";
+
+interface SettingsViewProps {
+  appUpdate: ReturnType<typeof useAppUpdate>;
+  focusIndex: number;
+  config: AppConfig;
+  onFocus: (idx: number) => void;
+  onSaveConfig: (cfg: AppConfig) => Promise<void>;
+  onNotify: (msg: string) => void;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  appUpdate,
+  focusIndex,
+  config,
+  onFocus,
+  onSaveConfig,
+  onNotify,
+}) => {
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+  const [tools, setTools] = useState<ToolStatus[]>([]);
+  const [downloading, setDownloading] = useState<Record<string, DownloadProgress>>({});
+  const [manualPaths, setManualPaths] = useState<Record<string, string>>({});
+
+  // Media server form
+  const [srvKind, setSrvKind] = useState<MediaServerKind>("jellyfin");
+  const [srvName, setSrvName] = useState("");
+  const [srvUrl, setSrvUrl] = useState("");
+  const [srvKey, setSrvKey] = useState("");
+  const [srvUser, setSrvUser] = useState("");
+
+  // Network share form
+  const [shKind, setShKind] = useState<NetworkShareKind>("smb");
+  const [shName, setShName] = useState("");
+  const [shPath, setShPath] = useState("");
+  const [shUser, setShUser] = useState("");
+  const [shPass, setShPass] = useState("");
+
+  const refreshSystem = async () => {
+    const [d, a, t] = await Promise.all([
+      api.getDisplays(),
+      api.getAudioDevices(),
+      api.detectTools(),
+    ]);
+    setDisplays(d);
+    setAudioDevices(a);
+    setTools(t);
+    const mp: Record<string, string> = {};
+    for (const item of t) {
+      mp[item.id] = item.path || "";
+    }
+    setManualPaths(mp);
+  };
+
+  useEffect(() => {
+    refreshSystem();
+    let unlisten: (() => void) | undefined;
+    if (isTauriEnv()) {
+      listen<DownloadProgress>("tool:download-progress", (e) => {
+        setDownloading((prev) => ({ ...prev, [e.payload.tool]: e.payload }));
+      }).then((fn) => {
+        unlisten = fn;
+      });
+    }
+    return () => unlisten?.();
+  }, []);
+
+  const handleDownloadTool = async (toolId: string) => {
+    try {
+      onNotify(`正在从 GitHub 下载 ${toolId} 便携版...`);
+      await api.downloadTool(toolId);
+      await refreshSystem();
+      onNotify(`${toolId} 下载并配置完成`);
+    } catch (e) {
+      onNotify(`下载失败: ${String(e)}`);
+    }
+  };
+
+  const handleSaveToolPath = async (toolId: string) => {
+    const pathVal = manualPaths[toolId]?.trim() || null;
+    const nextTools = { ...config.tools };
+    if (toolId === "moonlight") nextTools.moonlight_path = pathVal;
+    if (toolId === "mpv") nextTools.mpv_path = pathVal;
+    if (toolId === "wiliwili") nextTools.wiliwili_path = pathVal;
+    await onSaveConfig({ ...config, tools: nextTools });
+    await refreshSystem();
+    onNotify(`已保存 ${toolId} 路径`);
+  };
+
+  const handleAddServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!srvName.trim() || !srvUrl.trim()) return;
+    await onSaveConfig({
+      ...config,
+      media_servers: [
+        ...config.media_servers,
+        {
+          id: `srv_${Date.now()}`,
+          kind: srvKind,
+          name: srvName.trim(),
+          url: srvUrl.trim(),
+          api_key: srvKey.trim(),
+          user_id: srvUser.trim() || null,
+        },
+      ],
+    });
+    setSrvName("");
+    setSrvUrl("");
+    setSrvKey("");
+    setSrvUser("");
+    onNotify("已添加媒体服务器");
+  };
+
+  const handleAddShare = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shName.trim() || !shPath.trim()) return;
+    await onSaveConfig({
+      ...config,
+      network_shares: [
+        ...config.network_shares,
+        {
+          id: `sh_${Date.now()}`,
+          kind: shKind,
+          name: shName.trim(),
+          path: shPath.trim(),
+          username: shUser.trim() || null,
+          password: shPass.trim() || null,
+        },
+      ],
+    });
+    setShName("");
+    setShPath("");
+    setShUser("");
+    setShPass("");
+    onNotify("已添加网络共享目录");
+  };
+
+  let idx = 0;
+  const updateIndex = appUpdate.enabled ? idx++ : -1;
+
+  return (
+    <div style={{ maxWidth: 1080 }}>
+      <h2 style={{ margin: "0 0 20px", fontSize: 28 }}>系统设置</h2>
+      {appUpdate.enabled && (
+        <div className="tv-panel">
+          <button
+            data-tv-idx={updateIndex}
+            className={`tv-btn ${focusIndex === updateIndex ? "focused" : ""}`}
+            onMouseEnter={() => onFocus(updateIndex)}
+            disabled={appUpdate.busy}
+            onClick={appUpdate.run}
+          >
+            <Download size={16} /> {appUpdate.label}
+          </button>
+        </div>
+      )}
+
+      {/* Display & Audio */}
+      <div className="tv-panel">
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
+            <Monitor size={22} color="#60a5fa" /> 电视显示与音频自动切换
+          </div>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button
+              data-tv-idx={idx++}
+              className={`tv-btn ${focusIndex === idx - 1 ? "focused" : ""}`}
+              onMouseEnter={() => onFocus(idx - 1)}
+              onClick={refreshSystem}
+            >
+              <RefreshCw size={16} /> 刷新设备
+            </button>
+            <button
+              data-tv-idx={idx++}
+              className={`tv-btn primary ${focusIndex === idx - 1 ? "focused" : ""}`}
+              onMouseEnter={() => onFocus(idx - 1)}
+              onClick={() =>
+                api
+                  .switchToTvEnvironment(
+                    config.display_settings.tv_monitor_name,
+                    config.display_settings.tv_audio_device_id
+                  )
+                  .then(() => onNotify("已切换到电视显示与音频"))
+                  .catch((e) => onNotify(`切换失败: ${String(e)}`))
+              }
+            >
+              立即测试切换
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18 }}>
+          <div>
+            <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>目标电视显示器</div>
+            <select
+              className="tv-select"
+              value={config.display_settings.tv_monitor_name || ""}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  display_settings: {
+                    ...config.display_settings,
+                    tv_monitor_name: e.target.value || null,
+                  },
+                })
+              }
+            >
+              <option value="">不自动切换（使用当前主显示器）</option>
+              {displays.map((d) => (
+                <option key={d.name} value={d.name}>
+                  {d.friendly_name} ({d.width}x{d.height}) {d.is_primary ? "[当前主屏]" : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>
+              <Volume2 size={14} style={{ verticalAlign: "middle", marginRight: 4 }} />
+              目标电视音频输出设备
+            </div>
+            <select
+              className="tv-select"
+              value={config.display_settings.tv_audio_device_id || ""}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  display_settings: {
+                    ...config.display_settings,
+                    tv_audio_device_id: e.target.value || null,
+                  },
+                })
+              }
+            >
+              <option value="">不自动切换（使用系统默认音频）</option>
+              {audioDevices.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} {a.is_default ? "[当前默认]" : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 28, marginTop: 16, flexWrap: "wrap" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={config.display_settings.auto_switch_on_launch}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  display_settings: {
+                    ...config.display_settings,
+                    auto_switch_on_launch: e.target.checked,
+                  },
+                })
+              }
+            />
+            启动软件时自动切换到电视屏幕与音频
+          </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={config.display_settings.restore_on_exit}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  display_settings: {
+                    ...config.display_settings,
+                    restore_on_exit: e.target.checked,
+                  },
+                })
+              }
+            />
+            退出软件时自动恢复原有桌面显示器与音频
+          </label>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={config.ui_sounds}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  ui_sounds: e.target.checked,
+                })
+              }
+            />
+            启用主机界面交互音效
+          </label>
+        </div>
+      </div>
+
+      {/* Streaming Quality */}
+      <div className="tv-panel">
+        <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700, marginBottom: 14 }}>
+          <Wifi size={22} color="#60a5fa" /> Moonlight 串流画质预设
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16 }}>
+          <div>
+            <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>分辨率</div>
+            <select
+              className="tv-select"
+              value={config.streaming_quality.resolution}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  streaming_quality: { ...config.streaming_quality, resolution: e.target.value },
+                })
+              }
+            >
+              <option value="1920x1080">1080p (1920x1080)</option>
+              <option value="2560x1440">1440p (2560x1440)</option>
+              <option value="3840x2160">4K (3840x2160)</option>
+            </select>
+          </div>
+          <div>
+            <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>帧率 (FPS)</div>
+            <select
+              className="tv-select"
+              value={config.streaming_quality.fps}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  streaming_quality: { ...config.streaming_quality, fps: Number(e.target.value) },
+                })
+              }
+            >
+              <option value={60}>60 FPS</option>
+              <option value={120}>120 FPS</option>
+            </select>
+          </div>
+          <div>
+            <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>码率</div>
+            <select
+              className="tv-select"
+              value={config.streaming_quality.bitrate_kbps}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  streaming_quality: {
+                    ...config.streaming_quality,
+                    bitrate_kbps: Number(e.target.value),
+                  },
+                })
+              }
+            >
+              <option value={20000}>20 Mbps</option>
+              <option value={40000}>40 Mbps</option>
+              <option value={80000}>80 Mbps</option>
+              <option value={120000}>120 Mbps</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* External Tools */}
+      <div className="tv-panel">
+        <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700, marginBottom: 16 }}>
+          <Wrench size={22} color="#34d399" /> 集成开源工具管理（自动检测 / 一键便携版 / 手动指定）
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {tools.map((t) => {
+            const prog = downloading[t.id];
+            const pct =
+              prog && prog.total ? Math.min(100, Math.round((prog.downloaded / prog.total) * 100)) : null;
+            const dlIdx = idx++;
+            const saveIdx = idx++;
+            return (
+              <div
+                key={t.id}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                  padding: "14px 16px",
+                  borderRadius: 14,
+                  background: "rgba(255,255,255,0.04)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 16 }}>{t.name}</div>
+                    <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 3 }}>
+                      {t.installed ? "已检测到可用可执行文件" : "未检测到（支持一键下载便携版或下方手动指定路径）"}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    {prog && prog.stage !== "done" && (
+                      <span style={{ fontSize: 13, color: "#93c5fd" }}>
+                        {prog.stage === "extracting" ? "正在解压..." : `下载中 ${pct ?? ""}%`}
+                      </span>
+                    )}
+                    {t.installed ? (
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#34d399", fontWeight: 600 }}>
+                        <CheckCircle2 size={18} /> 已就绪
+                      </span>
+                    ) : (
+                      <button
+                        data-tv-idx={dlIdx}
+                        className={`tv-btn primary ${focusIndex === dlIdx ? "focused" : ""}`}
+                        onClick={() => handleDownloadTool(t.id)}
+                      >
+                        <Download size={16} /> 下载便携版
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 10 }}>
+                  <input
+                    className="tv-input"
+                    placeholder={`手动输入 ${t.id}.exe 路径`}
+                    value={manualPaths[t.id] || ""}
+                    onChange={(e) => setManualPaths((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                  />
+                  <button
+                    data-tv-idx={saveIdx}
+                    className={`tv-btn ${focusIndex === saveIdx ? "focused" : ""}`}
+                    onClick={() => handleSaveToolPath(t.id)}
+                  >
+                    <Save size={15} /> 保存路径
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* NAS Media Servers */}
+      <div className="tv-panel">
+        <div style={{ fontSize: 19, fontWeight: 700, marginBottom: 14 }}>NAS 媒体服务器 (Jellyfin / Emby / Plex)</div>
+        <form onSubmit={handleAddServer} style={{ display: "grid", gridTemplateColumns: "120px 1fr 1.4fr 1fr 1fr auto", gap: 10, marginBottom: 14 }}>
+          <select className="tv-select" value={srvKind} onChange={(e) => setSrvKind(e.target.value as MediaServerKind)}>
+            <option value="jellyfin">Jellyfin</option>
+            <option value="emby">Emby</option>
+            <option value="plex">Plex</option>
+          </select>
+          <input className="tv-input" placeholder="名称" value={srvName} onChange={(e) => setSrvName(e.target.value)} />
+          <input className="tv-input" placeholder="http://192.168.1.10:8096" value={srvUrl} onChange={(e) => setSrvUrl(e.target.value)} />
+          <input className="tv-input" placeholder="API Key / Token" value={srvKey} onChange={(e) => setSrvKey(e.target.value)} />
+          <input className="tv-input" placeholder="User ID (Jellyfin/Emby)" value={srvUser} onChange={(e) => setSrvUser(e.target.value)} />
+          <button type="submit" className="tv-btn primary"><Plus size={16} /></button>
+        </form>
+        {config.media_servers.map((s) => (
+          <div key={s.id} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)", marginBottom: 6 }}>
+            <span>{s.name} ({s.kind}) — {s.url}</span>
+            <button
+              className="tv-btn danger"
+              style={{ padding: "6px 12px" }}
+              onClick={() => onSaveConfig({ ...config, media_servers: config.media_servers.filter((x) => x.id !== s.id) })}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {/* SMB / WebDAV */}
+      <div className="tv-panel">
+        <div style={{ fontSize: 19, fontWeight: 700, marginBottom: 14 }}>NAS 共享目录 (SMB / WebDAV)</div>
+        <form onSubmit={handleAddShare} style={{ display: "grid", gridTemplateColumns: "120px 1fr 1.6fr 1fr 1fr auto", gap: 10, marginBottom: 14 }}>
+          <select className="tv-select" value={shKind} onChange={(e) => setShKind(e.target.value as NetworkShareKind)}>
+            <option value="smb">SMB</option>
+            <option value="webdav">WebDAV</option>
+          </select>
+          <input className="tv-input" placeholder="名称" value={shName} onChange={(e) => setShName(e.target.value)} />
+          <input className="tv-input" placeholder="\\192.168.1.10\Movies 或 https://..." value={shPath} onChange={(e) => setShPath(e.target.value)} />
+          <input className="tv-input" placeholder="用户名 (WebDAV可选)" value={shUser} onChange={(e) => setShUser(e.target.value)} />
+          <input className="tv-input" type="password" placeholder="密码" value={shPass} onChange={(e) => setShPass(e.target.value)} />
+          <button type="submit" className="tv-btn primary"><Plus size={16} /></button>
+        </form>
+        {config.network_shares.map((s) => (
+          <div key={s.id} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)", marginBottom: 6 }}>
+            <span>{s.name} ({s.kind.toUpperCase()}) — {s.path}</span>
+            <button
+              className="tv-btn danger"
+              style={{ padding: "6px 12px" }}
+              onClick={() => onSaveConfig({ ...config, network_shares: config.network_shares.filter((x) => x.id !== s.id) })}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};

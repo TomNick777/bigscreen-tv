@@ -1,0 +1,55 @@
+name: Build Windows release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm install --frozen-lockfile
+      - name: Configure signed GitHub updates
+        shell: pwsh
+        env:
+          UPDATER_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if (-not $env:UPDATER_PUBLIC_KEY) { throw 'Set the TAURI_SIGNING_PUBLIC_KEY repository variable.' }
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Set the TAURI_SIGNING_PRIVATE_KEY repository secret.' }
+          $path = 'src-tauri/tauri.conf.json'
+          $config = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
+          if ($env:GITHUB_REF_NAME -cne "v$($config.version)") {
+            throw 'The Git tag must match the version in src-tauri/tauri.conf.json.'
+          }
+          $config.bundle.createUpdaterArtifacts = $true
+          $config.bundle.targets = @('nsis')
+          $config.plugins = @{
+            updater = @{
+              pubkey = $env:UPDATER_PUBLIC_KEY.Trim()
+              endpoints = @("https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json")
+            }
+          }
+          ConvertTo-Json -InputObject $config -Depth 20 | Set-Content $path -Encoding utf8
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tauriScript: pnpm tauri
+          tagName: ${{ github.ref_name }}
+          releaseName: BigScreen TV ${{ github.ref_name }}
+          releaseDraft: true
+          includeUpdaterJson: true

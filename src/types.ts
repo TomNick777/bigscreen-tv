@@ -1,0 +1,147 @@
+export type TabId = "home" | "games" | "streaming" | "media" | "video" | "settings";
+
+export type TvAction =
+  | "up"
+  | "down"
+  | "left"
+  | "right"
+  | "confirm"
+  | "back"
+  | "tab_prev"
+  | "tab_next"
+  | "search"
+  | "menu";
+
+export interface DisplaySettings {
+  tv_monitor_name: string | null;
+  tv_audio_device_id: string | null;
+  auto_switch_on_launch: boolean;
+  restore_on_exit: boolean;
+}
+
+export interface ToolPaths {
+  moonlight_path: string | null;
+  mpv_path: string | null;
+  wiliwili_path: string | null;
+}
+
+export interface CustomGame {
+  id: string;
+  name: string;
+  exe_path: string;
+  args: string | null;
+  cover_url: string | null;
+}
+
+export interface StreamingHost {
+  id: string;
+  name: string;
+  ip: string;
+  mac: string;
+  moonlight_host: string;
+  apps: string[];
+}
+
+export type MediaServerKind = "jellyfin" | "emby" | "plex";
+
+export interface MediaServer {
+  id: string;
+  kind: MediaServerKind;
+  name: string;
+  url: string;
+  api_key: string;
+  user_id: string | null;
+}
+
+export type NetworkShareKind = "smb" | "webdav";
+
+export interface NetworkShare {
+  id: string;
+  kind: NetworkShareKind;
+  name: string;
+  path: string;
+  username: string | null;
+  password: string | null;
+}
+
+export interface StreamingQuality {
+  resolution: string;
+  fps: number;
+  bitrate_kbps: number;
+}
+
+export interface AppConfig {
+  display_settings: DisplaySettings;
+  tools: ToolPaths;
+  custom_games: CustomGame[];
+  streaming_hosts: StreamingHost[];
+  media_servers: MediaServer[];
+  network_shares: NetworkShare[];
+  bilibili_mode: "web" | "wiliwili";
+  ui_sounds: boolean;
+  streaming_quality: StreamingQuality;
+}
+
+export interface DisplayInfo {
+  name: string;
+  friendly_name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface GameEntry {
+  id: string;
+  name: string;
+  source: "steam" | "custom";
+  launch_target: string;
+  args: string | null;
+  cover_url: string | null;
+}
+
+export interface ActiveAppInfo {
+  name: string;
+  kind: string;
+  pid: number | null;
+}
+
+export interface MediaItem {
+  id: string;
+  title: string;
+  overview: string | null;
+  poster_url: string | null;
+  backdrop_url: string | null;
+  resume_seconds: number;
+  stream_url: string;
+  item_type: string;
+}
+
+export interface ShareEntry {
+  name: string;
+  full_path: string;
+  is_dir: boolean;
+  size_bytes: number | null;
+  stream_url: string | null;
+}
+
+export interface ToolStatus {
+  id: string;
+  name: string;
+  installed: boolean;
+  path: string | null;
+}
+
+export interface DownloadProgress {
+  tool: string;
+  downloaded: number;
+  total: number | null;
+  stage: string;
+}
