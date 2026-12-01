@@ -499,7 +499,7 @@ pub fn toggle_overlay(app: AppHandle, show: Option<bool>) -> Result<bool, String
         let _ = overlay.set_focus();
     } else {
         let _ = overlay.hide();
-        if let Some(wv) = app.get_webview_window("web-viewer") {
+        if let Some(wv) = app.get_webview("web-viewer") {
             let _ = wv.set_focus();
         } else if let Some(main) = app.get_webview_window("main") {
             let _ = main.set_focus();

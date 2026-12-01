@@ -1,3 +1,4 @@
+import { recordActivity, streamKey } from "../utils/activity";
 import React, { useCallback, useEffect, useState } from "react";
 import { Monitor, Play, Plus, Power, RefreshCw, Trash2, Wifi } from "lucide-react";
 import { api } from "../api/tauri";
@@ -92,6 +93,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const handleLaunch = async (host: StreamingHost, appName?: string) => {
     try {
       await api.launchMoonlightStream(host.moonlight_host || host.ip, appName);
+      if (appName && appName.toLowerCase() !== "desktop") recordActivity(streamKey(host.id, appName));
     } catch (e) {
       onNotify(`启动串流失败: ${String(e)}`);
     }

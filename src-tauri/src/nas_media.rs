@@ -20,6 +20,10 @@ pub struct MediaItem {
     pub resume_seconds: f64,
     pub stream_url: String,
     pub item_type: String,
+    pub updated_at: i64,
+    pub series_title: Option<String>,
+    pub poster_title: Option<String>,
+    pub poster_year: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,7 +35,7 @@ pub struct ShareEntry {
     pub stream_url: Option<String>,
 }
 
-fn is_video_file(name: &str) -> bool {
+pub(crate) fn is_video_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     [".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".flv", ".wmv"]
         .iter()
@@ -41,9 +45,10 @@ fn is_video_file(name: &str) -> bool {
 #[tauri::command]
 pub async fn fetch_media_items(
     server_id: String,
-    _parent_id: Option<String>,
+    parent_id: Option<String>,
     cfg_state: State<'_, ConfigState>,
 ) -> Result<Vec<MediaItem>, String> {
+    let _ = parent_id;
     let server = {
         let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
         cfg.media_servers
@@ -65,7 +70,7 @@ pub async fn fetch_media_items(
                 .ok_or_else(|| "Jellyfin/Emby 需要填写 User ID".to_string())?;
 
             let url = format!(
-                "{base}/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Overview,UserData&SortBy=DateCreated&SortOrder=Descending&Limit=60"
+                "{base}/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Overview,UserData,DateCreated&SortBy=DateCreated&SortOrder=Descending&Limit=60"
             );
             let resp = client
                 .get(&url)
@@ -101,6 +106,10 @@ pub async fn fetch_media_items(
                     backdrop_url,
                     resume_seconds,
                     stream_url,
+                    updated_at: it["DateCreated"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map_or(0, |d| d.timestamp()),
+                    series_title: it["SeriesName"].as_str().map(str::to_owned),
+                    poster_title: None,
+                    poster_year: None,
                     item_type: it["Type"].as_str().unwrap_or("Video").to_string(),
                 });
             }
@@ -170,6 +179,10 @@ pub async fn fetch_media_items(
                             backdrop_url: art,
                             resume_seconds: view_offset,
                             stream_url,
+                            updated_at: m["updatedAt"].as_i64().or_else(|| m["addedAt"].as_i64()).unwrap_or_default(),
+                            series_title: m["grandparentTitle"].as_str().map(str::to_owned),
+                            poster_title: None,
+                            poster_year: None,
                             item_type: m["type"].as_str().unwrap_or("movie").to_string(),
                         });
                     }

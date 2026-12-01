@@ -1,14 +1,16 @@
+import { gameKey, recordActivity } from "./utils/activity";
 import React, { useCallback, useEffect, useState } from "react";
 import { Film, Gamepad2, Home, Monitor, Settings, Tv, Wifi } from "lucide-react";
 import { api } from "./api/tauri";
+import { stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
 import type { AppConfig, GameEntry, TabId, TvAction } from "./types";
 import { findNextFocusable } from "./utils/spatialNav";
 import { tvSound } from "./utils/sound";
+import { BilibiliView } from "./views/BilibiliView";
 import { GamesView } from "./views/GamesView";
 import { HomeView } from "./views/HomeView";
 import { MediaView } from "./views/MediaView";
-import { OnlineVideoView } from "./views/OnlineVideoView";
 import { SettingsView } from "./views/SettingsView";
 import { StreamingView } from "./views/StreamingView";
 import { useAppUpdate } from "./hooks/useAppUpdate";
@@ -24,8 +26,6 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>("home");
-  const [focusZone, setFocusZone] = useState<"nav" | "body">("body");
-  const [navFocusIdx, setNavFocusIdx] = useState(0);
   const [bodyFocusIdx, setBodyFocusIdx] = useState(0);
 
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -79,18 +79,15 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const el = document.querySelector(`[data-tv-idx="${bodyFocusIdx}"]`);
-    if (el && focusZone === "body") {
+    if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-  }, [bodyFocusIdx, focusZone, activeTab]);
+  }, [bodyFocusIdx, activeTab]);
 
   const switchTab = useCallback((tab: TabId) => {
     setActiveTab(tab);
     setBodyFocusIdx(0);
-    setFocusZone("body");
     setBackdropUrl(null);
-    const idx = TABS.findIndex((t) => t.id === tab);
-    if (idx >= 0) setNavFocusIdx(idx);
   }, []);
 
   const handleAction = useCallback(
@@ -101,32 +98,15 @@ export const App: React.FC = () => {
         api.toggleOverlay(true);
         return;
       }
-      if (action === "tab_prev") {
+      if (action === "tab_prev" || action === "tab_next") {
         tvSound.nav(soundOn);
-        const cur = TABS.findIndex((t) => t.id === activeTab);
-        const next = (cur - 1 + TABS.length) % TABS.length;
-        switchTab(TABS[next].id);
+        const current = TABS.findIndex((tab) => tab.id === activeTab);
+        const delta = action === "tab_prev" ? -1 : 1;
+        switchTab(TABS[(current + delta + TABS.length) % TABS.length].id);
         return;
       }
-      if (action === "tab_next") {
-        tvSound.nav(soundOn);
-        const cur = TABS.findIndex((t) => t.id === activeTab);
-        const next = (cur + 1) % TABS.length;
-        switchTab(TABS[next].id);
-        return;
-      }
-
-      if (focusZone === "nav") {
-        if (action === "left") {
-          tvSound.nav(soundOn);
-          setNavFocusIdx((i) => (i - 1 + TABS.length) % TABS.length);
-        } else if (action === "right") {
-          tvSound.nav(soundOn);
-          setNavFocusIdx((i) => (i + 1) % TABS.length);
-        } else if (action === "down" || action === "confirm") {
-          tvSound.confirm(soundOn);
-          switchTab(TABS[navFocusIdx].id);
-        }
+      if (action === "section_prev" || action === "section_next") {
+        if (stepSecondaryNav(action === "section_prev" ? -1 : 1)) tvSound.nav(soundOn);
         return;
       }
 
@@ -142,23 +122,12 @@ export const App: React.FC = () => {
             return;
           }
         }
-        if (action === "up") {
-          tvSound.nav(soundOn);
-          setFocusZone("nav");
-        }
-      } else if (action === "back") {
-        tvSound.back(soundOn);
-        if (activeTab !== "home") {
-          switchTab("home");
-        } else {
-          setFocusZone("nav");
-        }
       } else if (action === "confirm") {
         tvSound.confirm(soundOn);
         currentEl?.click();
       }
     },
-    [activeTab, bodyFocusIdx, config?.ui_sounds, focusZone, navFocusIdx, switchTab]
+    [activeTab, bodyFocusIdx, config?.ui_sounds, switchTab]
   );
 
   useTvInput(handleAction);
@@ -171,6 +140,7 @@ export const App: React.FC = () => {
   const handleLaunchGame = async (g: GameEntry) => {
     try {
       await api.launchGame(g.name, g.source, g.launch_target, g.args);
+      recordActivity(gameKey(g.id));
     } catch (e) {
       notify(`启动游戏失败: ${String(e)}`);
     }
@@ -201,20 +171,15 @@ export const App: React.FC = () => {
       <div className="tv-backdrop-vignette" />
 
       <header className="tv-topbar">
-        <div className="tv-nav-pills">
-          {TABS.map((tab, idx) => (
-            <button
-              key={tab.id}
-              className={`tv-nav-pill ${activeTab === tab.id ? "active" : ""} ${
-                focusZone === "nav" && navFocusIdx === idx ? "focused" : ""
-              }`}
-              onClick={() => switchTab(tab.id)}
-            >
+        <nav className="tv-nav-pills" aria-label="主导航">
+          {TABS.map((tab) => (
+            <span key={tab.id} className={`tv-nav-pill ${activeTab === tab.id ? "active" : ""}`}
+              aria-current={activeTab === tab.id ? "page" : undefined}>
               {tab.icon}
               <span>{tab.label}</span>
-            </button>
+            </span>
           ))}
-        </div>
+        </nav>
 
         <div className="tv-status-cluster">
           <span className="tv-status-badge">
@@ -232,29 +197,21 @@ export const App: React.FC = () => {
       <main className="tv-content">
         {activeTab === "home" && (
           <HomeView
-            focusIndex={focusZone === "body" ? bodyFocusIdx : -1}
+            focusIndex={bodyFocusIdx}
             games={games}
-            hosts={config.streaming_hosts}
-            onFocus={(idx) => {
-              setFocusZone("body");
-              setBodyFocusIdx(idx);
-            }}
-            onOpenBilibili={() => api.openBilibili().catch((e) => notify(String(e)))}
-            onOpenYouTube={() => api.openYoutubeTv().catch((e) => notify(String(e)))}
+            config={config}
+            onFocus={setBodyFocusIdx}
+            onNotify={notify}
             onLaunchGame={handleLaunchGame}
-            onSwitchTab={switchTab}
             onBackdropChange={setBackdropUrl}
           />
         )}
 
         {activeTab === "games" && (
           <GamesView
-            focusIndex={focusZone === "body" ? bodyFocusIdx : -1}
+            focusIndex={bodyFocusIdx}
             games={games}
-            onFocus={(idx) => {
-              setFocusZone("body");
-              setBodyFocusIdx(idx);
-            }}
+            onFocus={setBodyFocusIdx}
             onScanSteam={async () => {
               const scanned = await api.scanSteamGames();
               setGames(scanned);
@@ -277,12 +234,9 @@ export const App: React.FC = () => {
 
         {activeTab === "streaming" && (
           <StreamingView
-            focusIndex={focusZone === "body" ? bodyFocusIdx : -1}
+            focusIndex={bodyFocusIdx}
             config={config}
-            onFocus={(idx) => {
-              setFocusZone("body");
-              setBodyFocusIdx(idx);
-            }}
+            onFocus={setBodyFocusIdx}
             onSaveConfig={handleSaveConfig}
             onNotify={notify}
           />
@@ -290,45 +244,28 @@ export const App: React.FC = () => {
 
         {activeTab === "media" && (
           <MediaView
-            focusIndex={focusZone === "body" ? bodyFocusIdx : -1}
+            focusIndex={bodyFocusIdx}
             config={config}
-            onFocus={(idx) => {
-              setFocusZone("body");
-              setBodyFocusIdx(idx);
-            }}
+            onFocus={setBodyFocusIdx}
             onBackdropChange={setBackdropUrl}
             onNotify={notify}
           />
         )}
 
         {activeTab === "video" && (
-          <OnlineVideoView
-            focusIndex={focusZone === "body" ? bodyFocusIdx : -1}
-            config={config}
-            onFocus={(idx) => {
-              setFocusZone("body");
-              setBodyFocusIdx(idx);
-            }}
-            onOpenBilibili={() => api.openBilibili().catch((e) => notify(String(e)))}
-            onOpenYouTube={() => api.openYoutubeTv().catch((e) => notify(String(e)))}
-            onToggleBilibiliMode={() =>
-              handleSaveConfig({
-                ...config,
-                bilibili_mode: config.bilibili_mode === "web" ? "wiliwili" : "web",
-              })
-            }
+          <BilibiliView
+            focusIndex={bodyFocusIdx}
+            onFocus={setBodyFocusIdx}
+            onError={notify}
           />
         )}
 
         {activeTab === "settings" && (
           <SettingsView
             appUpdate={appUpdate}
-            focusIndex={focusZone === "body" ? bodyFocusIdx : -1}
+            focusIndex={bodyFocusIdx}
             config={config}
-            onFocus={(idx) => {
-              setFocusZone("body");
-              setBodyFocusIdx(idx);
-            }}
+            onFocus={setBodyFocusIdx}
             onSaveConfig={handleSaveConfig}
             onNotify={notify}
           />
@@ -358,8 +295,8 @@ export const App: React.FC = () => {
       <footer className="tv-footer">
         <div className="tv-hints">
           <span className="tv-hint-item"><span className="tv-keycap">A</span> 确认 / 启动</span>
-          <span className="tv-hint-item"><span className="tv-keycap">B</span> 返回</span>
-          <span className="tv-hint-item"><span className="tv-keycap">LB / RB</span> 切换栏目</span>
+          <span className="tv-hint-item"><span className="tv-keycap">LB / RB</span> 切换页面</span>
+          <span className="tv-hint-item"><span className="tv-keycap">LT / RT</span> 切换页内栏目</span>
           <span className="tv-hint-item"><span className="tv-keycap">Home / F1</span> 呼出控制中心</span>
         </div>
         <button className="tv-btn" style={{ padding: "8px 16px", fontSize: 14 }} onClick={() => api.toggleOverlay(true)}>

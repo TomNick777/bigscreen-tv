@@ -1,7 +1,10 @@
-import React, { useMemo, useState } from "react";
-import { ArrowLeft, Film, Folder, Play, Search, Server } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, Film, Folder, Play, Search } from "lucide-react";
 import { api } from "../api/tauri";
+import { useSecondaryNav } from "../hooks/useSecondaryNav";
+import { mediaKey, recordActivity } from "../utils/activity";
 import type { AppConfig, MediaItem, ShareEntry } from "../types";
+import { MediaPoster } from "./MediaPoster";
 
 interface MediaViewProps {
   focusIndex: number;
@@ -11,287 +14,126 @@ interface MediaViewProps {
   onNotify: (msg: string) => void;
 }
 
-export const MediaView: React.FC<MediaViewProps> = ({
-  focusIndex,
-  config,
-  onFocus,
-  onBackdropChange,
-  onNotify,
-}) => {
-  const [selectedSource, setSelectedSource] = useState<{ kind: "server" | "share"; id: string } | null>(() => {
-    if (config.media_servers.length > 0) return { kind: "server", id: config.media_servers[0].id };
-    if (config.network_shares.length > 0) return { kind: "share", id: config.network_shares[0].id };
-    return null;
-  });
-  const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
-  const [shareEntries, setShareEntries] = useState<ShareEntry[]>([]);
-  const [pathHistory, setPathHistory] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
+const seriesKey = (item: MediaItem) => JSON.stringify([item.series_title, item.poster_year]);
+const episodeOrder = new Intl.Collator("zh-CN", { numeric: true });
+
+export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocus, onBackdropChange, onNotify }) => {
+  const sources = useMemo(() => [
+    ...config.media_servers.map(s => ({ ...s, kind: "server" as const })),
+    ...config.network_shares
+  ], [config.media_servers, config.network_shares]);
+  const [sourceIndex, setSourceIndex] = useState(0);
+  const source = sources[sourceIndex] || sources[0];
+  const [items, setItems] = useState<MediaItem[]>([]);
+  const [entries, setEntries] = useState<ShareEntry[]>([]);
+  const [history, setHistory] = useState<string[]>([]);
+  const [series, setSeries] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
   const [query, setQuery] = useState("");
+  const subpath = history[history.length - 1];
+  useSecondaryNav(sources.length, sourceIndex, next => {
+    setSourceIndex(next); setHistory([]); setSeries(null); setQuery(""); onFocus(0); onBackdropChange(null);
+  });
 
-  const loadServer = async (id: string) => {
-    setSelectedSource({ kind: "server", id });
-    setLoading(true);
+  useEffect(() => {
+    if (!source) return;
+    let current = true;
+    setLoading(true); setError(""); setItems([]); setEntries([]);
+    const request = source.kind === "webdav"
+      ? api.browseNetworkShare(source.id, subpath).then(data => { if (current) setEntries(data); })
+      : (source.kind === "smb" ? api.fetchSmbMedia(source.id) : api.fetchMediaItems(source.id))
+          .then(data => { if (current) setItems(data); });
+    request.catch(e => { if (current) setError(String(e)); })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [source, subpath, retry]);
+
+  const play = async (path: string, title: string, id: string, start = 0) => {
     try {
-      const items = await api.fetchMediaItems(id);
-      setMediaItems(items);
-    } catch (e) {
-      onNotify(`加载媒体库失败: ${String(e)}`);
-    } finally {
-      setLoading(false);
-    }
+      await api.playWithMpv(path, title, start);
+      recordActivity(mediaKey(source.id, id));
+    } catch (e) { onNotify(`启动 mpv 失败：${String(e)}`); }
   };
-
-  const loadShare = async (id: string, subpath?: string, pushHistory = false) => {
-    setSelectedSource({ kind: "share", id });
-    setLoading(true);
-    try {
-      const entries = await api.browseNetworkShare(id, subpath);
-      setShareEntries(entries);
-      if (pushHistory && subpath) {
-        setPathHistory((prev) => [...prev, subpath]);
-      } else if (!subpath) {
-        setPathHistory([]);
-      }
-    } catch (e) {
-      onNotify(`读取共享目录失败: ${String(e)}`);
-    } finally {
-      setLoading(false);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLocaleLowerCase();
+    return items.filter(it => it.title.toLocaleLowerCase().includes(q) || it.series_title?.toLocaleLowerCase().includes(q));
+  }, [items, query]);
+  const seriesCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of filtered) {
+      if (source?.kind !== "smb" || !item.series_title) continue;
+      const key = seriesKey(item);
+      counts.set(key, (counts.get(key) || 0) + 1);
     }
+    return counts;
+  }, [filtered, source]);
+  const visible = useMemo(() => {
+    if (series) return filtered.filter(it => seriesKey(it) === series)
+      .sort((a, b) => episodeOrder.compare(a.stream_url, b.stream_url));
+    const seen = new Set<string>();
+    return filtered.filter(it => {
+      const key = seriesKey(it);
+      if (!seriesCounts.has(key)) return true;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [filtered, series, seriesCounts]);
+  const resume = source?.kind === "server" ? filtered.filter(it => it.resume_seconds > 10).slice(0, 6) : [];
+  let nextIndex = 0;
+  const cardProps = () => {
+    const idx = nextIndex++;
+    return { "data-tv-idx": idx, className: `tv-card ${focusIndex === idx ? "focused" : ""}`, onMouseEnter: () => onFocus(idx) };
   };
-
-  const playVideo = async (urlOrPath: string, title: string, resumeSeconds?: number) => {
-    try {
-      await api.playWithMpv(urlOrPath, title, resumeSeconds);
-    } catch (e) {
-      onNotify(`启动 mpv 失败: ${String(e)}`);
-    }
-  };
-
-  const filteredMedia = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return q ? mediaItems.filter((m) => m.title.toLowerCase().includes(q)) : mediaItems;
-  }, [mediaItems, query]);
-
-  const resumeItems = useMemo(
-    () => filteredMedia.filter((m) => m.resume_seconds > 10).slice(0, 6),
-    [filteredMedia]
-  );
-
-  const filteredShares = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return q ? shareEntries.filter((e) => e.name.toLowerCase().includes(q)) : shareEntries;
-  }, [shareEntries, query]);
-
-  const hasAnySource = config.media_servers.length > 0 || config.network_shares.length > 0;
-  let idxCounter = 0;
-
-  return (
-    <div>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: 28 }}>NAS 影视库</h2>
-          <p style={{ margin: "6px 0 0", color: "var(--text-secondary)" }}>
-            mpv 播放时手柄直控：A 暂停 · 左右快进退 15s · LB/RB 60s · 上下音量 · X 字幕 · Y 音轨 · B 退出
-          </p>
-        </div>
-        {hasAnySource && (
-          <div style={{ position: "relative", width: 300 }}>
-            <Search size={16} style={{ position: "absolute", left: 12, top: 13, color: "var(--text-secondary)" }} />
-            <input
-              className="tv-input"
-              style={{ paddingLeft: 36 }}
-              placeholder="搜索影片或文件..."
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-        )}
+  const renderMedia = (item: MediaItem, continuing = false) => {
+    const count = !series && seriesCounts.get(seriesKey(item));
+    const props = cardProps();
+    const title = count ? item.series_title : item.title;
+    return <button key={item.id} {...props}
+      onMouseEnter={() => { props.onMouseEnter(); onBackdropChange(item.backdrop_url || item.poster_url); }}
+      onClick={() => {
+        if (count) { setSeries(seriesKey(item)); setQuery(""); onFocus(0); }
+        else void play(item.stream_url, item.title, item.id, item.resume_seconds);
+      }}>
+      <div className={`tv-card-media ${continuing ? "" : "poster"}`}><MediaPoster item={item} /></div>
+      <div className="tv-card-body"><div className="tv-card-title">{title}</div>
+        <div className="tv-card-meta">{count ? `${count} 集` : continuing ? `续播至 ${Math.floor(item.resume_seconds / 60)} 分钟` :
+          item.item_type.toLowerCase() === "movie" ? "电影" : item.item_type.toLowerCase() === "episode" ? "剧集" : item.item_type}</div>
       </div>
-
-      {!hasAnySource ? (
-        <div className="tv-panel" style={{ textAlign: "center", padding: 48 }}>
-          <Film size={48} color="#a78bfa" style={{ marginBottom: 12 }} />
-          <div style={{ fontSize: 18, marginBottom: 6 }}>暂未配置 NAS 媒体源</div>
-          <div style={{ color: "var(--text-secondary)" }}>
-            请前往“设置”标签页添加 Jellyfin / Emby / Plex 服务器，或添加 SMB / WebDAV 共享文件夹
-          </div>
-        </div>
-      ) : (
-        <>
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 22 }}>
-            {config.media_servers.map((srv) => {
-              const idx = idxCounter++;
-              const active = selectedSource?.kind === "server" && selectedSource.id === srv.id;
-              return (
-                <button
-                  key={srv.id}
-                  data-tv-idx={idx}
-                  className={`tv-btn ${active ? "primary" : ""} ${focusIndex === idx ? "focused" : ""}`}
-                  onMouseEnter={() => onFocus(idx)}
-                  onClick={() => loadServer(srv.id)}
-                >
-                  <Server size={16} />
-                  {srv.name} ({srv.kind})
-                </button>
-              );
-            })}
-            {config.network_shares.map((sh) => {
-              const idx = idxCounter++;
-              const active = selectedSource?.kind === "share" && selectedSource.id === sh.id;
-              return (
-                <button
-                  key={sh.id}
-                  data-tv-idx={idx}
-                  className={`tv-btn ${active ? "primary" : ""} ${focusIndex === idx ? "focused" : ""}`}
-                  onMouseEnter={() => onFocus(idx)}
-                  onClick={() => loadShare(sh.id)}
-                >
-                  <Folder size={16} />
-                  {sh.name} ({sh.kind.toUpperCase()})
-                </button>
-              );
-            })}
-          </div>
-
-          {loading && <div className="tv-panel">正在加载内容...</div>}
-
-          {!loading && selectedSource?.kind === "server" && (
-            <>
-              {resumeItems.length > 0 && (
-                <>
-                  <div className="tv-section-title">继续观看</div>
-                  <div className="tv-card-row">
-                    {resumeItems.map((item) => {
-                      const idx = idxCounter++;
-                      return (
-                        <button
-                          key={`resume_${item.id}`}
-                          data-tv-idx={idx}
-                          className={`tv-card ${focusIndex === idx ? "focused" : ""}`}
-                          onMouseEnter={() => {
-                            onFocus(idx);
-                            onBackdropChange(item.backdrop_url || item.poster_url);
-                          }}
-                          onClick={() => playVideo(item.stream_url, item.title, item.resume_seconds)}
-                        >
-                          <div className="tv-card-media">
-                            {item.backdrop_url || item.poster_url ? (
-                              <img src={item.backdrop_url || item.poster_url || ""} alt={item.title} />
-                            ) : (
-                              <Play size={44} color="#a78bfa" />
-                            )}
-                          </div>
-                          <div className="tv-card-body">
-                            <div className="tv-card-title">{item.title}</div>
-                            <div className="tv-card-meta">
-                              续播：{Math.floor(item.resume_seconds / 60)} 分钟处
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
-
-              <div className="tv-section-title">全部媒体</div>
-              <div className="tv-card-row">
-                {filteredMedia.map((item) => {
-                  const idx = idxCounter++;
-                  return (
-                    <button
-                      key={item.id}
-                      data-tv-idx={idx}
-                      className={`tv-card ${focusIndex === idx ? "focused" : ""}`}
-                      onMouseEnter={() => {
-                        onFocus(idx);
-                        onBackdropChange(item.backdrop_url || item.poster_url);
-                      }}
-                      onClick={() => playVideo(item.stream_url, item.title, item.resume_seconds)}
-                    >
-                      <div className="tv-card-media poster">
-                        {item.poster_url ? (
-                          <img src={item.poster_url} alt={item.title} />
-                        ) : (
-                          <Film size={44} color="#64748b" />
-                        )}
-                      </div>
-                      <div className="tv-card-body">
-                        <div className="tv-card-title">{item.title}</div>
-                        <div className="tv-card-meta">
-                          {item.resume_seconds > 10
-                            ? `继续观看 (${Math.floor(item.resume_seconds / 60)} 分钟处)`
-                            : item.item_type}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
-          {!loading && selectedSource?.kind === "share" && (
-            <div>
-              <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 16 }}>
-                {pathHistory.length > 0 && (
-                  <button
-                    data-tv-idx={idxCounter++}
-                    className={`tv-btn ${focusIndex === idxCounter - 1 ? "focused" : ""}`}
-                    onClick={() => {
-                      const next = pathHistory.slice(0, -1);
-                      setPathHistory(next);
-                      loadShare(selectedSource.id, next[next.length - 1], false);
-                    }}
-                  >
-                    <ArrowLeft size={16} /> 返回上级目录
-                  </button>
-                )}
-                {pathHistory.length > 0 && (
-                  <span style={{ color: "var(--text-secondary)", fontSize: 14 }}>
-                    当前路径：{pathHistory[pathHistory.length - 1]}
-                  </span>
-                )}
-              </div>
-              <div className="tv-card-row">
-                {filteredShares.map((entry) => {
-                  const idx = idxCounter++;
-                  return (
-                    <button
-                      key={entry.full_path}
-                      data-tv-idx={idx}
-                      className={`tv-card ${focusIndex === idx ? "focused" : ""}`}
-                      onMouseEnter={() => onFocus(idx)}
-                      onClick={() => {
-                        if (entry.is_dir) {
-                          loadShare(selectedSource.id, entry.full_path, true);
-                        } else if (entry.stream_url) {
-                          playVideo(entry.stream_url, entry.name);
-                        }
-                      }}
-                    >
-                      <div className="tv-card-media">
-                        {entry.is_dir ? (
-                          <Folder size={44} color="#fbbf24" />
-                        ) : (
-                          <Play size={44} color="#a78bfa" />
-                        )}
-                      </div>
-                      <div className="tv-card-body">
-                        <div className="tv-card-title">{entry.name}</div>
-                        <div className="tv-card-meta">
-                          {entry.is_dir ? "文件夹" : "点击使用 mpv 播放"}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </>
-      )}
+    </button>;
+  };
+  const back = series !== null || history.length > 0;
+  return <div>
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
+      <div><h2 style={{ margin: 0, fontSize: 28 }}>NAS 影视库</h2>
+        <p style={{ color: "var(--text-secondary)" }}>播放时 A 暂停 · 左右快进退 · 上下音量 · X 字幕 · Y 音轨 · B 退出</p></div>
+      {source && <label style={{ display: "flex", alignItems: "center", gap: 8 }}><Search size={16} />
+        <input className="tv-input" placeholder="搜索影视" value={query} onChange={e => { setQuery(e.target.value); onFocus(0); }} /></label>}
     </div>
-  );
+    {!source ? <div className="tv-panel"><Film /> 请前往设置添加媒体服务器或共享文件夹。</div> : <>
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 22 }}>
+        {sources.map((s, index) => <span key={s.kind + s.id} className={`tv-btn ${index === sourceIndex ? "primary" : ""}`}>{s.name}</span>)}
+      </div>
+      {back && <button {...cardProps()} style={{ padding: 12, marginBottom: 12 }} onClick={() => {
+        if (series) setSeries(null); else setHistory(prev => prev.slice(0, -1));
+        setQuery(""); onFocus(0);
+      }}><ArrowLeft size={16} />{series ? "返回影视库" : "返回上级目录"}</button>}
+      {loading ? <div className="tv-panel" role="status">正在读取媒体库…</div> :
+        error ? <div className="tv-panel" role="alert">{error}<button {...cardProps()} onClick={() => setRetry(n => n + 1)}>重试</button></div> :
+        source.kind === "webdav" ? <div className="tv-card-row">{entries.filter(e => e.name.toLowerCase().includes(query.toLowerCase())).map(entry =>
+          <button key={entry.full_path} {...cardProps()} onClick={() => {
+            if (entry.is_dir) { setHistory(prev => [...prev, entry.full_path]); setQuery(""); onFocus(0); }
+            else if (entry.stream_url) void play(entry.stream_url, entry.name, entry.full_path);
+          }}><div className="tv-card-media">{entry.is_dir ? <Folder /> : <Play />}</div><div className="tv-card-body">{entry.name}</div></button>
+        )}</div> : <>
+          {resume.length > 0 && <><div className="tv-section-title">继续观看</div>
+            <div className="tv-card-row">{resume.map(item => renderMedia(item, true))}</div></>}
+          {series && <div className="tv-section-title">{visible[0]?.series_title} · 选集</div>}
+          {visible.length ? <div className="tv-card-row">{visible.map(item => renderMedia(item))}</div> :
+            <div className="tv-panel">{query ? "没有匹配的影视" : "媒体库中没有可播放的视频"}</div>}
+        </>}
+    </>}
+  </div>;
 };

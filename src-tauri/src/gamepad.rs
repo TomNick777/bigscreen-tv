@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub enum InputMode {
     UiNav,
     VirtualMouse,
-    YoutubeTv,
+    BiliPlayer,
     MpvPlayer,
 }
 
@@ -284,6 +284,7 @@ mod xinput {
     #[derive(Default)]
     pub struct Fallback {
         previous_buttons: [u16; 4],
+        triggers_down: [[bool; 2]; 4],
     }
 
     impl Fallback {
@@ -295,6 +296,7 @@ mod xinput {
                 let mut state = XINPUT_STATE::default();
                 if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                     *previous = 0;
+                    self.triggers_down[slot] = [false; 2];
                     continue;
                 }
 
@@ -309,6 +311,20 @@ mod xinput {
                 presses.extend(BUTTONS.iter().filter_map(|(flag, button)| {
                     (newly_pressed & flag.0 != 0).then_some((*button, combo))
                 }));
+                for ((value, button), down) in [
+                    (pad.bLeftTrigger, Button::LeftTrigger2),
+                    (pad.bRightTrigger, Button::RightTrigger2),
+                ]
+                .into_iter()
+                .zip(&mut self.triggers_down[slot])
+                {
+                    if !*down && value >= 128 {
+                        *down = true;
+                        presses.push((button, false));
+                    } else if value <= 64 {
+                        *down = false;
+                    }
+                }
                 sticks.push((
                     pad.sThumbLX as f32 / 32768.0,
                     pad.sThumbLY as f32 / 32768.0,
@@ -406,19 +422,24 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                             Button::North => Some("menu"),
                             Button::LeftTrigger => Some("tab_prev"),
                             Button::RightTrigger => Some("tab_next"),
+                            Button::LeftTrigger2 => Some("section_prev"),
+                            Button::RightTrigger2 => Some("section_next"),
                             _ => None,
                         };
                         if let Some(act) = action {
                             emit_ui_action(&app, act, overlay_visible);
                         }
                     }
-                    InputMode::YoutubeTv => match btn {
+                    InputMode::BiliPlayer => match btn {
                         Button::DPadUp => input_sim::send_named_key("up"),
                         Button::DPadDown => input_sim::send_named_key("down"),
                         Button::DPadLeft => input_sim::send_named_key("left"),
                         Button::DPadRight => input_sim::send_named_key("right"),
                         Button::South => input_sim::send_named_key("enter"),
-                        Button::East => input_sim::send_named_key("escape"),
+                        Button::East => {
+                            let _ = crate::web_viewer::close_web_viewer(app.clone());
+                        }
+                        Button::West => input_sim::send_named_key("space"),
                         Button::North => {
                             let _ = crate::windows_sys::toggle_overlay(app.clone(), Some(true));
                             let _ = app.emit_to("overlay", "overlay:open-keyboard", ());
@@ -543,7 +564,7 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                             }
                         }
                     }
-                    InputMode::UiNav | InputMode::YoutubeTv => {
+                    InputMode::UiNav | InputMode::BiliPlayer => {
                         let dirs = [
                             ("up", ly > deadzone),
                             ("down", ly < -deadzone),

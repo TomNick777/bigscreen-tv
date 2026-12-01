@@ -26,10 +26,11 @@ pub struct ProcessTracker {
 pub struct GameEntry {
     pub id: String,
     pub name: String,
-    pub source: String, // "steam" | "custom"
+    pub source: String, // "steam" | "nvidia" | "custom"
     pub launch_target: String,
     pub args: Option<String>,
     pub cover_url: Option<String>,
+    pub last_played_at: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -96,9 +97,7 @@ pub fn start_process_watcher(app: AppHandle) {
 #[cfg(windows)]
 fn get_steam_path() -> Option<PathBuf> {
     use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
-    };
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 
     let subkey: Vec<u16> = "Software\\Valve\\Steam\0".encode_utf16().collect();
     let value: Vec<u16> = "SteamPath\0".encode_utf16().collect();
@@ -147,18 +146,30 @@ fn extract_vdf_value(line: &str, key: &str) -> Option<String> {
 
 fn find_steam_cover_url(steam_root: &Path, appid: &str) -> Option<String> {
     let cache = steam_root.join("appcache").join("librarycache");
-    let candidates = [
-        cache.join(format!("{appid}_library_600x900.jpg")),
-        cache.join(appid).join("library_600x900.jpg"),
-        cache.join(format!("{appid}_header.jpg")),
-        cache.join(appid).join("header.jpg"),
-    ];
-    for p in candidates {
-        if p.exists() {
-            if let Ok(bytes) = fs::read(&p) {
-                if bytes.len() < 1_500_000 {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    return Some(format!("data:image/jpeg;base64,{b64}"));
+    let app_dir = cache.join(appid);
+    let mut directories = vec![app_dir.clone()];
+    if let Ok(entries) = fs::read_dir(app_dir) {
+        // Current Steam clients store each artwork variant under its content hash.
+        directories.extend(
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_type().ok()?.is_dir().then(|| entry.path())),
+        );
+    }
+    for file in [
+        "library_600x900.jpg",
+        "library_600x900_2x.jpg",
+        "library_header.jpg",
+        "header.jpg",
+    ] {
+        let legacy = cache.join(format!("{appid}_{file}"));
+        for path in directories.iter().map(|dir| dir.join(file)).chain([legacy]) {
+            if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() < 4_000_000) {
+                if let Ok(bytes) = fs::read(path) {
+                    if bytes.starts_with(&[0xff, 0xd8]) {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        return Some(format!("data:image/jpeg;base64,{b64}"));
+                    }
                 }
             }
         }
@@ -166,6 +177,86 @@ fn find_steam_cover_url(steam_root: &Path, appid: &str) -> Option<String> {
     Some(format!(
         "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_600x900_2x.jpg"
     ))
+}
+
+fn add_nvidia_games(games: &mut Vec<GameEntry>, storage: &Path) {
+    let Ok(file) = fs::File::open(storage) else {
+        return;
+    };
+    let Ok(data) = serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file))
+    else {
+        return;
+    };
+    let Some(entries) = data["Applications"].as_array() else {
+        return;
+    };
+    let mut known_paths: HashSet<String> = games
+        .iter()
+        .map(|g| g.launch_target.to_lowercase())
+        .collect();
+    for entry in entries {
+        let app = &entry["Application"];
+        if app["IsCreativeApplication"] == true
+            || (app["IsOpsSupported"] != true && app["IsStreamingSupported"] != true)
+        {
+            continue;
+        }
+        let (Some(id), Some(name), Some(root), Some(files)) = (
+            entry["LocalId"].as_u64(),
+            app["DisplayName"].as_str(),
+            app["InstallDirectory"].as_str(),
+            app["ImageFiles"].as_array(),
+        ) else {
+            continue;
+        };
+        if name.trim().is_empty()
+            || games
+                .iter()
+                .any(|g| g.source == "steam" && g.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        // Launch an installed executable directly. LaunchCmd may contain a shell script.
+        let install_dir = Path::new(root);
+        let Some(path) = files
+            .iter()
+            .filter_map(|p| p.as_str())
+            .map(Path::new)
+            .find(|p| {
+                p.is_absolute()
+                    && p.starts_with(install_dir)
+                    && p.is_file()
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            })
+        else {
+            continue;
+        };
+        if known_paths.contains(&path.to_string_lossy().to_lowercase()) {
+            continue;
+        }
+        let launcher = path.with_file_name(format!(
+            "{} Launcher.exe",
+            path.file_stem().unwrap_or_default().to_string_lossy()
+        ));
+        let path = if app["Version"] == "battlenet" && launcher.is_file() {
+            launcher.as_path()
+        } else {
+            path
+        };
+        let target = path.to_string_lossy().into_owned();
+        if known_paths.insert(target.to_lowercase()) {
+            games.push(GameEntry {
+                id: format!("nvidia_{id}"),
+                name: name.to_string(),
+                source: "nvidia".to_string(),
+                launch_target: target,
+                args: None,
+                cover_url: None,
+                last_played_at: None,
+            });
+        }
+    }
 }
 
 #[tauri::command]
@@ -197,9 +288,13 @@ pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEnt
                     if let Ok(content) = fs::read_to_string(entry.path()) {
                         let mut appid = None;
                         let mut name = None;
+                        let mut last_played_at = None;
                         for line in content.lines() {
                             if appid.is_none() {
                                 appid = extract_vdf_value(line, "appid");
+                            }
+                            if let Some(time) = extract_vdf_value(line, "LastPlayed") {
+                                last_played_at = time.parse::<u64>().ok().filter(|&t| t > 0);
                             }
                             if name.is_none() {
                                 name = extract_vdf_value(line, "name");
@@ -217,6 +312,7 @@ pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEnt
                                 launch_target: format!("steam://rungameid/{id}"),
                                 args: None,
                                 cover_url,
+                                last_played_at,
                             });
                         }
                     }
@@ -234,8 +330,16 @@ pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEnt
                 launch_target: cg.exe_path.clone(),
                 args: cg.args.clone(),
                 cover_url: cg.cover_url.clone(),
+                last_played_at: None,
             });
         }
+    }
+
+    if let Some(local) = dirs::data_local_dir() {
+        add_nvidia_games(
+            &mut games,
+            &local.join("NVIDIA Corporation/NVIDIA App/NvBackend/ApplicationStorage.json"),
+        );
     }
 
     games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -303,6 +407,11 @@ pub fn launch_game(
     }
 
     let mut cmd = std::process::Command::new(&launch_target);
+    if source == "nvidia" {
+        if let Some(dir) = Path::new(&launch_target).parent() {
+            cmd.current_dir(dir);
+        }
+    }
     if let Some(ref a) = args {
         let parts: Vec<&str> = a.split_whitespace().collect();
         cmd.args(parts);
@@ -339,7 +448,7 @@ pub fn terminate_active_app(
     app: AppHandle,
     tracker: State<'_, ProcessTracker>,
 ) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("web-viewer") {
+    if let Some(win) = app.get_webview("web-viewer") {
         let _ = win.close();
     }
 

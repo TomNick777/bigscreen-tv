@@ -2,6 +2,7 @@ mod config;
 mod gamepad;
 mod games;
 mod nas_media;
+mod smb_library;
 mod streaming;
 mod tools_manager;
 mod web_viewer;
@@ -63,9 +64,9 @@ pub fn run() {
             gamepad::send_unicode_text,
             gamepad::send_special_key,
             gamepad::commit_virtual_keyboard_text,
-            web_viewer::open_youtube_tv,
             web_viewer::open_bilibili,
-            web_viewer::open_wiliwili_direct,
+            web_viewer::bilibili_feed,
+            web_viewer::open_bilibili_login,
             web_viewer::close_web_viewer,
             games::scan_steam_games,
             games::add_custom_game,
@@ -78,6 +79,9 @@ pub fn run() {
             streaming::fetch_moonlight_apps,
             streaming::launch_moonlight_stream,
             nas_media::fetch_media_items,
+            smb_library::fetch_smb_media,
+            smb_library::lookup_media_poster,
+            smb_library::media_frame,
             nas_media::browse_network_share,
             nas_media::play_with_mpv,
             nas_media::mpv_command,

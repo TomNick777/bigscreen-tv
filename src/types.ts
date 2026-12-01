@@ -9,6 +9,8 @@ export type TvAction =
   | "back"
   | "tab_prev"
   | "tab_next"
+  | "section_prev"
+  | "section_next"
   | "search"
   | "menu";
 
@@ -101,7 +103,8 @@ export interface AudioDeviceInfo {
 export interface GameEntry {
   id: string;
   name: string;
-  source: "steam" | "custom";
+  source: "steam" | "nvidia" | "custom";
+  last_played_at?: number | null;
   launch_target: string;
   args: string | null;
   cover_url: string | null;
@@ -122,6 +125,10 @@ export interface MediaItem {
   resume_seconds: number;
   stream_url: string;
   item_type: string;
+  updated_at: number;
+  series_title: string | null;
+  poster_title: string | null;
+  poster_year: string | null;
 }
 
 export interface ShareEntry {

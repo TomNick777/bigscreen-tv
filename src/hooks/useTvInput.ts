@@ -27,6 +27,8 @@ export function useTvInput(onAction: (action: TvAction) => void) {
         Q: "tab_prev",
         e: "tab_next",
         E: "tab_next",
+        "[": "section_prev",
+        "]": "section_next",
         "/": "search",
         F1: "menu",
       };

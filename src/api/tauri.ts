@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
   ActiveAppInfo,
   AppConfig,
@@ -45,9 +45,32 @@ async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>, fallba
   return invoke<T>(cmd, args);
 }
 
+export type BiliFeed = "popular" | "recommended" | "following";
+export interface BiliVideo { bvid: string; title: string; pic: string; owner: { name: string }; duration: number; publishedAt: number }
+
+const smbLibraries = new Map<string, { request: Promise<MediaItem[]>; expires: number }>();
+
+function fetchSmbMedia(shareId: string) {
+  const cached = smbLibraries.get(shareId);
+  if (cached && cached.expires > Date.now()) return cached.request;
+  const request = safeInvoke<MediaItem[]>("fetch_smb_media", { shareId }, []).then(items =>
+    items.map(item => item.poster_url ? { ...item, poster_url: convertFileSrc(item.poster_url) } : item)
+  );
+  const entry = { request, expires: Infinity };
+  smbLibraries.set(shareId, entry);
+  request.then(() => { entry.expires = Date.now() + 60_000; }, () => {
+    if (smbLibraries.get(shareId) === entry) smbLibraries.delete(shareId);
+  });
+  return request;
+}
+
 export const api = {
   getConfig: () => safeInvoke<AppConfig>("get_config", undefined, defaultConfig),
-  saveConfig: (config: AppConfig) => safeInvoke<AppConfig>("save_config", { config }, config),
+  saveConfig: async (config: AppConfig) => {
+    const saved = await safeInvoke<AppConfig>("save_config", { config }, config);
+    smbLibraries.clear();
+    return saved;
+  },
 
   getDisplays: () => safeInvoke<DisplayInfo[]>("get_displays", undefined, []),
   getAudioDevices: () => safeInvoke<AudioDeviceInfo[]>("get_audio_devices", undefined, []),
@@ -70,9 +93,9 @@ export const api = {
   commitVirtualKeyboardText: (text: string, pressEnter: boolean) =>
     safeInvoke<void>("commit_virtual_keyboard_text", { text, pressEnter }),
 
-  openYoutubeTv: () => safeInvoke<void>("open_youtube_tv"),
-  openBilibili: () => safeInvoke<void>("open_bilibili"),
-  openWiliwiliDirect: () => safeInvoke<void>("open_wiliwili_direct"),
+  biliFeed: (feed: BiliFeed, page: number, offset: string) => safeInvoke<{ videos: BiliVideo[]; needsLogin: boolean; offset: string | null }>("bilibili_feed", { feed, page, offset }),
+  openBilibiliLogin: () => safeInvoke<void>("open_bilibili_login"),
+  openBilibili: (bvid: string) => safeInvoke<void>("open_bilibili", { bvid }),
   closeWebViewer: () => safeInvoke<void>("close_web_viewer"),
 
   scanSteamGames: () => safeInvoke<GameEntry[]>("scan_steam_games", undefined, []),
@@ -105,6 +128,13 @@ export const api = {
 
   fetchMediaItems: (serverId: string, parentId?: string) =>
     safeInvoke<MediaItem[]>("fetch_media_items", { serverId, parentId: parentId || null }, []),
+  fetchSmbMedia,
+  lookupMediaPoster: (title: string, year: string | null, episode: boolean) =>
+    safeInvoke<string | null>("lookup_media_poster", { title, year, episode }, null),
+  mediaFrame: async (path: string) => {
+    const frame = await safeInvoke<string | null>("media_frame", { path }, null);
+    return frame && convertFileSrc(frame);
+  },
   browseNetworkShare: (shareId: string, subpath?: string) =>
     safeInvoke<ShareEntry[]>("browse_network_share", { shareId, subpath: subpath || null }, []),
   playWithMpv: (urlOrPath: string, title: string, startSeconds?: number) =>

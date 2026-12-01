@@ -2,6 +2,11 @@ import React, { useMemo, useState } from "react";
 import { Gamepad2, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import type { GameEntry } from "../types";
 
+import { useSecondaryNav } from "../hooks/useSecondaryNav";
+
+const sources = ["all", "steam", "nvidia", "custom"] as const;
+const labels = { all: "全部", steam: "Steam", nvidia: "NVIDIA App", custom: "自定义" };
+
 interface GamesViewProps {
   focusIndex: number;
   games: GameEntry[];
@@ -28,8 +33,13 @@ export const GamesView: React.FC<GamesViewProps> = ({
   const [exePath, setExePath] = useState("");
   const [args, setArgs] = useState("");
   const [scanning, setScanning] = useState(false);
-  const [filterSource, setFilterSource] = useState<"all" | "steam" | "custom">("all");
+  const [filterSource, setFilterSource] = useState<typeof sources[number]>("all");
   const [query, setQuery] = useState("");
+
+  useSecondaryNav(sources.length, sources.indexOf(filterSource), (index) => {
+    setFilterSource(sources[index]);
+    onFocus(0);
+  });
 
   const filteredGames = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -67,7 +77,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
         <div>
           <h2 style={{ margin: 0, fontSize: 28 }}>本机游戏库</h2>
           <p style={{ margin: "6px 0 0", color: "var(--text-secondary)" }}>
-            自动扫描本地 Steam 游戏库，支持本地/CDN 封面与手动添加任意 PC 游戏
+            从 Steam 和 NVIDIA App 扫描已安装的游戏，也支持手动添加。
           </p>
         </div>
         <div style={{ display: "flex", gap: 12 }}>
@@ -78,7 +88,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
             onClick={handleScan}
           >
             <RefreshCw size={18} />
-            {scanning ? "扫描中..." : "重新扫描 Steam"}
+            {scanning ? "扫描中..." : "重新扫描游戏"}
           </button>
           <button
             data-tv-idx={idxCounter++}
@@ -94,21 +104,16 @@ export const GamesView: React.FC<GamesViewProps> = ({
 
       {/* Filter & Search Bar */}
       <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 18 }}>
-        {(["all", "steam", "custom"] as const).map((src) => {
-          const i = idxCounter++;
-          return (
-            <button
-              key={src}
-              data-tv-idx={i}
-              className={`tv-btn ${filterSource === src ? "primary" : ""} ${focusIndex === i ? "focused" : ""}`}
-              style={{ padding: "8px 18px", fontSize: 14 }}
-              onMouseEnter={() => onFocus(i)}
-              onClick={() => setFilterSource(src)}
-            >
-              {src === "all" ? `全部 (${games.length})` : src === "steam" ? "Steam" : "自定义"}
-            </button>
-          );
-        })}
+        {sources.map((source) => (
+          <span
+            key={source}
+            aria-current={filterSource === source ? "page" : undefined}
+            className={`tv-btn ${filterSource === source ? "primary" : ""}`}
+            style={{ padding: "8px 18px", fontSize: 14, cursor: "default" }}
+          >
+            {source === "all" ? `全部 (${games.length})` : labels[source]}
+          </span>
+        ))}
         <div style={{ position: "relative", flex: 1, maxWidth: 320, marginLeft: "auto" }}>
           <Search size={16} style={{ position: "absolute", left: 12, top: 13, color: "var(--text-secondary)" }} />
           <input
@@ -161,7 +166,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
           <Gamepad2 size={48} color="#64748b" style={{ marginBottom: 12 }} />
           <div style={{ fontSize: 18, marginBottom: 6 }}>没有匹配的游戏</div>
           <div style={{ color: "var(--text-secondary)" }}>
-            点击上方“重新扫描 Steam”或“添加本地游戏”
+            点击上方“重新扫描游戏”或“添加本地游戏”
           </div>
         </div>
       ) : (
@@ -211,7 +216,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
                 <div className="tv-card-body">
                   <div className="tv-card-title">{g.name}</div>
                   <div className="tv-card-meta">
-                    {g.source === "steam" ? "Steam" : "自定义可执行文件"}
+                    {labels[g.source]}
                   </div>
                 </div>
               </div>
