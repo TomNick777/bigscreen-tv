@@ -1,7 +1,8 @@
 import { gameKey, recordActivity } from "./utils/activity";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Film, Gamepad2, Home, Monitor, Settings, Tv, Wifi } from "lucide-react";
-import { api } from "./api/tauri";
+import { listen } from "@tauri-apps/api/event";
+import { api, clearMediaLibraryCache, isTauriEnv } from "./api/tauri";
 import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
 import type { AppConfig, GameEntry, TabId, TvAction } from "./types";
@@ -11,9 +12,11 @@ import { BilibiliView } from "./views/BilibiliView";
 import { GamesView } from "./views/GamesView";
 import { HomeView } from "./views/HomeView";
 import { MediaView } from "./views/MediaView";
+import { clearPosterCache } from "./views/MediaPoster";
 import { SettingsView } from "./views/SettingsView";
 import { StreamingView } from "./views/StreamingView";
 import { useAppUpdate } from "./hooks/useAppUpdate";
+import { LiquidGlassLayer } from "./components/LiquidGlassLayer";
 
 const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: "home", label: "首页", icon: <Home size={18} /> },
@@ -43,6 +46,11 @@ export const App: React.FC = () => {
     setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 3500);
   }, []);
   const appUpdate = useAppUpdate(notify);
+  const theme = config?.theme ?? "default";
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   const loadConfig = useCallback(async () => {
     setConfigError("");
@@ -78,6 +86,16 @@ export const App: React.FC = () => {
       clearInterval(padTimer);
     };
   }, [loadConfig, notify]);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    const subscription = listen("settings:changed", () => {
+      clearMediaLibraryCache();
+      clearPosterCache();
+      void loadConfig();
+    });
+    return () => { void subscription.then(unlisten => unlisten()); };
+  }, [loadConfig]);
 
   useEffect(() => {
     const el = document.querySelector(`[data-tv-idx="${bodyFocusIdx}"]`);
@@ -183,8 +201,13 @@ export const App: React.FC = () => {
   useTvInput(handleAction);
 
   const handleSaveConfig = async (next: AppConfig) => {
-    const saved = await api.saveConfig(next);
-    setConfig(saved);
+    try {
+      const saved = await api.saveConfig(next, config);
+      setConfig(saved);
+    } catch (error) {
+      void loadConfig();
+      throw error;
+    }
   };
 
   const handleLaunchGame = async (g: GameEntry) => {
@@ -219,6 +242,9 @@ export const App: React.FC = () => {
         }}
       />
       <div className="tv-backdrop-vignette" />
+      {theme === "liquid-glass" && (
+        <LiquidGlassLayer backdropUrl={backdropUrl} activeTab={activeTab} contentRef={content} />
+      )}
 
       <header className="tv-topbar">
         <nav className="tv-nav-pills" aria-label="主导航">
@@ -331,21 +357,7 @@ export const App: React.FC = () => {
       </main>
 
       {toast && (
-        <div role="status"
-          style={{
-            position: "fixed",
-            bottom: 72,
-            right: 56,
-            zIndex: 50,
-            padding: "14px 22px",
-            borderRadius: 16,
-            background: "rgba(30, 41, 59, 0.94)",
-            border: "1px solid rgba(96, 165, 250, 0.5)",
-            boxShadow: "0 12px 32px rgba(0,0,0,0.5)",
-            fontSize: 15,
-            fontWeight: 600,
-          }}
-        >
+        <div role="status" className="tv-toast">
           {toast}
         </div>
       )}

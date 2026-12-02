@@ -1,5 +1,7 @@
 export type TabId = "home" | "games" | "streaming" | "media" | "video" | "settings";
 
+export type ThemeId = "default" | "liquid-glass";
+
 export type TvAction =
   | "up"
   | "down"
@@ -89,6 +91,7 @@ export interface AppConfig {
   tmdb_api_key: string | null;
   bilibili_mode: "web" | "wiliwili";
   ui_sounds: boolean;
+  theme: ThemeId;
   streaming_quality: StreamingQuality;
 }
 
@@ -135,8 +138,56 @@ export interface MediaItem {
   item_type: string;
   updated_at: number;
   series_title: string | null;
+  series_id?: string | null;
+  season_number?: number | null;
+  episode_number?: number | null;
+  episode_title?: string | null;
+  duration_seconds?: number | null;
+  thumbnail_url?: string | null;
   poster_title: string | null;
   poster_year: string | null;
+}
+
+export interface MediaMetadata {
+  title: string | null;
+  overview: string | null;
+  year: string | null;
+  duration_seconds: number | null;
+  rating: number | null;
+  genres: string[];
+  directors: string[];
+  cast: { name: string; role: string | null; image_url: string | null }[];
+  poster_url: string | null;
+  backdrop_url: string | null;
+  tmdb_id: number | null;
+  scrape_status?: ScrapeStatus;
+}
+
+export type ScrapeStatus = "pending" | "matched" | "unmatched" | "retry" | "needs_key";
+
+export interface MediaScrapeProgress {
+  files: number;
+  total: number;
+  completed: number;
+  matched: number;
+  unmatched: number;
+  retry: number;
+  running: boolean;
+  needs_key: boolean;
+  scan_failed: boolean;
+  revision: number;
+}
+
+export interface EpisodeMetadata {
+  title: string | null;
+  overview: string | null;
+  duration_seconds: number | null;
+  thumbnail_url: string | null;
+}
+
+export interface FileEpisodeDetails {
+  episodes: Record<string, EpisodeMetadata>;
+  status: ScrapeStatus | null;
 }
 
 export interface ShareEntry {

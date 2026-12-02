@@ -1,0 +1,473 @@
+use crate::config::{ConfigState, NetworkShare, NetworkShareKind};
+use crate::media_details::{
+    local_nfo, scrape_season, scrape_title, EpisodeMetadata, MediaMetadata, ScrapeStatus,
+    TitleQuery,
+};
+use crate::nas_media::MediaItem;
+use crate::smb_library;
+use futures_util::{stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager, State};
+use tokio::sync::Notify;
+
+const SCAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const RETRY_DELAY: u64 = 15 * 60;
+const DAY: u64 = 24 * 60 * 60;
+
+#[derive(Default, Deserialize, Serialize)]
+struct Cache {
+    titles: HashMap<String, SavedTitle>,
+    seasons: HashMap<String, SavedSeason>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedTitle {
+    info: Option<MediaMetadata>,
+    status: ScrapeStatus,
+    retry_at: u64,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct SavedSeason {
+    episodes: HashMap<u32, EpisodeMetadata>,
+    attempted: HashSet<u32>,
+    status: Option<ScrapeStatus>,
+    retry_at: u64,
+}
+
+impl SavedSeason {
+    fn needs_scrape(&self, numbers: &HashSet<u32>, now: u64) -> bool {
+        let complete = |number| {
+            self.episodes
+                .get(number)
+                .is_some_and(|episode| episode.title.is_some() && episode.thumbnail_url.is_some())
+        };
+        if numbers.iter().all(complete) {
+            return false;
+        }
+        now >= self.retry_at
+            || (!matches!(self.status, Some(ScrapeStatus::Retry))
+                && numbers
+                    .iter()
+                    .any(|number| !self.attempted.contains(number) && !complete(number)))
+    }
+}
+
+struct ScrapeJob {
+    query: TitleQuery,
+    seasons: HashMap<u32, HashSet<u32>>,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub struct ScrapeProgress {
+    files: usize,
+    total: usize,
+    completed: usize,
+    matched: usize,
+    unmatched: usize,
+    retry: usize,
+    running: bool,
+    needs_key: bool,
+    scan_failed: bool,
+    revision: u64,
+    #[serde(skip)]
+    catalog_signature: Option<u64>,
+}
+
+pub struct MediaScraper {
+    path: PathBuf,
+    cache: Mutex<Cache>,
+    progress: Mutex<HashMap<String, ScrapeProgress>>,
+    revision: AtomicU64,
+    dirty: AtomicBool,
+    wake: Notify,
+}
+
+impl MediaScraper {
+    pub fn new(directory: &Path) -> Self {
+        let path = directory.join("media-scrape-v1.json");
+        let cache = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            cache: Mutex::new(cache),
+            progress: Mutex::default(),
+            revision: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
+            wake: Notify::new(),
+        }
+    }
+
+    pub(crate) fn title(&self, query: &TitleQuery) -> (Option<MediaMetadata>, ScrapeStatus) {
+        self.cache
+            .lock()
+            .unwrap()
+            .titles
+            .get(&query.cache_key())
+            .map(|saved| (saved.info.clone(), saved.status))
+            .unwrap_or((None, ScrapeStatus::Pending))
+    }
+
+    pub(crate) fn season(
+        &self,
+        id: u64,
+        season: u32,
+    ) -> (HashMap<u32, EpisodeMetadata>, ScrapeStatus) {
+        self.cache
+            .lock()
+            .unwrap()
+            .seasons
+            .get(&format!("{id}:{season}"))
+            .map(|saved| {
+                (
+                    saved.episodes.clone(),
+                    saved.status.unwrap_or(ScrapeStatus::Pending),
+                )
+            })
+            .unwrap_or((HashMap::new(), ScrapeStatus::Pending))
+    }
+
+    pub(crate) fn apply_artwork(&self, items: &mut [MediaItem]) {
+        let cache = self.cache.lock().unwrap();
+        let local = MediaMetadata::default();
+        for item in items {
+            if item.poster_url.is_some() && item.backdrop_url.is_some() {
+                continue;
+            }
+            let series = item.series_title.is_some();
+            let query = TitleQuery::new(
+                &local,
+                item.poster_title.as_deref().unwrap_or(&item.title),
+                item.poster_year.as_deref(),
+                series,
+            );
+            if let Some(info) = cache
+                .titles
+                .get(&query.cache_key())
+                .and_then(|saved| saved.info.as_ref())
+            {
+                if item.poster_url.is_none() {
+                    item.poster_url.clone_from(&info.poster_url);
+                }
+                if item.backdrop_url.is_none() {
+                    item.backdrop_url.clone_from(&info.backdrop_url);
+                }
+            }
+        }
+    }
+
+    fn update_progress(&self, id: &str, progress: &ScrapeProgress) {
+        self.progress
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), progress.clone());
+    }
+
+    pub(crate) fn rescan(&self) {
+        self.wake.notify_one();
+    }
+
+    async fn persist(&self) -> Result<(), String> {
+        let data = serde_json::to_vec(&*self.cache.lock().unwrap()).map_err(|e| e.to_string())?;
+        let temp = self.path.with_extension("tmp");
+        tokio::fs::write(&temp, data)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::rename(temp, &self.path)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.dirty.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn title_job(&self, key: &str, job: ScrapeJob) -> (ScrapeStatus, bool) {
+        let cache_key = job.query.cache_key();
+        let cached = self
+            .cache
+            .lock()
+            .unwrap()
+            .titles
+            .get(&cache_key)
+            .filter(|saved| now() < saved.retry_at)
+            .map(|saved| {
+                (
+                    saved.info.as_ref().and_then(|info| info.tmdb_id),
+                    saved.status,
+                )
+            });
+        let mut changed = cached.is_none();
+        let (id, status) = if let Some(cached) = cached {
+            cached
+        } else {
+            let (info, status, retry_at) = match scrape_title(&job.query, key).await {
+                Ok(Some(info)) => (Some(info), ScrapeStatus::Matched, u64::MAX),
+                Ok(None) => (None, ScrapeStatus::Unmatched, now() + 7 * DAY),
+                Err(_) => (None, ScrapeStatus::Retry, now() + RETRY_DELAY),
+            };
+            let id = info.as_ref().and_then(|info| info.tmdb_id);
+            self.cache.lock().unwrap().titles.insert(
+                cache_key,
+                SavedTitle {
+                    info,
+                    status,
+                    retry_at,
+                },
+            );
+            (id, status)
+        };
+        let Some(id) = id else {
+            return (status, changed);
+        };
+        let mut has_retry = false;
+        for (season, numbers) in job.seasons {
+            let season_key = format!("{id}:{season}");
+            let cached = self
+                .cache
+                .lock()
+                .unwrap()
+                .seasons
+                .get(&season_key)
+                .filter(|saved| !saved.needs_scrape(&numbers, now()))
+                .and_then(|saved| saved.status);
+            if let Some(status) = cached {
+                has_retry |= matches!(status, ScrapeStatus::Retry);
+                continue;
+            }
+            let result = scrape_season(key, id, season).await;
+            let mut cache = self.cache.lock().unwrap();
+            let saved = cache.seasons.entry(season_key).or_default();
+            let (status, retry_at) = match result {
+                Ok(Some(episodes)) => {
+                    saved.episodes.extend(episodes);
+                    (ScrapeStatus::Matched, now() + DAY)
+                }
+                Ok(None) => (ScrapeStatus::Unmatched, now() + DAY),
+                Err(_) => {
+                    has_retry = true;
+                    (ScrapeStatus::Retry, now() + RETRY_DELAY)
+                }
+            };
+            saved.attempted.extend(numbers);
+            saved.status = Some(status);
+            saved.retry_at = retry_at;
+            changed = true;
+        }
+        (
+            if has_retry {
+                ScrapeStatus::Retry
+            } else {
+                status
+            },
+            changed,
+        )
+    }
+
+    async fn scrape_share(&self, share: &NetworkShare, key: Option<&str>) -> Result<(), String> {
+        if !matches!(share.kind, NetworkShareKind::Smb) {
+            return Ok(());
+        }
+        let root = PathBuf::from(&share.path);
+        let result = tokio::task::spawn_blocking(move || prepare_jobs(&root))
+            .await
+            .map_err(|e| e.to_string())?;
+        let (files, signature, jobs) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.update_progress(
+                    &share.id,
+                    &ScrapeProgress {
+                        scan_failed: true,
+                        ..Default::default()
+                    },
+                );
+                return Err(error);
+            }
+        };
+        let previous = self
+            .progress
+            .lock()
+            .unwrap()
+            .get(&share.id)
+            .and_then(|progress| progress.catalog_signature);
+        if previous.is_some_and(|previous| previous != signature) {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut progress = ScrapeProgress {
+            files,
+            total: jobs.len(),
+            catalog_signature: Some(signature),
+            needs_key: key.is_none(),
+            running: key.is_some() && !jobs.is_empty(),
+            ..Default::default()
+        };
+        self.update_progress(&share.id, &progress);
+        let Some(key) = key else { return Ok(()) };
+        let mut jobs = stream::iter(jobs)
+            .map(|job| self.title_job(key, job))
+            .buffer_unordered(3);
+        let mut dirty = 0;
+        let mut persist_error = None;
+        while let Some((status, changed)) = jobs.next().await {
+            if changed {
+                dirty += 1;
+                self.dirty.store(true, Ordering::Relaxed);
+                self.revision.fetch_add(1, Ordering::Relaxed);
+            }
+            match status {
+                ScrapeStatus::Matched => progress.matched += 1,
+                ScrapeStatus::Unmatched => progress.unmatched += 1,
+                ScrapeStatus::Retry => progress.retry += 1,
+                _ => {}
+            }
+            progress.completed += 1;
+            self.update_progress(&share.id, &progress);
+            if dirty >= 12 {
+                persist_error = self.persist().await.err();
+                dirty = 0;
+            }
+        }
+        if self.dirty.load(Ordering::Relaxed) {
+            persist_error = self.persist().await.err();
+        }
+        progress.running = false;
+        self.update_progress(&share.id, &progress);
+        persist_error.map_or(Ok(()), Err)
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn prepare_jobs(root: &Path) -> Result<(usize, u64, Vec<ScrapeJob>), String> {
+    let items = smb_library::scan(root)?;
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut jobs: Vec<ScrapeJob> = Vec::new();
+    let mut queries = HashMap::new();
+    let mut series_folders = HashMap::new();
+    let mut signature = DefaultHasher::new();
+    for item in &items {
+        (
+            &item.id,
+            item.updated_at,
+            &item.poster_url,
+            &item.backdrop_url,
+            &item.thumbnail_url,
+        )
+            .hash(&mut signature);
+        let series = item.series_title.is_some();
+        // A series folder's NFO applies to all seasons in that folder.
+        let folder = series
+            .then(|| {
+                Path::new(&item.stream_url)
+                    .parent()
+                    .and_then(smb_library::series_folder)
+            })
+            .flatten();
+        let existing = folder.and_then(|folder| series_folders.get(folder).copied());
+        let index = existing.unwrap_or_else(|| {
+            let local = local_nfo(&canonical_root, &item.stream_url, series).unwrap_or_default();
+            let query = TitleQuery::new(
+                &local,
+                item.poster_title.as_deref().unwrap_or(&item.title),
+                item.poster_year.as_deref(),
+                series,
+            );
+            let index = *queries.entry(query.cache_key()).or_insert_with(|| {
+                jobs.push(ScrapeJob {
+                    query,
+                    seasons: HashMap::new(),
+                });
+                jobs.len() - 1
+            });
+            if let Some(folder) = folder {
+                // Only trust the folder grouping when the catalog identifies it as a show.
+                if item.series_id.is_some() {
+                    series_folders.insert(folder, index);
+                }
+            }
+            index
+        });
+        if let (Some(season), Some(number)) = (item.season_number, item.episode_number) {
+            jobs[index]
+                .seasons
+                .entry(season)
+                .or_default()
+                .insert(number);
+        }
+    }
+    Ok((items.len(), signature.finish(), jobs))
+}
+
+pub fn start(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let scraper = app.state::<MediaScraper>();
+        loop {
+            let config = app.state::<ConfigState>().0.lock().unwrap().clone();
+            let key = config
+                .tmdb_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty());
+            for share in &config.network_shares {
+                if let Err(error) = scraper.scrape_share(share, key).await {
+                    eprintln!("SMB 媒体刮削暂时无法完成：{error}");
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(SCAN_INTERVAL) => {},
+                _ = scraper.wake.notified() => {},
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn media_scrape_progress(
+    share_id: String,
+    scraper: State<'_, MediaScraper>,
+) -> Option<ScrapeProgress> {
+    let mut progress = scraper.progress.lock().unwrap().get(&share_id)?.clone();
+    progress.revision = scraper.revision.load(Ordering::Relaxed);
+    Some(progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_scan_fetches_a_new_episode_only_when_data_is_missing() {
+        let mut season = SavedSeason {
+            episodes: HashMap::from([(
+                1,
+                EpisodeMetadata {
+                    title: Some("First episode".into()),
+                    thumbnail_url: Some("https://image.tmdb.org/t/p/w500/first.jpg".into()),
+                    ..EpisodeMetadata::default()
+                },
+            )]),
+            attempted: HashSet::from([1]),
+            status: Some(ScrapeStatus::Matched),
+            retry_at: 100,
+        };
+        assert!(!season.needs_scrape(&HashSet::from([1]), 101));
+        assert!(season.needs_scrape(&HashSet::from([1, 2]), 50));
+        season.attempted.insert(2);
+        assert!(!season.needs_scrape(&HashSet::from([1, 2]), 50));
+        assert!(season.needs_scrape(&HashSet::from([1, 2]), 101));
+        season.status = Some(ScrapeStatus::Retry);
+        assert!(!season.needs_scrape(&HashSet::from([1, 2, 3]), 50));
+    }
+}

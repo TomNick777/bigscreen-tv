@@ -1,6 +1,6 @@
 [package]
 name = "bigscreen-tv"
-version = "0.1.5"
+version = "0.1.7"
 description = "PS5 / Apple TV style 10-foot launcher & gamepad control hub for Windows"
 authors = ["BigScreen"]
 edition = "2021"
@@ -27,6 +27,10 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 regex = "1"
 tauri-plugin-updater = "2"
+axum = "0.8"
+if-addrs = "0.15"
+uuid = { version = "1", features = ["v4"] }
+roxmltree = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"

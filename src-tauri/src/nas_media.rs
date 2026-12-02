@@ -1,4 +1,4 @@
-use crate::config::{ConfigState, MediaServerKind, NetworkShareKind};
+use crate::config::{ConfigState, NetworkShareKind};
 use crate::gamepad::{GamepadState, InputMode};
 use crate::games::{ActiveAppInfo, ProcessTracker};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,12 @@ pub struct MediaItem {
     pub item_type: String,
     pub updated_at: i64,
     pub series_title: Option<String>,
+    pub series_id: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub episode_title: Option<String>,
+    pub duration_seconds: Option<u32>,
+    pub thumbnail_url: Option<String>,
     pub poster_title: Option<String>,
     pub poster_year: Option<String>,
 }
@@ -40,181 +46,6 @@ pub(crate) fn is_video_file(name: &str) -> bool {
     [".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".flv", ".wmv"]
         .iter()
         .any(|ext| lower.ends_with(ext))
-}
-
-#[tauri::command]
-pub async fn fetch_media_items(
-    server_id: String,
-    parent_id: Option<String>,
-    cfg_state: State<'_, ConfigState>,
-) -> Result<Vec<MediaItem>, String> {
-    let _ = parent_id;
-    let server = {
-        let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-        cfg.media_servers
-            .iter()
-            .find(|s| s.id == server_id)
-            .cloned()
-            .ok_or_else(|| "Media server not found".to_string())?
-    };
-
-    let base = server.url.trim_end_matches('/').to_string();
-    let client = reqwest::Client::new();
-
-    match server.kind {
-        MediaServerKind::Jellyfin | MediaServerKind::Emby => {
-            let user_id = server
-                .user_id
-                .clone()
-                .filter(|u| !u.is_empty())
-                .ok_or_else(|| "Jellyfin/Emby 需要填写 User ID".to_string())?;
-
-            let url = format!(
-                "{base}/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Overview,UserData,DateCreated&SortBy=DateCreated&SortOrder=Descending&Limit=60"
-            );
-            let resp = client
-                .get(&url)
-                .header("X-Emby-Token", &server.api_key)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| e.to_string())?;
-
-            let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-            let items = json["Items"].as_array().cloned().unwrap_or_default();
-
-            let mut out = Vec::new();
-            for it in items {
-                let id = it["Id"].as_str().unwrap_or_default().to_string();
-                if id.is_empty() {
-                    continue;
-                }
-                let title = it["Name"].as_str().unwrap_or("Untitled").to_string();
-                let item_type = it["Type"].as_str().unwrap_or("Video");
-                let series_title = it["SeriesName"].as_str().map(str::to_owned);
-                let poster_title = match item_type {
-                    "Episode" => series_title.clone(),
-                    "Movie" => Some(title.clone()),
-                    _ => None,
-                };
-                let poster_year = (item_type == "Movie")
-                    .then(|| it["ProductionYear"].as_u64())
-                    .flatten()
-                    .map(|year| year.to_string());
-                let overview = it["Overview"].as_str().map(|s| s.to_string());
-                let ticks = it["UserData"]["PlaybackPositionTicks"].as_f64().unwrap_or(0.0);
-                let resume_seconds = ticks / 10_000_000.0;
-                let poster_url = Some(format!("{base}/Items/{id}/Images/Primary?maxWidth=480"));
-                let backdrop_url = Some(format!("{base}/Items/{id}/Images/Backdrop?maxWidth=1280"));
-                let stream_url = format!(
-                    "{base}/Videos/{id}/stream?static=true&api_key={}",
-                    urlencoding::encode(&server.api_key)
-                );
-                out.push(MediaItem {
-                    id,
-                    title,
-                    overview,
-                    poster_url,
-                    backdrop_url,
-                    resume_seconds,
-                    stream_url,
-                    updated_at: it["DateCreated"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map_or(0, |d| d.timestamp()),
-                    series_title,
-                    poster_title,
-                    poster_year,
-                    item_type: item_type.to_owned(),
-                });
-            }
-            Ok(out)
-        }
-        MediaServerKind::Plex => {
-            let sec_url = format!("{base}/library/sections?X-Plex-Token={}", urlencoding::encode(&server.api_key));
-            let sec_resp = client
-                .get(&sec_url)
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            let sec_json: serde_json::Value = sec_resp.json().await.map_err(|e| e.to_string())?;
-            let dirs = sec_json["MediaContainer"]["Directory"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-
-            let mut out = Vec::new();
-            for d in dirs.iter().take(3) {
-                let Some(key) = d["key"].as_str() else {
-                    continue;
-                };
-                let items_url = format!(
-                    "{base}/library/sections/{key}/all?X-Plex-Container-Size=40&X-Plex-Token={}",
-                    urlencoding::encode(&server.api_key)
-                );
-                let Ok(r) = client
-                    .get(&items_url)
-                    .header("Accept", "application/json")
-                    .send()
-                    .await
-                else {
-                    continue;
-                };
-                let Ok(j) = r.json::<serde_json::Value>().await else {
-                    continue;
-                };
-                for m in j["MediaContainer"]["Metadata"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                {
-                    let rating_key = m["ratingKey"].as_str().unwrap_or_default().to_string();
-                    let title = m["title"].as_str().unwrap_or("Untitled").to_string();
-                    let item_type = m["type"].as_str().unwrap_or("movie");
-                    let series_title = m["grandparentTitle"].as_str().map(str::to_owned);
-                    let poster_title = match item_type {
-                        "movie" | "show" => Some(title.clone()),
-                        "episode" => series_title.clone(),
-                        _ => None,
-                    };
-                    let poster_year = if item_type == "episode" {
-                        m["grandparentYear"].as_u64()
-                    } else {
-                        m["year"].as_u64()
-                    }.map(|year| year.to_string());
-                    let overview = m["summary"].as_str().map(|s| s.to_string());
-                    let thumb = m["thumb"].as_str().map(|t| {
-                        format!("{base}{t}?X-Plex-Token={}", urlencoding::encode(&server.api_key))
-                    });
-                    let art = m["art"].as_str().map(|t| {
-                        format!("{base}{t}?X-Plex-Token={}", urlencoding::encode(&server.api_key))
-                    });
-                    let part_key = m["Media"][0]["Part"][0]["key"].as_str().unwrap_or_default();
-                    let stream_url = if part_key.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{base}{part_key}?X-Plex-Token={}", urlencoding::encode(&server.api_key))
-                    };
-                    let view_offset = m["viewOffset"].as_f64().unwrap_or(0.0) / 1000.0;
-                    if !stream_url.is_empty() {
-                        out.push(MediaItem {
-                            id: rating_key,
-                            title,
-                            overview,
-                            poster_url: thumb,
-                            backdrop_url: art,
-                            resume_seconds: view_offset,
-                            stream_url,
-                            updated_at: m["updatedAt"].as_i64().or_else(|| m["addedAt"].as_i64()).unwrap_or_default(),
-                            series_title,
-                            poster_title,
-                            poster_year,
-                            item_type: item_type.to_owned(),
-                        });
-                    }
-                }
-            }
-            Ok(out)
-        }
-    }
 }
 
 fn parse_webdav_xml(xml: &str, base_url: &str, current_path: &str) -> Vec<ShareEntry> {

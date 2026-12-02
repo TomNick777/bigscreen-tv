@@ -16,6 +16,8 @@ export function findNextFocusable(
     return candidates[0];
   }
 
+  const horizontal = dir === "left" || dir === "right";
+  const horizontalRow = horizontal ? current.closest("[data-tv-horizontal-row]") : null;
   const cr = current.getBoundingClientRect();
   const cx = cr.left + cr.width / 2;
   const cy = cr.top + cr.height / 2;
@@ -24,12 +26,15 @@ export function findNextFocusable(
   let bestScore = Number.POSITIVE_INFINITY;
 
   for (const el of candidates) {
-    if (el === current) continue;
+    if (el === current || (horizontalRow && !horizontalRow.contains(el))) continue;
     const r = el.getBoundingClientRect();
     const ex = r.left + r.width / 2;
     const ey = r.top + r.height / 2;
     const dx = ex - cx;
     const dy = ey - cy;
+    const columnDistance = !horizontal && el.closest("[data-tv-horizontal-row]")
+      ? Math.max(0, r.left - cx, cx - r.right)
+      : Math.abs(dx);
 
     let primary = 0;
     let secondary = 0;
@@ -45,11 +50,11 @@ export function findNextFocusable(
     } else if (dir === "down") {
       if (dy <= 10) continue;
       primary = dy;
-      secondary = Math.abs(dx);
+      secondary = columnDistance;
     } else if (dir === "up") {
       if (dy >= -10) continue;
       primary = -dy;
-      secondary = Math.abs(dx);
+      secondary = columnDistance;
     }
 
     // Weight cross-axis distance so aligned items in the same row/column win

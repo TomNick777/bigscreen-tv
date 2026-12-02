@@ -1,4 +1,5 @@
 use crate::config::{ConfigState, NetworkShareKind};
+use crate::media_scrape::MediaScraper;
 use crate::nas_media::{is_video_file, MediaItem};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -12,9 +13,11 @@ use tauri::{AppHandle, Manager, State};
 static YEAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?x)[\s.\[(（]+((?:19|20)\d\d)(?:[\s.\])）]|$).*").unwrap());
 static EPISODE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:S\d{1,3}[ ._-]*E\d{1,4}|第\s*\d+\s*[集话話])").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)(?:S(\d{1,3})[ ._-]*E(\d{1,4})|第\s*(\d{1,4})\s*[集话話])").unwrap());
 static SEASON: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:season[ ._-]*\d+|s\d+|第.+季|specials)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^(?:(?:season[ ._-]*|s|第\s*)(\d+)(?:\s*季)?|第.+季|specials)$").unwrap());
+static NUMBERED_EPISODE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:ep?[ ._-]*)?(\d{1,4})(?:[ ._-]+|$)").unwrap());
 static RELEASE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[ ._-]+(?:2160p|1080p|720p|bluray|blu-ray|web-dl|webrip|remux)\b.*").unwrap()
 });
@@ -40,7 +43,15 @@ fn artwork(files: &HashMap<String, PathBuf>, stem: &str) -> Option<PathBuf> {
     })
 }
 
-fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
+pub(crate) fn series_folder(directory: &Path) -> Option<&Path> {
+    if directory.file_name().is_some_and(|name| SEASON.is_match(&name.to_string_lossy())) {
+        directory.parent()
+    } else {
+        Some(directory)
+    }
+}
+
+pub(crate) fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
     let mut pending = vec![(root.to_owned(), None)];
     let mut items = Vec::new();
     while let Some((dir, inherited_art)) = pending.pop() {
@@ -99,42 +110,59 @@ fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
         }
         for (path, updated_at) in videos {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let season_dir = dir
-                .file_name()
-                .is_some_and(|n| SEASON.is_match(&n.to_string_lossy()));
-            let ep = EPISODE.find(&stem);
-            let episode = ep.is_some() || season_dir;
+            let folder_name = dir.file_name().unwrap_or_default().to_string_lossy();
+            let folder_season = SEASON.captures(&folder_name);
+            let ep = EPISODE.captures(&stem);
+            let episode = ep.is_some() || folder_season.is_some();
+            let season_number = ep.as_ref().and_then(|ep| ep.get(1)?.as_str().parse().ok())
+                .or_else(|| folder_season.as_ref().and_then(|season| season.get(1)?.as_str().parse().ok()))
+                .or_else(|| folder_name.eq_ignore_ascii_case("specials").then_some(0))
+                .or_else(|| (episode && folder_season.is_none()).then_some(1));
+            let numbered = folder_season.as_ref().and_then(|_| NUMBERED_EPISODE.captures(&stem));
+            let episode_number = ep.as_ref().and_then(|ep| ep.get(2).or_else(|| ep.get(3))?.as_str().parse().ok())
+                .or_else(|| numbered.as_ref().and_then(|number| number.get(1)?.as_str().parse().ok()));
             let (mut poster_title, mut poster_year) = title_year(&stem);
+            let mut series_id = None;
             if episode {
-                let folder = if season_dir {
-                    dir.parent()
-                } else {
-                    Some(dir.as_path())
-                };
+                let folder = series_folder(&dir);
                 let from_folder = folder
                     .and_then(Path::file_name)
-                    .map(|s| title_year(&s.to_string_lossy()));
+                    .map(|s| title_year(&s.to_string_lossy()))
+                    .filter(|(s, y)| !s.is_empty() && (folder_season.is_some() || y.is_some()));
+                if from_folder.is_some() {
+                    series_id = folder.map(|folder| folder.to_string_lossy().into_owned());
+                }
                 let from_stem = ep
                     .as_ref()
+                    .and_then(|ep| ep.get(0))
                     .map(|m| title_year(&stem[..m.start()]))
                     .filter(|(s, _)| !s.is_empty());
-                if let Some((s, y)) = from_folder
-                    .filter(|(s, y)| !s.is_empty() && (season_dir || y.is_some()))
-                    .or(from_stem)
-                {
+                if let Some((s, y)) = from_folder.or(from_stem) {
                     poster_title = s;
                     poster_year = y;
                 }
             }
-            let poster_url = artwork(&files, &format!("{stem}-poster"))
-                .or_else(|| artwork(&files, &stem))
-                .or_else(|| folder_poster.clone())
-                .map(|p| p.to_string_lossy().into_owned());
+            let file_poster = || artwork(&files, &format!("{stem}-poster")).or_else(|| artwork(&files, &stem));
+            let poster_url = if episode { folder_poster.clone().or_else(file_poster) } else { file_poster().or_else(|| folder_poster.clone()) }
+                .map(|path| path.to_string_lossy().into_owned());
+            let thumbnail_url = episode.then(|| artwork(&files, &format!("{stem}-thumb")).or_else(|| artwork(&files, &stem)))
+                .flatten().map(|path| path.to_string_lossy().into_owned());
             let backdrop_url = artwork(&files, &format!("{stem}-fanart"))
                 .or_else(|| artwork(&files, &format!("{stem}-backdrop")))
                 .or_else(|| folder_backdrop.clone())
                 .map(|p| p.to_string_lossy().into_owned());
             let stream_url = path.to_string_lossy().into_owned();
+            let episode_title = episode.then(|| {
+                let suffix = ep.as_ref().or(numbered.as_ref()).and_then(|number| number.get(0))
+                    .map(|number| &stem[number.end()..]).unwrap_or(&stem);
+                let title = RELEASE.replace(suffix, "").replace('.', " ");
+                let title = title.trim_matches([' ', '-', '_', '[', ']']);
+                if title.is_empty() {
+                    episode_number.map_or_else(|| stem.to_string(), |number| format!("第 {number} 集"))
+                } else {
+                    title.to_owned()
+                }
+            });
             items.push(MediaItem {
                 id: stream_url.clone(),
                 title: if episode && !stem.contains(&poster_title) {
@@ -145,6 +173,12 @@ fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
                     poster_title.clone()
                 },
                 series_title: episode.then(|| poster_title.clone()),
+                series_id,
+                season_number,
+                episode_number,
+                episode_title,
+                duration_seconds: None,
+                thumbnail_url,
                 poster_title: Some(poster_title),
                 poster_year,
                 poster_url,
@@ -179,21 +213,24 @@ pub async fn fetch_smb_media(
             .map(|s| PathBuf::from(&s.path))
             .ok_or("找不到 SMB 共享")?
     };
-    tauri::async_runtime::spawn_blocking(move || {
+    let handle = app.clone();
+    let mut items = tauri::async_runtime::spawn_blocking(move || {
         let items = scan(&root)?;
         for path in items
             .iter()
-            .flat_map(|it| [&it.poster_url, &it.backdrop_url].into_iter().flatten())
+            .flat_map(|it| [&it.poster_url, &it.backdrop_url, &it.thumbnail_url].into_iter().flatten())
             .collect::<HashSet<_>>()
         {
-            app.asset_protocol_scope()
+            handle.asset_protocol_scope()
                 .allow_file(path)
                 .map_err(|e| e.to_string())?;
         }
-        Ok(items)
+        Ok::<_, String>(items)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    app.state::<MediaScraper>().apply_artwork(&mut items);
+    Ok(items)
 }
 
 #[tauri::command]

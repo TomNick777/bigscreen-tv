@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -70,14 +71,14 @@ pub struct MediaServer {
     pub user_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkShareKind {
     Smb,
     WebDav,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkShare {
     pub id: String,
     pub kind: NetworkShareKind,
@@ -118,6 +119,8 @@ pub struct AppConfig {
     /// "web" | "wiliwili"
     pub bilibili_mode: String,
     pub ui_sounds: bool,
+    /// "default" | "liquid-glass"
+    pub theme: String,
     pub streaming_quality: StreamingQuality,
 }
 
@@ -133,6 +136,7 @@ impl Default for AppConfig {
             tmdb_api_key: None,
             bilibili_mode: "web".to_string(),
             ui_sounds: true,
+            theme: "default".to_string(),
             streaming_quality: StreamingQuality::default(),
         }
     }
@@ -178,10 +182,47 @@ pub fn get_config(state: State<'_, ConfigState>) -> Result<AppConfig, String> {
 #[tauri::command]
 pub fn save_config(
     config: AppConfig,
+    previous: Option<AppConfig>,
     state: State<'_, ConfigState>,
+    scraper: State<'_, crate::media_scrape::MediaScraper>,
 ) -> Result<AppConfig, String> {
-    save_config_to_disk(&config)?;
     let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+    let config = match previous {
+        Some(previous) => {
+            let mut current = serde_json::to_value(&*guard).map_err(|e| e.to_string())?;
+            let previous = serde_json::to_value(previous).map_err(|e| e.to_string())?;
+            let next = serde_json::to_value(config).map_err(|e| e.to_string())?;
+            merge_changes(&mut current, &previous, &next)?;
+            serde_json::from_value(current).map_err(|e| e.to_string())?
+        }
+        None => config,
+    };
+    save_config_to_disk(&config)?;
+    let rescan = guard.network_shares != config.network_shares || guard.tmdb_api_key != config.tmdb_api_key;
     *guard = config.clone();
+    if rescan {
+        scraper.rescan();
+    }
     Ok(config)
+}
+
+pub fn merge_changes(current: &mut Value, previous: &Value, next: &Value) -> Result<(), String> {
+    if previous == next || current == next {
+        return Ok(());
+    }
+    if let (Value::Object(current), Value::Object(previous), Value::Object(next)) =
+        (&mut *current, previous, next)
+    {
+        for (key, value) in next {
+            if let (Some(existing), Some(original)) = (current.get_mut(key), previous.get(key)) {
+                merge_changes(existing, original, value)?;
+            }
+        }
+        return Ok(());
+    }
+    if current != previous {
+        return Err("该设置已在另一台设备上修改，请重试。".into());
+    }
+    *current = next.clone();
+    Ok(())
 }

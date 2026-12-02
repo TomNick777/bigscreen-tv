@@ -2,6 +2,10 @@ mod config;
 mod gamepad;
 mod games;
 mod media_artwork;
+mod media_details;
+mod media_scrape;
+mod media_server;
+mod mobile_settings;
 mod nas_media;
 mod smb_library;
 mod streaming;
@@ -31,11 +35,14 @@ pub fn run() {
         .manage(GamepadState::default())
         .manage(ProcessTracker::default())
         .manage(web_viewer::WebViewerState::default())
+        .manage(mobile_settings::MobileSettings::default())
+        .manage(media_scrape::MediaScraper::new(&config::app_data_dir()))
         .setup(|app| {
             let handle = app.handle().clone();
             apply_tv_environment_on_startup(&handle);
             let gamepad_state = app.state::<GamepadState>();
             start_gamepad_loop(handle.clone(), &gamepad_state);
+            media_scrape::start(handle.clone());
             games::start_process_watcher(handle);
             Ok(())
         })
@@ -50,6 +57,8 @@ pub fn run() {
             update_channel_configured,
             config::get_config,
             config::save_config,
+            mobile_settings::start_mobile_settings,
+            mobile_settings::stop_mobile_settings,
             windows_sys::get_displays,
             windows_sys::get_audio_devices,
             windows_sys::switch_to_tv_environment,
@@ -79,7 +88,11 @@ pub fn run() {
             streaming::check_host_online,
             streaming::fetch_moonlight_apps,
             streaming::launch_moonlight_stream,
-            nas_media::fetch_media_items,
+            media_server::fetch_media_items,
+            media_server::fetch_media_details,
+            media_details::fetch_file_details,
+            media_details::fetch_file_episodes,
+            media_scrape::media_scrape_progress,
             smb_library::fetch_smb_media,
             media_artwork::lookup_media_poster,
             smb_library::media_frame,

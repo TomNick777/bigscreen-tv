@@ -4,8 +4,11 @@ import type {
   AppConfig,
   AudioDeviceInfo,
   DisplayInfo,
+  FileEpisodeDetails,
   GameEntry,
   MediaItem,
+  MediaMetadata,
+  MediaScrapeProgress,
   ShareEntry,
   ToolStatus,
 } from "../types";
@@ -32,6 +35,7 @@ const defaultConfig: AppConfig = {
   tmdb_api_key: null,
   bilibili_mode: "web",
   ui_sounds: true,
+  theme: "default",
   streaming_quality: {
     resolution: "1920x1080",
     fps: 60,
@@ -51,14 +55,24 @@ export interface BiliVideo { bvid: string; title: string; pic: string; owner: { 
 
 const smbLibraries = new Map<string, { request: Promise<MediaItem[]>; expires: number }>();
 
-function fetchSmbMedia(shareId: string) {
+export function clearMediaLibraryCache() {
+  smbLibraries.clear();
+}
+
+function mediaAssetUrl(path: string | null | undefined) {
+  if (!path) return null;
+  return /^https?:\/\//i.test(path) ? path : convertFileSrc(path);
+}
+
+function fetchSmbMedia(shareId: string, refresh = false) {
   const cached = smbLibraries.get(shareId);
-  if (cached && cached.expires > Date.now()) return cached.request;
+  if (cached && cached.expires > Date.now() && (!refresh || cached.expires === Infinity)) return cached.request;
   const request = safeInvoke<MediaItem[]>("fetch_smb_media", { shareId }, []).then(items =>
     items.map(item => ({
       ...item,
-      poster_url: item.poster_url && convertFileSrc(item.poster_url),
-      backdrop_url: item.backdrop_url && convertFileSrc(item.backdrop_url),
+      poster_url: mediaAssetUrl(item.poster_url),
+      backdrop_url: mediaAssetUrl(item.backdrop_url),
+      thumbnail_url: mediaAssetUrl(item.thumbnail_url),
     }))
   );
   const entry = { request, expires: Infinity };
@@ -71,11 +85,13 @@ function fetchSmbMedia(shareId: string) {
 
 export const api = {
   getConfig: () => safeInvoke<AppConfig>("get_config", undefined, defaultConfig),
-  saveConfig: async (config: AppConfig) => {
-    const saved = await safeInvoke<AppConfig>("save_config", { config }, config);
-    smbLibraries.clear();
+  saveConfig: async (config: AppConfig, previous: AppConfig | null) => {
+    const saved = await safeInvoke<AppConfig>("save_config", { config, previous }, config);
+    clearMediaLibraryCache();
     return saved;
   },
+  startMobileSettings: () => safeInvoke<{ url: string; expiresAt: number }>("start_mobile_settings"),
+  stopMobileSettings: (url: string) => safeInvoke<void>("stop_mobile_settings", { token: new URL(url).hash.slice(1) }),
 
   getDisplays: () => safeInvoke<DisplayInfo[]>("get_displays", undefined, []),
   getAudioDevices: () => safeInvoke<AudioDeviceInfo[]>("get_audio_devices", undefined, []),
@@ -131,8 +147,20 @@ export const api = {
       appName: appName || null,
     }),
 
-  fetchMediaItems: (serverId: string, parentId?: string) =>
-    safeInvoke<MediaItem[]>("fetch_media_items", { serverId, parentId: parentId || null }, []),
+  fetchMediaItems: (serverId: string, catalog = false) =>
+    safeInvoke<MediaItem[]>("fetch_media_items", { serverId, catalog }, []),
+  fetchMediaDetails: (serverId: string, itemId: string, series: boolean) =>
+    safeInvoke<{ info: MediaMetadata; episodes: MediaItem[] | null }>("fetch_media_details", { serverId, itemId, series }),
+  fetchFileDetails: (shareId: string | null, item: MediaItem, series: boolean) =>
+    safeInvoke<MediaMetadata>("fetch_file_details", {
+      shareId, path: item.stream_url, title: item.poster_title || item.title, year: item.poster_year, series,
+    }),
+  fetchFileEpisodes: (shareId: string | null, items: MediaItem[], season: number | null, tmdbId: number | null) =>
+    safeInvoke<FileEpisodeDetails>("fetch_file_episodes", {
+      shareId, season, tmdbId, files: items.map(item => ({ id: item.id, episode_number: item.episode_number ?? null })),
+    }),
+  mediaScrapeProgress: (shareId: string) =>
+    safeInvoke<MediaScrapeProgress | null>("media_scrape_progress", { shareId }, null),
   fetchSmbMedia,
   lookupMediaPoster: (title: string, year: string | null, episode: boolean, excludedUrls: string[]) =>
     safeInvoke<string | null>("lookup_media_poster", { title, year, episode, excludedUrls }, null),

@@ -57,7 +57,7 @@ function lookup(title: string, year: string | null, episode: boolean, excludedUr
   });
 }
 
-export function MediaPoster({ item, landscape = false }: { item: MediaItem; landscape?: boolean }) {
+export function MediaPoster({ item, landscape = false, eager = false }: { item: MediaItem; landscape?: boolean; eager?: boolean }) {
   const anchor = useRef<HTMLSpanElement>(null);
   const [poster, setPoster] = useState<string | null>((landscape && item.backdrop_url) || item.poster_url);
   const [failed, setFailed] = useState<string[]>([]);
@@ -87,7 +87,7 @@ export function MediaPoster({ item, landscape = false }: { item: MediaItem; land
     return () => { disposed = true; observer.disconnect(); };
   }, [item.id, item.poster_url, item.backdrop_url, item.poster_title, item.poster_year, item.item_type, item.stream_url, landscape, failed]);
   return <span ref={anchor} className="media-artwork">
-    {poster ? <img loading="lazy" referrerPolicy="no-referrer" src={poster} alt="" onError={() => { setFailed(prev => [...prev, poster]); setPoster(null); }} />
+    {poster ? <img loading={eager ? "eager" : "lazy"} referrerPolicy="no-referrer" src={poster} alt="" onError={() => { setFailed(prev => [...prev, poster]); setPoster(null); }} />
       : <Film size={40} color="#94a3b8" />}
   </span>;
 }

@@ -2,7 +2,8 @@ import React, { useMemo, useState } from "react";
 import { Gamepad2, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import type { GameEntry } from "../types";
 
-import { useBackHandler, useSecondaryNav } from "../hooks/useSecondaryNav";
+import { useBackHandler } from "../hooks/useSecondaryNav";
+import { FeaturePage } from "./FeaturePage";
 
 const sources = ["all", "steam", "custom"] as const;
 const labels = { all: "全部", steam: "Steam", custom: "自定义" };
@@ -35,11 +36,6 @@ export const GamesView: React.FC<GamesViewProps> = ({
   const [scanning, setScanning] = useState(false);
   const [filterSource, setFilterSource] = useState<typeof sources[number]>("all");
   const [query, setQuery] = useState("");
-
-  useSecondaryNav(sources.length, sources.indexOf(filterSource), (index) => {
-    setFilterSource(sources[index]);
-    onFocus(0);
-  });
 
   useBackHandler(() => {
     if (showAdd) {
@@ -82,22 +78,28 @@ export const GamesView: React.FC<GamesViewProps> = ({
     setShowAdd(false);
   };
 
-  let idxCounter = 0;
+  const scanIndex = sources.length;
+  const addIndex = scanIndex + 1;
+  let idxCounter = addIndex + 1;
 
   return (
-    <div>
-      <div className="tv-page-heading">
-        <div>
-          <h2 style={{ margin: 0, fontSize: 28 }}>本机游戏库</h2>
-          <p style={{ margin: "6px 0 0", color: "var(--text-secondary)" }}>
-            扫描已安装的 Steam 游戏，也可以手动添加本地游戏。
-          </p>
-        </div>
-        <div className="tv-page-actions">
+    <FeaturePage
+      title="本机游戏库"
+      navigationLabel="游戏来源"
+      sections={sources.map(source => ({ id: source, label: source === "all" ? `全部 (${games.length})` : labels[source] }))}
+      selected={sources.indexOf(filterSource)}
+      onSelect={index => setFilterSource(sources[index])}
+      focusIndex={focusIndex}
+      onFocus={onFocus}
+      actions={<>
+          <label className="feature-search">
+            <Search size={16} aria-hidden="true" />
+            <input data-tv-search="" className="tv-input" aria-label="搜索游戏" placeholder="搜索游戏" value={query} onChange={e => setQuery(e.target.value)} />
+          </label>
           <button
-            data-tv-idx={idxCounter++}
-            className={`tv-btn ${focusIndex === idxCounter - 1 ? "focused" : ""}`}
-            onMouseEnter={() => onFocus(0)}
+            data-tv-idx={scanIndex}
+            className={`tv-btn ${focusIndex === scanIndex ? "focused" : ""}`}
+            onMouseEnter={() => onFocus(scanIndex)}
             onClick={handleScan}
             disabled={scanning}
           >
@@ -105,47 +107,17 @@ export const GamesView: React.FC<GamesViewProps> = ({
             {scanning ? "扫描中..." : "重新扫描游戏"}
           </button>
           <button
-            data-tv-idx={idxCounter++}
-            className={`tv-btn primary ${focusIndex === idxCounter - 1 ? "focused" : ""}`}
-            onMouseEnter={() => onFocus(1)}
+            data-tv-idx={addIndex}
+            className={`tv-btn primary ${focusIndex === addIndex ? "focused" : ""}`}
+            onMouseEnter={() => onFocus(addIndex)}
+            aria-expanded={showAdd}
             onClick={() => setShowAdd(!showAdd)}
           >
             <Plus size={18} />
             添加本地游戏
           </button>
-        </div>
-      </div>
-
-      {/* Filter & Search Bar */}
-      <div className="tv-filter-bar">
-        {sources.map((source) => (
-          <button
-            key={source}
-            type="button"
-            aria-current={filterSource === source ? "page" : undefined}
-            className={`tv-btn ${filterSource === source ? "primary" : ""}`}
-            style={{ padding: "8px 18px", fontSize: 14 }}
-            onClick={() => {
-              setFilterSource(source);
-              onFocus(0);
-            }}
-          >
-            {source === "all" ? `全部 (${games.length})` : labels[source]}
-          </button>
-        ))}
-        <div style={{ position: "relative", flex: "1 1 166px", maxWidth: 320, marginLeft: "auto" }}>
-          <Search size={16} style={{ position: "absolute", left: 12, top: 13, color: "var(--text-secondary)" }} />
-          <input
-            data-tv-search=""
-            className="tv-input"
-            aria-label="搜索游戏"
-            style={{ paddingLeft: 36 }}
-            placeholder="搜索游戏..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
-      </div>
+      </>}
+    >
 
       {showAdd && (
         <form className="tv-panel" onSubmit={handleAdd}>
@@ -245,6 +217,6 @@ export const GamesView: React.FC<GamesViewProps> = ({
           })}
         </div>
       )}
-    </div>
+    </FeaturePage>
   );
 };

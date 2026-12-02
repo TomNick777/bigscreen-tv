@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Download, Image, Monitor, Plus, RefreshCw, Save, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
+import { Check, CheckCircle2, Download, Image, Monitor, Palette, Plus, RefreshCw, Save, Sparkles, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api, isTauriEnv } from "../api/tauri";
 import { clearPosterCache } from "./MediaPoster";
+import { MobilePairing } from "./MobilePairing";
 import type { useAppUpdate } from "../hooks/useAppUpdate";
 import type {
   AppConfig,
@@ -11,11 +12,19 @@ import type {
   DownloadProgress,
   MediaServerKind,
   NetworkShareKind,
+  ThemeId,
   ToolStatus,
 } from "../types";
 
+export interface SettingsDevices {
+  displays: DisplayInfo[];
+  audioDevices: AudioDeviceInfo[];
+  tools: ToolStatus[];
+}
+
 interface SettingsViewProps {
-  appUpdate: ReturnType<typeof useAppUpdate>;
+  appUpdate?: ReturnType<typeof useAppUpdate>;
+  mobileDevices?: SettingsDevices;
   focusIndex: number;
   config: AppConfig;
   onFocus: (idx: number) => void;
@@ -25,6 +34,7 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   appUpdate,
+  mobileDevices,
   focusIndex,
   config,
   onFocus,
@@ -53,7 +63,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [shPass, setShPass] = useState("");
 
   const refreshSystem = async () => {
-    const [d, a, t] = await Promise.all([
+    const [d, a, t] = mobileDevices
+      ? [mobileDevices.displays, mobileDevices.audioDevices, mobileDevices.tools]
+      : await Promise.all([
       api.getDisplays(),
       api.getAudioDevices(),
       api.detectTools(),
@@ -69,7 +81,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   useEffect(() => {
-    refreshSystem();
+    void refreshSystem().catch(error => onNotify(String(error)));
     let unlisten: (() => void) | undefined;
     if (isTauriEnv()) {
       listen<DownloadProgress>("tool:download-progress", (e) => {
@@ -79,7 +91,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
     }
     return () => unlisten?.();
-  }, []);
+  }, [mobileDevices]);
+
+  useEffect(() => setTmdbKey(config.tmdb_api_key ?? ""), [config.tmdb_api_key]);
+
+  const saveConfig = async (next: AppConfig) => {
+    try {
+      await onSaveConfig(next);
+      return true;
+    } catch (error) {
+      onNotify(String(error));
+      return false;
+    }
+  };
 
   const handleDownloadTool = async (toolId: string) => {
     try {
@@ -98,15 +122,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (toolId === "moonlight") nextTools.moonlight_path = pathVal;
     if (toolId === "mpv") nextTools.mpv_path = pathVal;
     if (toolId === "wiliwili") nextTools.wiliwili_path = pathVal;
-    await onSaveConfig({ ...config, tools: nextTools });
-    await refreshSystem();
+    if (!await saveConfig({ ...config, tools: nextTools })) return;
+    if (!mobileDevices) await refreshSystem();
     onNotify(`已保存 ${toolId} 路径`);
   };
 
   const handleAddServer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!srvName.trim() || !srvUrl.trim()) return;
-    await onSaveConfig({
+    if (!await saveConfig({
       ...config,
       media_servers: [
         ...config.media_servers,
@@ -119,7 +143,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           user_id: srvUser.trim() || null,
         },
       ],
-    });
+    })) return;
     setSrvName("");
     setSrvUrl("");
     setSrvKey("");
@@ -130,7 +154,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleAddShare = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!shName.trim() || !shPath.trim()) return;
-    await onSaveConfig({
+    if (!await saveConfig({
       ...config,
       network_shares: [
         ...config.network_shares,
@@ -143,7 +167,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           password: shPass.trim() || null,
         },
       ],
-    });
+    })) return;
     setShName("");
     setShPath("");
     setShUser("");
@@ -154,23 +178,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSaveArtwork = async (e: React.FormEvent) => {
     e.preventDefault();
     const key = tmdbKey.trim() || null;
-    try {
-      await onSaveConfig({ ...config, tmdb_api_key: key });
+    if (await saveConfig({ ...config, tmdb_api_key: key })) {
       if (key !== config.tmdb_api_key) clearPosterCache();
       setTmdbKey(key ?? "");
       onNotify("已保存图像获取设置");
-    } catch (error) {
-      onNotify(`保存图像获取设置失败：${String(error)}`);
+    }
+  };
+
+  const handleSelectTheme = async (nextTheme: ThemeId) => {
+    if ((config.theme ?? "default") === nextTheme) return;
+    if (await saveConfig({ ...config, theme: nextTheme })) {
+      onNotify(nextTheme === "liquid-glass" ? "已切换为液态玻璃主题" : "已切换为默认主题");
     }
   };
 
   let idx = 0;
-  const updateIndex = appUpdate.enabled ? idx++ : -1;
+  const pairingIndex = mobileDevices ? -1 : idx++;
+  const updateIndex = appUpdate?.enabled ? idx++ : -1;
+  const themeDefaultIndex = idx++;
+  const themeLiquidIndex = idx++;
+  const refreshIndex = idx++;
+  const switchIndex = idx++;
 
   return (
-    <div style={{ maxWidth: 1080 }}>
-      <h2 style={{ margin: "0 0 20px", fontSize: 28 }}>系统设置</h2>
-      {appUpdate.enabled && (
+    <div className="settings-view">
+      <h2>系统设置</h2>
+      {!mobileDevices && <MobilePairing index={pairingIndex} focused={focusIndex === pairingIndex} onFocus={onFocus} />}
+      {appUpdate?.enabled && (
         <div className="tv-panel">
           <button
             data-tv-idx={updateIndex}
@@ -184,25 +218,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
+      {/* Theme */}
+      <div className="tv-panel">
+        <div className="settings-panel-heading">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
+            <Palette size={22} color="#60a5fa" /> 外观主题
+          </div>
+        </div>
+        <div className="theme-options-grid" role="radiogroup" aria-label="外观主题">
+          {(
+            [
+              {
+                id: "default" as ThemeId,
+                idx: themeDefaultIndex,
+                title: "默认主题",
+                desc: "经典深邃暗色大屏界面",
+                swatchClass: "theme-swatch-default",
+                icon: <Monitor size={18} />,
+              },
+              {
+                id: "liquid-glass" as ThemeId,
+                idx: themeLiquidIndex,
+                title: "液态玻璃",
+                desc: "Apple Liquid Glass WebGL2 光学折射、色散与高光材质",
+                swatchClass: "theme-swatch-liquid",
+                icon: <Sparkles size={18} />,
+              },
+            ] as const
+          ).map((opt) => {
+            const selected = (config.theme ?? "default") === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                data-tv-idx={opt.idx}
+                className={`theme-option-card ${selected ? "selected" : ""} ${focusIndex === opt.idx ? "focused" : ""}`}
+                onMouseEnter={() => onFocus(opt.idx)}
+                onClick={() => handleSelectTheme(opt.id)}
+              >
+                <div className={`theme-swatch ${opt.swatchClass}`} aria-hidden="true">
+                  {opt.icon}
+                </div>
+                <div className="theme-option-copy">
+                  <div className="theme-option-title">
+                    <span>{opt.title}</span>
+                    {selected && (
+                      <span className="theme-option-badge">
+                        <Check size={13} /> 当前使用
+                      </span>
+                    )}
+                  </div>
+                  <div className="theme-option-desc">{opt.desc}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Display & Audio */}
       <div className="tv-panel">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
+        <div className="settings-panel-heading">
           <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
             <Monitor size={22} color="#60a5fa" /> 电视显示与音频自动切换
           </div>
-          <div style={{ display: "flex", gap: 10 }}>
+          {!mobileDevices && <div className="tv-page-actions">
             <button
-              data-tv-idx={idx++}
-              className={`tv-btn ${focusIndex === idx - 1 ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(idx - 1)}
+              data-tv-idx={refreshIndex}
+              className={`tv-btn ${focusIndex === refreshIndex ? "focused" : ""}`}
+              onMouseEnter={() => onFocus(refreshIndex)}
               onClick={refreshSystem}
             >
               <RefreshCw size={16} /> 刷新设备
             </button>
             <button
-              data-tv-idx={idx++}
-              className={`tv-btn primary ${focusIndex === idx - 1 ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(idx - 1)}
+              data-tv-idx={switchIndex}
+              className={`tv-btn primary ${focusIndex === switchIndex ? "focused" : ""}`}
+              onMouseEnter={() => onFocus(switchIndex)}
               onClick={() =>
                 api
                   .switchToTvEnvironment(
@@ -215,17 +309,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             >
               立即测试切换
             </button>
-          </div>
+          </div>}
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18 }}>
+        <div className="settings-fields">
           <div>
             <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>目标电视显示器</div>
             <select
               className="tv-select"
+              aria-label="目标电视显示器"
               value={config.display_settings.tv_monitor_name || ""}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   display_settings: {
                     ...config.display_settings,
@@ -250,9 +345,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <select
               className="tv-select"
+              aria-label="目标电视音频输出设备"
               value={config.display_settings.tv_audio_device_id || ""}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   display_settings: {
                     ...config.display_settings,
@@ -277,7 +373,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="checkbox"
               checked={config.display_settings.auto_switch_on_launch}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   display_settings: {
                     ...config.display_settings,
@@ -293,7 +389,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="checkbox"
               checked={config.display_settings.restore_on_exit}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   display_settings: {
                     ...config.display_settings,
@@ -309,7 +405,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="checkbox"
               checked={config.ui_sounds}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   ui_sounds: e.target.checked,
                 })
@@ -325,14 +421,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700, marginBottom: 14 }}>
           <Wifi size={22} color="#60a5fa" /> Moonlight 串流画质预设
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16 }}>
+        <div className="settings-fields">
           <div>
             <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>分辨率</div>
             <select
               className="tv-select"
+              aria-label="分辨率"
               value={config.streaming_quality.resolution}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   streaming_quality: { ...config.streaming_quality, resolution: e.target.value },
                 })
@@ -347,9 +444,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>帧率 (FPS)</div>
             <select
               className="tv-select"
+              aria-label="帧率"
               value={config.streaming_quality.fps}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   streaming_quality: { ...config.streaming_quality, fps: Number(e.target.value) },
                 })
@@ -363,9 +461,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>码率</div>
             <select
               className="tv-select"
+              aria-label="码率"
               value={config.streaming_quality.bitrate_kbps}
               onChange={(e) =>
-                onSaveConfig({
+                saveConfig({
                   ...config,
                   streaming_quality: {
                     ...config.streaming_quality,
@@ -386,7 +485,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* External Tools */}
       <div className="tv-panel">
         <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700, marginBottom: 16 }}>
-          <Wrench size={22} color="#34d399" /> 集成开源工具管理（自动检测 / 一键便携版 / 手动指定）
+          <Wrench size={22} color="#34d399" /> 集成开源工具
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           {tools.map((t) => {
@@ -407,11 +506,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   background: "rgba(255,255,255,0.04)",
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <div className="settings-tool-heading">
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 16 }}>{t.name}</div>
                     <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 3 }}>
-                      {t.installed ? "已检测到可用可执行文件" : "未检测到（支持一键下载便携版或下方手动指定路径）"}
+                      {t.installed ? "已检测到可用可执行文件" : "未检测到可执行文件"}
                     </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -424,7 +523,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#34d399", fontWeight: 600 }}>
                         <CheckCircle2 size={18} /> 已就绪
                       </span>
-                    ) : (
+                    ) : !mobileDevices && (
                       <button
                         data-tv-idx={dlIdx}
                         className={`tv-btn primary ${focusIndex === dlIdx ? "focused" : ""}`}
@@ -435,9 +534,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )}
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 10 }}>
+                <div className="settings-tool-path">
                   <input
                     className="tv-input"
+                    aria-label={`${t.id} 可执行文件路径`}
                     placeholder={`手动输入 ${t.id}.exe 路径`}
                     value={manualPaths[t.id] || ""}
                     onChange={(e) => setManualPaths((prev) => ({ ...prev, [t.id]: e.target.value }))}
@@ -477,7 +577,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               className="tv-btn danger"
               style={{ padding: "6px 12px" }}
-              onClick={() => onSaveConfig({ ...config, media_servers: config.media_servers.filter((x) => x.id !== s.id) })}
+              onClick={() => saveConfig({ ...config, media_servers: config.media_servers.filter((x) => x.id !== s.id) })}
             >
               <Trash2 size={14} />
             </button>
@@ -505,7 +605,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               className="tv-btn danger"
               style={{ padding: "6px 12px" }}
-              onClick={() => onSaveConfig({ ...config, network_shares: config.network_shares.filter((x) => x.id !== s.id) })}
+              onClick={() => saveConfig({ ...config, network_shares: config.network_shares.filter((x) => x.id !== s.id) })}
             >
               <Trash2 size={14} />
             </button>
@@ -519,7 +619,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <form onSubmit={handleSaveArtwork}>
           <label>
             <span>TMDB API Key 或只读令牌</span>
-            <input type="password" autoComplete="off" className="tv-input" value={tmdbKey} onChange={e => setTmdbKey(e.target.value)} />
+            <input type="password" autoComplete="off" className="tv-input" value={tmdbKey} onChange={e => setTmdbKey(e.target.value)}
+              placeholder={mobileDevices && config.tmdb_api_key === "" ? "已配置，留空保存可清除" : undefined} />
           </label>
           <button type="submit" data-tv-idx={idx} onMouseEnter={() => onFocus(idx)}
             className={`tv-btn primary ${focusIndex === idx ? "focused" : ""}`}>

@@ -1,9 +1,12 @@
 import { recordActivity, streamKey } from "../utils/activity";
 import React, { useCallback, useEffect, useState } from "react";
-import { Monitor, Play, Plus, Power, RefreshCw, Trash2, Wifi } from "lucide-react";
+import { Monitor, Play, Power, RefreshCw, Trash2, Wifi } from "lucide-react";
 import { api } from "../api/tauri";
 import { useBackHandler } from "../hooks/useSecondaryNav";
 import type { AppConfig, StreamingHost } from "../types";
+import { FeaturePage } from "./FeaturePage";
+
+const sections = [{ id: "hosts", label: "串流主机" }, { id: "add", label: "添加主机" }];
 
 interface StreamingViewProps {
   focusIndex: number;
@@ -30,6 +33,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   useBackHandler(() => {
     if (showAdd) {
       setShowAdd(false);
+      onFocus(0);
       return true;
     }
     return false;
@@ -70,6 +74,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
     setMac("");
     setMoonlightHost("");
     setShowAdd(false);
+    onFocus(0);
     onNotify(`已添加串流主机：${host.name}`);
   };
 
@@ -115,39 +120,31 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
     });
   };
 
-  let idxCounter = 0;
+  const refreshIndex = sections.length;
+  let idxCounter = refreshIndex + 1;
 
   return (
-    <div>
-      <div className="tv-page-heading">
-        <div>
-          <h2 style={{ margin: 0, fontSize: 28 }}>局域网游戏串流</h2>
-          <p style={{ margin: "6px 0 0", color: "var(--text-secondary)" }}>
-            当前画质：{config.streaming_quality.resolution} · {config.streaming_quality.fps} FPS · {Math.round(config.streaming_quality.bitrate_kbps / 1000)} Mbps（可在设置页调整）
-          </p>
-        </div>
-        <div className="tv-page-actions">
+    <FeaturePage
+      title="局域网游戏串流"
+      description={`当前画质：${config.streaming_quality.resolution} · ${config.streaming_quality.fps} FPS · ${Math.round(config.streaming_quality.bitrate_kbps / 1000)} Mbps`}
+      navigationLabel="串流栏目"
+      sections={sections}
+      selected={showAdd ? 1 : 0}
+      onSelect={index => setShowAdd(index === 1)}
+      focusIndex={focusIndex}
+      onFocus={onFocus}
+      actions={!showAdd && (
           <button
-            data-tv-idx={idxCounter++}
-            className={`tv-btn ${focusIndex === idxCounter - 1 ? "focused" : ""}`}
-            onMouseEnter={() => onFocus(0)}
+            data-tv-idx={refreshIndex}
+            className={`tv-btn ${focusIndex === refreshIndex ? "focused" : ""}`}
+            onMouseEnter={() => onFocus(refreshIndex)}
             onClick={refreshOnline}
           >
             <RefreshCw size={16} /> 检测状态
           </button>
-          <button
-            data-tv-idx={idxCounter++}
-            className={`tv-btn primary ${focusIndex === idxCounter - 1 ? "focused" : ""}`}
-            onMouseEnter={() => onFocus(1)}
-            onClick={() => setShowAdd(!showAdd)}
-          >
-            <Plus size={18} />
-            添加游戏 PC
-          </button>
-        </div>
-      </div>
-
-      {showAdd && (
+      )}
+    >
+      {showAdd ? (
         <form className="tv-panel" onSubmit={handleAddHost}>
           <div className="tv-form-grid">
             <label>
@@ -169,14 +166,12 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
             <button type="submit" className="tv-btn primary">保存</button>
           </div>
         </form>
-      )}
-
-      {config.streaming_hosts.length === 0 ? (
+      ) : config.streaming_hosts.length === 0 ? (
         <div className="tv-panel" style={{ textAlign: "center", padding: 48 }}>
           <Wifi size={48} color="#60a5fa" style={{ marginBottom: 12 }} />
           <div style={{ fontSize: 18, marginBottom: 6 }}>还没有配置局域网游戏 PC</div>
           <div style={{ color: "var(--text-secondary)" }}>
-            点击右上角“添加游戏 PC”，在高性能电脑上安装 Sunshine 或 Apollo 即可无线串流到电视
+            在游戏电脑上运行 Sunshine 或 Apollo 后，选择「添加主机」。
           </div>
         </div>
       ) : (
@@ -272,6 +267,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
           );
         })
       )}
-    </div>
+    </FeaturePage>
   );
 };

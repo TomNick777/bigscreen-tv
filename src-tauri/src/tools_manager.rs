@@ -86,7 +86,15 @@ fn detect_single_tool(configured: Option<&String>, exe_names: &[&str], extra_dir
 #[tauri::command]
 pub fn detect_tools(cfg_state: State<'_, ConfigState>) -> Result<Vec<ToolStatus>, String> {
     let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
+    let tools = inspect_tools(&cfg.tools);
+    cfg.tools.moonlight_path = tools[0].path.clone();
+    cfg.tools.mpv_path = tools[1].path.clone();
+    cfg.tools.wiliwili_path = tools[2].path.clone();
+    let _ = save_config_to_disk(&cfg);
+    Ok(tools)
+}
 
+pub fn inspect_tools(paths: &crate::config::ToolPaths) -> Vec<ToolStatus> {
     let moonlight_dirs = vec![
         PathBuf::from(r"C:\Program Files\Moonlight Game Streaming Project"),
         PathBuf::from(r"C:\Program Files (x86)\Moonlight Game Streaming Project"),
@@ -98,20 +106,15 @@ pub fn detect_tools(cfg_state: State<'_, ConfigState>) -> Result<Vec<ToolStatus>
     let wili_dirs = vec![PathBuf::from(r"C:\Program Files\wiliwili")];
 
     let moonlight = detect_single_tool(
-        cfg.tools.moonlight_path.as_ref(),
+        paths.moonlight_path.as_ref(),
         &["Moonlight.exe", "moonlight.exe"],
         &moonlight_dirs,
     );
-    let mpv = detect_single_tool(cfg.tools.mpv_path.as_ref(), &["mpv.exe"], &mpv_dirs);
+    let mpv = detect_single_tool(paths.mpv_path.as_ref(), &["mpv.exe"], &mpv_dirs);
     let wiliwili =
-        detect_single_tool(cfg.tools.wiliwili_path.as_ref(), &["wiliwili.exe"], &wili_dirs);
+        detect_single_tool(paths.wiliwili_path.as_ref(), &["wiliwili.exe"], &wili_dirs);
 
-    cfg.tools.moonlight_path = moonlight.clone();
-    cfg.tools.mpv_path = mpv.clone();
-    cfg.tools.wiliwili_path = wiliwili.clone();
-    let _ = save_config_to_disk(&cfg);
-
-    Ok(vec![
+    vec![
         ToolStatus {
             id: "moonlight".to_string(),
             name: "Moonlight (局域网串流)".to_string(),
@@ -130,7 +133,7 @@ pub fn detect_tools(cfg_state: State<'_, ConfigState>) -> Result<Vec<ToolStatus>
             installed: wiliwili.is_some(),
             path: wiliwili,
         },
-    ])
+    ]
 }
 
 #[tauri::command]

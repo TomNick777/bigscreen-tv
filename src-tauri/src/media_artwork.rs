@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tauri::State;
 
-static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub(crate) static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(concat!(
             "TomNick777/bigscreen-tv/",
@@ -123,6 +123,40 @@ async fn tmdb_poster(
     year: Option<&str>,
     episode: bool,
 ) -> Lookup {
+    Ok(tmdb_match(client, key, title, year, episode)
+        .await?
+        .and_then(|row| tmdb_image(&row["poster_path"], "w500")))
+}
+
+pub(crate) fn tmdb_request(
+    client: &reqwest::Client,
+    key: &str,
+    path: &str,
+) -> reqwest::RequestBuilder {
+    let request = client.get(format!("https://api.themoviedb.org/3/{path}"));
+    if key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        request.query(&[("api_key", key)])
+    } else {
+        request.bearer_auth(key)
+    }
+}
+
+pub(crate) fn tmdb_image(path: &Value, size: &str) -> Option<String> {
+    let file = path.as_str()?.strip_prefix('/')?;
+    (!file.is_empty()
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'))
+    .then(|| format!("https://image.tmdb.org/t/p/{size}/{file}"))
+}
+
+pub(crate) async fn tmdb_match(
+    client: &reqwest::Client,
+    key: &str,
+    title: &str,
+    year: Option<&str>,
+    episode: bool,
+) -> Result<Option<Value>, String> {
     let (kind, name, original_name, date, year_param) = if episode {
         (
             "tv",
@@ -140,18 +174,11 @@ async fn tmdb_poster(
             "primary_release_year",
         )
     };
-    let mut request = client
-        .get(format!("https://api.themoviedb.org/3/search/{kind}"))
-        .query(&[
-            ("query", title),
-            ("language", "zh-CN"),
-            ("include_adult", "false"),
-        ]);
-    request = if key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()) {
-        request.query(&[("api_key", key)])
-    } else {
-        request.bearer_auth(key)
-    };
+    let mut request = tmdb_request(client, key, &format!("search/{kind}")).query(&[
+        ("query", title),
+        ("language", "zh-CN"),
+        ("include_adult", "false"),
+    ]);
     if let Some(year) = year {
         request = request.query(&[(year_param, year)]);
     }
@@ -165,24 +192,43 @@ async fn tmdb_poster(
         .map_err(|_| "TMDB 返回了无法读取的结果")?;
     let title = normalized_title(title);
     let rows = json["results"].as_array().ok_or("TMDB 未返回结果列表")?;
-    Ok(unique_poster(
-        rows.iter()
-            .filter(|row| {
-                has_year(&row[date], year)
-                    && (same_title(row, name, &title) || same_title(row, original_name, &title))
-            })
-            .map(|row| {
-                let path = row["poster_path"].as_str()?;
-                path.strip_prefix('/')
-                    .filter(|filename| {
-                        !filename.is_empty()
-                            && filename
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || c == b'.')
-                    })
-                    .map(|filename| format!("https://image.tmdb.org/t/p/w500/{filename}"))
-            }),
-    ))
+    let candidates = || rows.iter().filter(|row| has_year(&row[date], year));
+    let mut exact = candidates()
+        .filter(|row| same_title(row, name, &title) || same_title(row, original_name, &title));
+    if let Some(first) = exact.next() {
+        return Ok(exact.next().is_none().then(|| first.clone()));
+    }
+
+    let alias_field = if episode { "results" } else { "titles" };
+    let mut matched = None;
+    for row in candidates().take(5) {
+        let Some(id) = row["id"].as_u64() else {
+            continue;
+        };
+        let aliases: Value = tmdb_request(client, key, &format!("{kind}/{id}/alternative_titles"))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|_| "TMDB 别名请求失败")?
+            .json()
+            .await
+            .map_err(|_| "TMDB 返回了无法读取的别名")?;
+        if matches_alias(&aliases[alias_field], &title) {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some(row.clone());
+        }
+    }
+    Ok(matched)
+}
+
+fn matches_alias(aliases: &Value, normalized: &str) -> bool {
+    aliases.as_array().is_some_and(|aliases| {
+        aliases
+            .iter()
+            .any(|alias| same_title(alias, "title", normalized))
+    })
 }
 
 async fn tvmaze_poster(client: &reqwest::Client, title: &str, year: Option<&str>) -> Lookup {
@@ -336,8 +382,15 @@ async fn wikipedia_poster(
 
 #[cfg(test)]
 mod tests {
-    use super::select_bangumi_poster;
+    use super::{matches_alias, normalized_title, select_bangumi_poster};
     use serde_json::json;
+
+    #[test]
+    fn verifies_a_returned_series_by_its_listed_alternative_title() {
+        let aliases = json!([{"title": "同乐者"}, {"title": "眾生為一"}]);
+        assert!(matches_alias(&aliases, &normalized_title("同乐者")));
+        assert!(!matches_alias(&aliases, &normalized_title("同乐")));
+    }
 
     #[test]
     fn matches_a_localized_title_by_year_and_media_type() {

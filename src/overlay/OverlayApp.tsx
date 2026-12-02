@@ -45,10 +45,17 @@ export const OverlayApp: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const syncTheme = () => {
+      void api.getConfig().then((cfg) => {
+        document.documentElement.dataset.theme = cfg.theme ?? "default";
+      }).catch(() => {});
+    };
+    syncTheme();
     refreshState();
     const timer = setInterval(refreshState, 2000);
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let unlistenSettings: (() => void) | undefined;
     if (isTauriEnv()) {
       listen("overlay:open-keyboard", () => {
         if (!disposed) setShowKeyboard(true);
@@ -56,11 +63,18 @@ export const OverlayApp: React.FC = () => {
         if (disposed) fn();
         else unlisten = fn;
       }).catch((error) => console.error("Could not listen for overlay keyboard", error));
+      listen("settings:changed", () => {
+        if (!disposed) syncTheme();
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlistenSettings = fn;
+      }).catch(() => {});
     }
     return () => {
       disposed = true;
       clearInterval(timer);
       unlisten?.();
+      unlistenSettings?.();
     };
   }, [refreshState]);
 

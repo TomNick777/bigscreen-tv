@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Film, Folder, Play, Search } from "lucide-react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Film, Folder, Search } from "lucide-react";
 import { api } from "../api/tauri";
-import { useBackHandler, useSecondaryNav } from "../hooks/useSecondaryNav";
+import { useBackHandler } from "../hooks/useSecondaryNav";
 import { mediaKey, recordActivity } from "../utils/activity";
-import type { AppConfig, MediaItem, ShareEntry } from "../types";
+import type { AppConfig, MediaItem, MediaScrapeProgress, ShareEntry } from "../types";
 import { MediaPoster } from "./MediaPoster";
+import { FeaturePage } from "./FeaturePage";
+import { MediaDetailView, type MediaSelection } from "./MediaDetailView";
 
 interface MediaViewProps {
   focusIndex: number;
@@ -14,8 +16,39 @@ interface MediaViewProps {
   onNotify: (msg: string) => void;
 }
 
-const seriesKey = (item: MediaItem) => JSON.stringify([item.series_title, item.poster_year]);
-const episodeOrder = new Intl.Collator("zh-CN", { numeric: true });
+const isSeries = (item: MediaItem) => ["series", "show"].includes(item.item_type.toLowerCase());
+const isEpisode = (item: MediaItem) => item.item_type.toLowerCase() === "episode";
+const seriesKey = (item: MediaItem) => isSeries(item) || item.series_title
+  ? item.series_id || (isSeries(item) ? item.id : JSON.stringify([item.series_title, item.poster_year]))
+  : null;
+
+function scrapeSummary(progress: MediaScrapeProgress) {
+  if (progress.scan_failed) return "暂时无法扫描共享，后台将重试";
+  if (progress.needs_key) return "待刮削 · 请在设置中配置 TMDB";
+  if (!progress.total) return "暂无需要刮削的影视";
+  return [
+    progress.running ? `刮削中 ${progress.completed}/${progress.total} 部` : `已检查 ${progress.total} 部（${progress.files} 个视频）`,
+    `已匹配 ${progress.matched} 部`,
+    progress.unmatched ? `未匹配 ${progress.unmatched} 部` : null,
+    progress.retry ? `待重试 ${progress.retry} 部` : null,
+  ].filter(Boolean).join(" · ");
+}
+
+function webdavVideo(entry: ShareEntry): MediaItem {
+  const stem = entry.name.replace(/\.[^.]+$/, "");
+  const episode = stem.match(/^(.*?)[ ._-]+S(\d{1,3})[ ._-]*E(\d{1,4})(.*)$/i);
+  const label = episode?.[1] || stem;
+  const year = label.match(/\s*[（([]((?:19|20)\d{2})[）)\]]\s*$/);
+  const title = (year?.index === undefined ? label : label.slice(0, year.index)).trim();
+  return {
+    id: entry.full_path, title: episode ? stem : title, stream_url: entry.stream_url || "",
+    item_type: episode ? "Episode" : "Movie", overview: null, poster_url: null, backdrop_url: null,
+    resume_seconds: 0, updated_at: 0, series_title: episode ? title : null, poster_title: title,
+    poster_year: year?.[1] ?? null, season_number: episode ? Number(episode[2]) : null,
+    episode_number: episode ? Number(episode[3]) : null,
+    episode_title: episode?.[4].replace(/^[ ._-]+/, "").trim() || (episode ? `第 ${Number(episode[3])} 集` : null),
+  };
+}
 
 export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocus, onBackdropChange, onNotify }) => {
   const sources = useMemo(() => [
@@ -23,22 +56,37 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
     ...config.network_shares
   ], [config.media_servers, config.network_shares]);
   const [sourceIndex, setSourceIndex] = useState(0);
-  const source = sources[sourceIndex] || sources[0];
+  const selected = sources[sourceIndex] ? sourceIndex : 0;
+  const source = sources[selected];
   const [items, setItems] = useState<MediaItem[]>([]);
   const [entries, setEntries] = useState<ShareEntry[]>([]);
   const [history, setHistory] = useState<string[]>([]);
-  const [series, setSeries] = useState<string | null>(null);
+  const [detail, setDetail] = useState<{ selection: MediaSelection; focus: number; scrollTop: number; sourceId: string } | null>(null);
+  const returnScroll = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const [scrape, setScrape] = useState<{ sourceId: string; progress: MediaScrapeProgress } | null>(null);
+  const refreshedRevision = useRef(new Map<string, number>());
+  const smbId = source?.kind === "smb" ? source.id : null;
+  const scrapeProgress = smbId === scrape?.sourceId ? scrape?.progress : undefined;
   const [query, setQuery] = useState("");
   const subpath = history[history.length - 1];
   const selectSource = (next: number) => {
-    setSourceIndex(next); setHistory([]); setSeries(null); setQuery(""); onFocus(0); onBackdropChange(null);
+    setSourceIndex(next); setHistory([]); setDetail(null); setQuery(""); onBackdropChange(null);
   };
-  useSecondaryNav(sources.length, sourceIndex, selectSource);
+  const closeDetail = () => {
+    returnScroll.current = detail?.scrollTop ?? null;
+    setDetail(null);
+    onFocus(detail?.focus ?? selected);
+  };
+  useLayoutEffect(() => {
+    if (detail || returnScroll.current === null) return;
+    document.querySelector(".tv-content")?.scrollTo(0, returnScroll.current);
+    returnScroll.current = null;
+  }, [detail]);
   useBackHandler(() => {
-    if (series !== null) { setSeries(null); setQuery(""); onFocus(0); return true; }
+    if (detail) { closeDetail(); return true; }
     if (history.length > 0) { setHistory(prev => prev.slice(0, -1)); setQuery(""); onFocus(0); return true; }
     return false;
   });
@@ -49,98 +97,158 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
     setLoading(true); setError(""); setItems([]); setEntries([]);
     const request = source.kind === "webdav"
       ? api.browseNetworkShare(source.id, subpath).then(data => { if (current) setEntries(data); })
-      : (source.kind === "smb" ? api.fetchSmbMedia(source.id) : api.fetchMediaItems(source.id))
+      : (source.kind === "smb" ? api.fetchSmbMedia(source.id) : api.fetchMediaItems(source.id, true))
           .then(data => { if (current) setItems(data); });
     request.catch(e => { if (current) setError(String(e)); })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
   }, [source, subpath, retry]);
 
-  const play = async (path: string, title: string, id: string, start = 0) => {
+  useEffect(() => {
+    if (!smbId) return;
+    let current = true;
+    const poll = () => api.mediaScrapeProgress(smbId).then(progress => {
+      if (current && progress) setScrape({ sourceId: smbId, progress });
+    }).catch(() => {});
+    void poll();
+    const timer = window.setInterval(poll, 4000);
+    return () => {
+      current = false;
+      window.clearInterval(timer);
+    };
+  }, [smbId]);
+
+  useEffect(() => {
+    if (!smbId || loading || !scrapeProgress?.revision || scrapeProgress.running
+        || refreshedRevision.current.get(smbId) === scrapeProgress.revision) return;
+    let current = true;
+    api.fetchSmbMedia(smbId, true).then(data => {
+      if (!current) return;
+      refreshedRevision.current.set(smbId, scrapeProgress.revision);
+      setItems(data);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [smbId, loading, scrapeProgress?.revision, scrapeProgress?.running]);
+
+  const play = async (item: MediaItem) => {
     try {
-      await api.playWithMpv(path, title, start);
-      recordActivity(mediaKey(source.id, id));
+      await api.playWithMpv(item.stream_url, item.title, item.resume_seconds);
+      recordActivity(mediaKey(source.id, item.id));
     } catch (e) { onNotify(`启动 mpv 失败：${String(e)}`); }
   };
+  const library = useMemo(() => source?.kind === "webdav"
+    ? entries.filter(entry => !entry.is_dir && entry.stream_url).map(webdavVideo)
+    : items, [source?.kind, items, entries]);
   const filtered = useMemo(() => {
     const q = query.trim().toLocaleLowerCase();
-    return items.filter(it => it.title.toLocaleLowerCase().includes(q) || it.series_title?.toLocaleLowerCase().includes(q));
-  }, [items, query]);
-  const seriesCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const item of filtered) {
-      if (source?.kind !== "smb" || !item.series_title) continue;
+    return library.filter(item => [item.title, item.series_title, item.episode_title]
+      .some(title => title?.toLocaleLowerCase().includes(q)));
+  }, [library, query]);
+  const groups = useMemo(() => {
+    const grouped = new Map<string, { item: MediaItem; episodes: MediaItem[] }>();
+    for (const item of library) {
       const key = seriesKey(item);
-      counts.set(key, (counts.get(key) || 0) + 1);
+      if (key === null) continue;
+      const group = grouped.get(key) || { item, episodes: [] };
+      if (isSeries(item)) group.item = item;
+      if (isEpisode(item)) group.episodes.push(item);
+      grouped.set(key, group);
     }
-    return counts;
-  }, [filtered, source]);
+    return grouped;
+  }, [library]);
   const visible = useMemo(() => {
-    if (series) return filtered.filter(it => seriesKey(it) === series)
-      .sort((a, b) => episodeOrder.compare(a.stream_url, b.stream_url));
     const seen = new Set<string>();
-    return filtered.filter(it => {
-      const key = seriesKey(it);
-      if (!seriesCounts.has(key)) return true;
-      if (seen.has(key)) return false;
+    return filtered.flatMap(item => {
+      const key = seriesKey(item);
+      if (key === null) return [item];
+      if (seen.has(key)) return [];
       seen.add(key);
-      return true;
+      return [groups.get(key)?.item ?? item];
     });
-  }, [filtered, series, seriesCounts]);
+  }, [filtered, groups]);
   const resume = source?.kind === "server" ? filtered.filter(it => it.resume_seconds > 10).slice(0, 6) : [];
-  let nextIndex = 0;
+  const sections = sources.length
+    ? sources.map(s => ({ id: s.kind + s.id, label: s.name }))
+    : [{ id: "library", label: "影视库" }];
+  let nextIndex = sections.length;
   const cardProps = () => {
     const idx = nextIndex++;
     return { "data-tv-idx": idx, className: `tv-card ${focusIndex === idx ? "focused" : ""}`, onMouseEnter: () => onFocus(idx) };
   };
+  const openDetail = (item: MediaItem, focus: number, continuing: boolean) => {
+    const key = seriesKey(item);
+    const group = key === null ? undefined : groups.get(key);
+    const content = document.querySelector(".tv-content");
+    setDetail({
+      focus,
+      scrollTop: content?.scrollTop ?? 0,
+      sourceId: source.id,
+      selection: {
+        item: group?.item ?? item,
+        series: key !== null,
+        episodes: group?.episodes ?? [],
+        preferredEpisode: continuing && isEpisode(item) ? item : undefined,
+      },
+    });
+    onBackdropChange(null);
+    content?.scrollTo(0, 0);
+    onFocus(0);
+  };
   const renderMedia = (item: MediaItem, continuing = false) => {
-    const count = !series && seriesCounts.get(seriesKey(item));
+    const key = seriesKey(item);
+    const series = !continuing && key !== null;
+    const count = series ? groups.get(key)?.episodes.length : 0;
     const props = cardProps();
-    const title = count ? item.series_title : item.title;
+    const title = series ? item.series_title || item.title : item.title;
     return <button key={item.id} {...props}
       onMouseEnter={() => { props.onMouseEnter(); onBackdropChange(item.backdrop_url || item.poster_url); }}
-      onClick={() => {
-        if (count) { setSeries(seriesKey(item)); setQuery(""); onFocus(0); }
-        else void play(item.stream_url, item.title, item.id, item.resume_seconds);
-      }}>
+      onFocus={() => onFocus(props["data-tv-idx"])}
+      onClick={() => openDetail(item, props["data-tv-idx"], continuing)}>
       <div className={`tv-card-media ${continuing ? "" : "poster"}`}><MediaPoster item={item} landscape={continuing} /></div>
       <div className="tv-card-body"><div className="tv-card-title">{title}</div>
-        <div className="tv-card-meta">{count ? `${count} 集` : continuing ? `续播至 ${Math.floor(item.resume_seconds / 60)} 分钟` :
-          item.item_type.toLowerCase() === "movie" ? "电影" : item.item_type.toLowerCase() === "episode" ? "剧集" : item.item_type}</div>
+        <div className="tv-card-meta">{continuing ? `续播至 ${Math.floor(item.resume_seconds / 60)} 分钟`
+          : series ? (source.kind === "server" || !count ? "剧集" : `${count} 集`) : "电影"}</div>
       </div>
     </button>;
   };
-  const back = series !== null || history.length > 0;
-  const visibleEntries = entries.filter(entry => entry.name.toLowerCase().includes(query.trim().toLowerCase()));
-  return <div>
-    <div className="tv-page-heading">
-      <div><h2 style={{ margin: 0, fontSize: 28 }}>NAS 影视库</h2>
-        <p style={{ margin: "6px 0 0", color: "var(--text-secondary)" }}>播放时 空格/A 暂停 · 左右快进退 · 上下音量 · X 字幕 · Y 音轨 · Esc/B 退出</p></div>
-      {source && <label style={{ display: "flex", alignItems: "center", gap: 8 }}><Search size={16} />
-        <input data-tv-search="" className="tv-input" aria-label="搜索影视" placeholder="搜索影视" value={query} onChange={e => { setQuery(e.target.value); onFocus(0); }} /></label>}
-    </div>
+  const folders = entries.filter(entry => entry.is_dir && entry.name.toLowerCase().includes(query.trim().toLowerCase()));
+  if (detail && source?.id === detail.sourceId) {
+    const key = seriesKey(detail.selection.item);
+    const episodes = key ? groups.get(key)?.episodes ?? detail.selection.episodes : detail.selection.episodes;
+    return <MediaDetailView selection={{ ...detail.selection, episodes }} source={source} focusIndex={focusIndex}
+      scrapeRevision={scrapeProgress?.revision ?? 0} onFocus={onFocus} onBack={closeDetail} onPlay={play} />;
+  }
+  return <FeaturePage
+    title="NAS 影视库"
+    description="播放时 空格/A 暂停 · 左右快进退 · 上下音量 · X 字幕 · Y 音轨 · Esc/B 退出"
+    navigationLabel="影视来源"
+    sections={sections}
+    selected={selected}
+    onSelect={selectSource}
+    focusIndex={focusIndex}
+    onFocus={onFocus}
+    actions={source && <label className="feature-search"><Search size={16} aria-hidden="true" />
+      <input data-tv-search="" className="tv-input" aria-label="搜索影视" placeholder="搜索影视" value={query} onChange={e => { setQuery(e.target.value); onFocus(selected); }} /></label>}
+  >
     {!source ? <div className="tv-panel"><Film /> 请前往设置添加媒体服务器或共享文件夹。</div> : <>
-      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 22 }}>
-        {sources.map((s, index) => <button type="button" key={s.kind + s.id} aria-current={s === source ? "true" : undefined} className={`tv-btn ${s === source ? "primary" : ""}`} onClick={() => selectSource(index)}>{s.name}</button>)}
-      </div>
-      {back && <button {...cardProps()} style={{ padding: 12, marginBottom: 12 }} onClick={() => {
-        if (series) setSeries(null); else setHistory(prev => prev.slice(0, -1));
+      {scrapeProgress && <p className="media-detail-empty" role="status">{scrapeSummary(scrapeProgress)}</p>}
+      {history.length > 0 && <button {...cardProps()} style={{ padding: 12, marginBottom: 12 }} onClick={() => {
+        setHistory(prev => prev.slice(0, -1));
         setQuery(""); onFocus(0);
-      }}><ArrowLeft size={16} />{series ? "返回影视库" : "返回上级目录"}</button>}
+      }}><ArrowLeft size={16} />返回上级目录</button>}
       {loading ? <div className="tv-panel" role="status">正在读取媒体库…</div> :
         error ? <div className="tv-panel" role="alert">{error}<button {...cardProps()} onClick={() => setRetry(n => n + 1)}>重试</button></div> :
-        source.kind === "webdav" ? (visibleEntries.length ? <div className="tv-card-row">{visibleEntries.map(entry =>
-          <button key={entry.full_path} {...cardProps()} onClick={() => {
-            if (entry.is_dir) { setHistory(prev => [...prev, entry.full_path]); setQuery(""); onFocus(0); }
-            else if (entry.stream_url) void play(entry.stream_url, entry.name, entry.full_path);
-          }}><div className="tv-card-media">{entry.is_dir ? <Folder /> : <Play />}</div><div className="tv-card-body"><div className="tv-card-title">{entry.name}</div></div></button>
-        )}</div> : <div className="tv-panel">{query.trim() ? "没有匹配的影视" : "此目录没有可播放的视频或子目录"}</div>) : <>
+        <>
           {resume.length > 0 && <><div className="tv-section-title">继续观看</div>
             <div className="tv-card-row">{resume.map(item => renderMedia(item, true))}</div></>}
-          {series && <div className="tv-section-title">{visible[0]?.series_title} · 选集</div>}
-          {visible.length ? <div className="tv-card-row tv-poster-grid">{visible.map(item => renderMedia(item))}</div> :
-            <div className="tv-panel">{query ? "没有匹配的影视" : "媒体库中没有可播放的视频"}</div>}
+          {folders.length > 0 && <div className="tv-card-row">{folders.map(entry => (
+            <button key={entry.full_path} {...cardProps()} onClick={() => {
+              setHistory(prev => [...prev, entry.full_path]); setQuery(""); onFocus(selected);
+            }}><div className="tv-card-media"><Folder /></div><div className="tv-card-body"><div className="tv-card-title">{entry.name}</div></div></button>
+          ))}</div>}
+          {visible.length > 0 && <div className="tv-card-row tv-poster-grid">{visible.map(item => renderMedia(item))}</div>}
+          {!visible.length && !folders.length && <div className="tv-panel">{query ? "没有匹配的影视" : "媒体库中没有可播放的视频"}</div>}
         </>}
     </>}
-  </div>;
+  </FeaturePage>;
 };
