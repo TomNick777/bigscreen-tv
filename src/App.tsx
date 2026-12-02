@@ -224,9 +224,9 @@ export const App: React.FC = () => {
 
   useTvInput(handleAction, !playback);
 
-  const handleSaveConfig = async (next: AppConfig) => {
+  const handleSaveConfig = async (next: AppConfig, previous = config) => {
     try {
-      const saved = await api.saveConfig(next, config);
+      const saved = await api.saveConfig(next, previous);
       setConfig(saved);
     } catch (error) {
       void loadConfig();

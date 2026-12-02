@@ -96,7 +96,7 @@ export function HomeView({ focusIndex, games, config, watchProgress, onFocus, on
       const key = streamKey(host.id, app);
       gameCards.push({ key, title: app, cover: null, label: host.name + " · 串流",
         open: () => api.launchMoonlightStream(host.moonlight_host || host.ip, app)
-          .then(() => recordActivity(key)).catch(e => onNotify(String(e))) });
+          .then(connected => { if (connected) recordActivity(key); }).catch(e => onNotify(String(e))) });
     }
   }
   const mediaCards = useMemo<Card[]>(() => [...media].sort((a, b) => b.item.updated_at - a.item.updated_at).map(({ source, item }) => {

@@ -32,6 +32,7 @@ if-addrs = "0.15"
 uuid = { version = "1", features = ["v4"] }
 roxmltree = "0.21"
 tempfile = "3"
+mdns-sd = "0.22.1"
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"

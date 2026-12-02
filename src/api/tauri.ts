@@ -159,9 +159,13 @@ export const api = {
 
   wakeOnLan: (mac: string) => safeInvoke<void>("wake_on_lan", { mac }),
   checkHostOnline: (ip: string) => safeInvoke<boolean>("check_host_online", { ip }, false),
+  discoverStreamingHosts: () =>
+    safeInvoke<{ name: string; ip: string }[]>("discover_streaming_hosts", undefined, []),
   fetchMoonlightApps: (host: string) => safeInvoke<string[]>("fetch_moonlight_apps", { host }, []),
+  pairMoonlightHost: (host: string, pin: string) =>
+    safeInvoke<void>("pair_moonlight_host", { host, pin }),
   launchMoonlightStream: (host: string, appName?: string) =>
-    safeInvoke<void>("launch_moonlight_stream", {
+    safeInvoke<boolean>("launch_moonlight_stream", {
       host,
       appName: appName || null,
     }),

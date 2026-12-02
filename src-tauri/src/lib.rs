@@ -48,6 +48,7 @@ pub fn run() {
         .manage(SystemBackupState::default())
         .manage(GamepadState::default())
         .manage(ProcessTracker::default())
+        .manage(streaming::StreamSession::default())
         .manage(web_viewer::WebViewerState::default())
         .manage(mobile_settings::MobileSettings::default())
         .manage(media_player::MediaPlayerState::new(&config::app_data_dir()))
@@ -103,7 +104,9 @@ pub fn run() {
             games::terminate_active_app,
             streaming::wake_on_lan,
             streaming::check_host_online,
+            streaming::discover_streaming_hosts,
             streaming::fetch_moonlight_apps,
+            streaming::pair_moonlight_host,
             streaming::launch_moonlight_stream,
             media_server::fetch_media_items,
             media_server::fetch_media_details,
