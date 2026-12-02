@@ -146,6 +146,7 @@ export const MediaView: React.FC<MediaViewProps> = ({
   }, [source, items, entries, watchProgress]);
   const filtered = useMemo(() => {
     const q = query.trim().toLocaleLowerCase();
+    if (!q) return library;
     return library.filter(item => [item.title, item.series_title, item.episode_title]
       .some(title => title?.toLocaleLowerCase().includes(q)));
   }, [library, query]);
@@ -171,9 +172,12 @@ export const MediaView: React.FC<MediaViewProps> = ({
       return [groups.get(key)?.item ?? item];
     });
   }, [filtered, groups]);
-  const lastWatched = (item: MediaItem) => watchProgress[mediaKey(source.id, item.id)]?.updated_at ?? 0;
-  const resume = filtered.filter(item => item.resume_seconds > 0)
-    .sort((a, b) => lastWatched(b) - lastWatched(a)).slice(0, 6);
+  const resume = useMemo(() => {
+    if (!source) return [];
+    return filtered.filter(item => item.resume_seconds > 0)
+      .map(item => ({ item, time: watchProgress[mediaKey(source.id, item.id)]?.updated_at ?? 0 }))
+      .sort((a, b) => b.time - a.time).slice(0, 6).map(entry => entry.item);
+  }, [filtered, source, watchProgress]);
   const sections = sources.length
     ? sources.map(s => ({ id: s.kind + s.id, label: s.name }))
     : [{ id: "library", label: "影视库" }];
@@ -219,7 +223,10 @@ export const MediaView: React.FC<MediaViewProps> = ({
       </div>
     </button>;
   };
-  const folders = entries.filter(entry => entry.is_dir && entry.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const folders = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    return entries.filter(entry => entry.is_dir && entry.name.toLowerCase().includes(term));
+  }, [entries, query]);
   if (detail && source?.id === detail.sourceId) {
     const key = seriesKey(detail.selection.item);
     const episodes = key ? groups.get(key)?.episodes ?? detail.selection.episodes : detail.selection.episodes;

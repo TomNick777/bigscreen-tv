@@ -1,5 +1,5 @@
 import { MediaPoster } from "./MediaPoster";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Film, Gamepad2, Tv } from "lucide-react";
 import { api, type BiliVideo } from "../api/tauri";
 import type { AppConfig, GameEntry, MediaItem } from "../types";
@@ -88,11 +88,12 @@ export function HomeView({ focusIndex, games, config, onFocus, onNotify, onLaunc
           .then(() => recordActivity(key)).catch(e => onNotify(String(e))) });
     }
   }
-  const mediaCards: Card[] = [...media].sort((a, b) => b.item.updated_at - a.item.updated_at).map(({ source, item }) => {
+  const mediaCards = useMemo<Card[]>(() => [...media].sort((a, b) => b.item.updated_at - a.item.updated_at).map(({ source, item }) => {
     const key = mediaKey(source, item.id);
     return { key, item, series: item.series_title ? JSON.stringify([source, item.series_title, item.poster_year]) : undefined, title: item.title, cover: item.poster_url, label: item.item_type.toLowerCase() === "episode" ? "剧集" : "影视",
       open: () => onPlayMedia(source, item) };
-  });
+  }), [media, onPlayMedia]);
+  const latestMedia = useMemo(() => latestPerSeries(mediaCards), [mediaCards]);
   const lastUsed = (card: Card) => Math.max(activity[card.key] ?? 0, card.lastPlayed ?? 0);
   const recent = [
     gameCards,
@@ -106,7 +107,7 @@ export function HomeView({ focusIndex, games, config, onFocus, onNotify, onLaunc
   const rows = [
     { title: "最近玩过和看过", cards: recent, empty: "启动游戏或播放影视后，会在这里显示。", icon: Gamepad2 },
     { title: "B站正在关注", cards: following, empty: feedStatus, icon: Tv },
-    { title: "最新更新的影视", cards: latestPerSeries(mediaCards), empty: mediaStatus, icon: Film },
+    { title: "最新更新的影视", cards: latestMedia, empty: mediaStatus, icon: Film },
     { title: "游戏", cards: gameCards, empty: "暂无本机或串流游戏", icon: Gamepad2 },
   ];
   let index = 0;
