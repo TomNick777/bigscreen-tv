@@ -54,7 +54,19 @@
   }
 
   window.addEventListener('keydown', e => {
+    if (e.key === 'F1') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      location.href = 'bigscreen://overlay';
+      return;
+    }
     if (e.altKey || e.metaKey || e.ctrlKey || e.target.closest?.('input,textarea,[contenteditable=true]')) return;
+    if (e.key === 'Escape' && !document.fullscreenElement) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      location.href = 'bigscreen://close';
+      return;
+    }
     const directions = {ArrowUp:[0,-1], ArrowDown:[0,1], ArrowLeft:[-1,0], ArrowRight:[1,0]};
     const video = [...document.querySelectorAll('video')].find(v => v.clientWidth && v.clientHeight);
     const playback = video && (watchPage || document.fullscreenElement);
@@ -71,12 +83,40 @@
     e.preventDefault();
     e.stopImmediatePropagation();
   }, true);
+  window.addEventListener('mouseup', e => {
+    if (e.button === 3) {
+      e.preventDefault();
+      location.href = 'bigscreen://close';
+    }
+  }, true);
   window.addEventListener('pointerdown', clearSelection, true);
-  window.addEventListener('DOMContentLoaded', () => {
+  function mountBackButton() {
+    if (!document.head || !document.body || document.getElementById('bigscreen-back-btn')) return;
     const style = document.createElement('style');
     style.textContent = `
       [data-big-focus] {outline:4px solid #66d9ff!important;outline-offset:-4px!important;border-radius:10px;scroll-margin:90px 16px 32px}
+      #bigscreen-back-btn {position:fixed;top:16px;left:16px;z-index:2147483647;padding:8px 14px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(15,20,30,0.82);color:#fff;font:600 13px/1.2 "Segoe UI","Microsoft YaHei UI",sans-serif;cursor:pointer;backdrop-filter:blur(10px);opacity:0;transition:opacity 220ms ease}
+      #bigscreen-back-btn.visible,#bigscreen-back-btn:hover {opacity:1}
     `;
     document.head.append(style);
-  }, {once:true});
+    const btn = document.createElement('button');
+    btn.id = 'bigscreen-back-btn';
+    btn.type = 'button';
+    btn.textContent = '← 返回 BigScreen (Esc)';
+    btn.addEventListener('click', () => { location.href = 'bigscreen://close'; });
+    document.body.append(btn);
+    let hideTimer;
+    const show = () => {
+      btn.classList.add('visible');
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => btn.classList.remove('visible'), 2500);
+    };
+    window.addEventListener('mousemove', show, {passive:true});
+    show();
+  }
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', mountBackButton, {once:true});
+  } else {
+    mountBackButton();
+  }
 })();

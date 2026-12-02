@@ -77,6 +77,7 @@ pub async fn fetch_media_items(
                 .header("X-Emby-Token", &server.api_key)
                 .send()
                 .await
+                .and_then(reqwest::Response::error_for_status)
                 .map_err(|e| e.to_string())?;
 
             let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
@@ -89,6 +90,17 @@ pub async fn fetch_media_items(
                     continue;
                 }
                 let title = it["Name"].as_str().unwrap_or("Untitled").to_string();
+                let item_type = it["Type"].as_str().unwrap_or("Video");
+                let series_title = it["SeriesName"].as_str().map(str::to_owned);
+                let poster_title = match item_type {
+                    "Episode" => series_title.clone(),
+                    "Movie" => Some(title.clone()),
+                    _ => None,
+                };
+                let poster_year = (item_type == "Movie")
+                    .then(|| it["ProductionYear"].as_u64())
+                    .flatten()
+                    .map(|year| year.to_string());
                 let overview = it["Overview"].as_str().map(|s| s.to_string());
                 let ticks = it["UserData"]["PlaybackPositionTicks"].as_f64().unwrap_or(0.0);
                 let resume_seconds = ticks / 10_000_000.0;
@@ -107,10 +119,10 @@ pub async fn fetch_media_items(
                     resume_seconds,
                     stream_url,
                     updated_at: it["DateCreated"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map_or(0, |d| d.timestamp()),
-                    series_title: it["SeriesName"].as_str().map(str::to_owned),
-                    poster_title: None,
-                    poster_year: None,
-                    item_type: it["Type"].as_str().unwrap_or("Video").to_string(),
+                    series_title,
+                    poster_title,
+                    poster_year,
+                    item_type: item_type.to_owned(),
                 });
             }
             Ok(out)
@@ -156,6 +168,18 @@ pub async fn fetch_media_items(
                 {
                     let rating_key = m["ratingKey"].as_str().unwrap_or_default().to_string();
                     let title = m["title"].as_str().unwrap_or("Untitled").to_string();
+                    let item_type = m["type"].as_str().unwrap_or("movie");
+                    let series_title = m["grandparentTitle"].as_str().map(str::to_owned);
+                    let poster_title = match item_type {
+                        "movie" | "show" => Some(title.clone()),
+                        "episode" => series_title.clone(),
+                        _ => None,
+                    };
+                    let poster_year = if item_type == "episode" {
+                        m["grandparentYear"].as_u64()
+                    } else {
+                        m["year"].as_u64()
+                    }.map(|year| year.to_string());
                     let overview = m["summary"].as_str().map(|s| s.to_string());
                     let thumb = m["thumb"].as_str().map(|t| {
                         format!("{base}{t}?X-Plex-Token={}", urlencoding::encode(&server.api_key))
@@ -180,10 +204,10 @@ pub async fn fetch_media_items(
                             resume_seconds: view_offset,
                             stream_url,
                             updated_at: m["updatedAt"].as_i64().or_else(|| m["addedAt"].as_i64()).unwrap_or_default(),
-                            series_title: m["grandparentTitle"].as_str().map(str::to_owned),
-                            poster_title: None,
-                            poster_year: None,
-                            item_type: m["type"].as_str().unwrap_or("movie").to_string(),
+                            series_title,
+                            poster_title,
+                            poster_year,
+                            item_type: item_type.to_owned(),
                         });
                     }
                 }

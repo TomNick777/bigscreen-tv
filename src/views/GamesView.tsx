@@ -2,10 +2,10 @@ import React, { useMemo, useState } from "react";
 import { Gamepad2, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import type { GameEntry } from "../types";
 
-import { useSecondaryNav } from "../hooks/useSecondaryNav";
+import { useBackHandler, useSecondaryNav } from "../hooks/useSecondaryNav";
 
-const sources = ["all", "steam", "nvidia", "custom"] as const;
-const labels = { all: "全部", steam: "Steam", nvidia: "NVIDIA App", custom: "自定义" };
+const sources = ["all", "steam", "custom"] as const;
+const labels = { all: "全部", steam: "Steam", custom: "自定义" };
 
 interface GamesViewProps {
   focusIndex: number;
@@ -41,6 +41,19 @@ export const GamesView: React.FC<GamesViewProps> = ({
     onFocus(0);
   });
 
+  useBackHandler(() => {
+    if (showAdd) {
+      setShowAdd(false);
+      return true;
+    }
+    if (query) {
+      setQuery("");
+      onFocus(0);
+      return true;
+    }
+    return false;
+  });
+
   const filteredGames = useMemo(() => {
     const q = query.trim().toLowerCase();
     return games.filter((g) => {
@@ -73,19 +86,20 @@ export const GamesView: React.FC<GamesViewProps> = ({
 
   return (
     <div>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 18 }}>
+      <div className="tv-page-heading">
         <div>
           <h2 style={{ margin: 0, fontSize: 28 }}>本机游戏库</h2>
           <p style={{ margin: "6px 0 0", color: "var(--text-secondary)" }}>
-            从 Steam 和 NVIDIA App 扫描已安装的游戏，也支持手动添加。
+            扫描已安装的 Steam 游戏，也可以手动添加本地游戏。
           </p>
         </div>
-        <div style={{ display: "flex", gap: 12 }}>
+        <div className="tv-page-actions">
           <button
             data-tv-idx={idxCounter++}
             className={`tv-btn ${focusIndex === idxCounter - 1 ? "focused" : ""}`}
             onMouseEnter={() => onFocus(0)}
             onClick={handleScan}
+            disabled={scanning}
           >
             <RefreshCw size={18} />
             {scanning ? "扫描中..." : "重新扫描游戏"}
@@ -103,21 +117,28 @@ export const GamesView: React.FC<GamesViewProps> = ({
       </div>
 
       {/* Filter & Search Bar */}
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 18 }}>
+      <div className="tv-filter-bar">
         {sources.map((source) => (
-          <span
+          <button
             key={source}
+            type="button"
             aria-current={filterSource === source ? "page" : undefined}
             className={`tv-btn ${filterSource === source ? "primary" : ""}`}
-            style={{ padding: "8px 18px", fontSize: 14, cursor: "default" }}
+            style={{ padding: "8px 18px", fontSize: 14 }}
+            onClick={() => {
+              setFilterSource(source);
+              onFocus(0);
+            }}
           >
             {source === "all" ? `全部 (${games.length})` : labels[source]}
-          </span>
+          </button>
         ))}
-        <div style={{ position: "relative", flex: 1, maxWidth: 320, marginLeft: "auto" }}>
+        <div style={{ position: "relative", flex: "1 1 166px", maxWidth: 320, marginLeft: "auto" }}>
           <Search size={16} style={{ position: "absolute", left: 12, top: 13, color: "var(--text-secondary)" }} />
           <input
+            data-tv-search=""
             className="tv-input"
+            aria-label="搜索游戏"
             style={{ paddingLeft: 36 }}
             placeholder="搜索游戏..."
             value={query}
@@ -128,34 +149,34 @@ export const GamesView: React.FC<GamesViewProps> = ({
 
       {showAdd && (
         <form className="tv-panel" onSubmit={handleAdd}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1.5fr 1fr auto", gap: 14, alignItems: "end" }}>
-            <div>
-              <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>游戏名称</div>
+          <div className="tv-form-grid">
+            <label>
+              <span className="tv-field-label">游戏名称</span>
               <input
                 className="tv-input"
                 placeholder="例如：黑神话：悟空"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
-            </div>
-            <div>
-              <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>可执行文件路径 (.exe)</div>
+            </label>
+            <label>
+              <span className="tv-field-label">可执行文件路径 (.exe)</span>
               <input
                 className="tv-input"
                 placeholder="D:\Games\MyGame\game.exe"
                 value={exePath}
                 onChange={(e) => setExePath(e.target.value)}
               />
-            </div>
-            <div>
-              <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>启动参数（可选）</div>
+            </label>
+            <label>
+              <span className="tv-field-label">启动参数（可选）</span>
               <input
                 className="tv-input"
                 placeholder="-fullscreen"
                 value={args}
                 onChange={(e) => setArgs(e.target.value)}
               />
-            </div>
+            </label>
             <button type="submit" className="tv-btn primary">保存</button>
           </div>
         </form>
@@ -170,7 +191,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
           </div>
         </div>
       ) : (
-        <div className="tv-card-row">
+        <div className="tv-card-row tv-poster-grid">
           {filteredGames.map((g) => {
             const idx = idxCounter++;
             return (

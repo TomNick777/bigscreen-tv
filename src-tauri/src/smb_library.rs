@@ -41,9 +41,9 @@ fn artwork(files: &HashMap<String, PathBuf>, stem: &str) -> Option<PathBuf> {
 }
 
 fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
-    let mut pending = vec![(root.to_owned(), None::<PathBuf>)];
+    let mut pending = vec![(root.to_owned(), None)];
     let mut items = Vec::new();
-    while let Some((dir, inherited_poster)) = pending.pop() {
+    while let Some((dir, inherited_art)) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if dir == root => {
@@ -81,14 +81,21 @@ fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
                 files.insert(name.to_lowercase(), entry.path());
             }
         }
-        let folder_art = artwork(&files, "poster")
+        let (inherited_poster, inherited_backdrop) = inherited_art.unwrap_or_default();
+        let folder_poster = artwork(&files, "poster")
             .or_else(|| artwork(&files, "folder"))
             .or(inherited_poster);
+        let folder_backdrop = artwork(&files, "fanart")
+            .or_else(|| artwork(&files, "backdrop"))
+            .or(inherited_backdrop);
         for child in children {
             let season = child
                 .file_name()
                 .is_some_and(|n| SEASON.is_match(&n.to_string_lossy()));
-            pending.push((child, if season { folder_art.clone() } else { None }));
+            pending.push((
+                child,
+                season.then(|| (folder_poster.clone(), folder_backdrop.clone())),
+            ));
         }
         for (path, updated_at) in videos {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -121,7 +128,11 @@ fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
             }
             let poster_url = artwork(&files, &format!("{stem}-poster"))
                 .or_else(|| artwork(&files, &stem))
-                .or_else(|| folder_art.clone())
+                .or_else(|| folder_poster.clone())
+                .map(|p| p.to_string_lossy().into_owned());
+            let backdrop_url = artwork(&files, &format!("{stem}-fanart"))
+                .or_else(|| artwork(&files, &format!("{stem}-backdrop")))
+                .or_else(|| folder_backdrop.clone())
                 .map(|p| p.to_string_lossy().into_owned());
             let stream_url = path.to_string_lossy().into_owned();
             items.push(MediaItem {
@@ -140,7 +151,7 @@ fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
                 stream_url,
                 updated_at,
                 overview: None,
-                backdrop_url: None,
+                backdrop_url,
                 resume_seconds: 0.0,
                 item_type: if episode { "Episode" } else { "Movie" }.into(),
             });
@@ -172,7 +183,7 @@ pub async fn fetch_smb_media(
         let items = scan(&root)?;
         for path in items
             .iter()
-            .filter_map(|it| it.poster_url.as_ref())
+            .flat_map(|it| [&it.poster_url, &it.backdrop_url].into_iter().flatten())
             .collect::<HashSet<_>>()
         {
             app.asset_protocol_scope()
@@ -183,86 +194,6 @@ pub async fn fetch_smb_media(
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn lookup_media_poster(
-    title: String,
-    year: Option<String>,
-    episode: bool,
-) -> Result<Option<String>, String> {
-    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::Client::builder()
-            .user_agent("BigScreenTV/0.1 (desktop media library)")
-            .timeout(Duration::from_secs(6))
-            .build()
-            .expect("HTTP client")
-    });
-    let kind = if episode { "电视剧" } else { "电影" };
-    let mut candidates = vec![title.clone(), format!("{title} ({kind})")];
-    if let Some(y) = &year {
-        candidates.push(format!("{title} ({y}年{kind})"));
-    }
-    let names = candidates.join("|");
-    let pages: serde_json::Value = CLIENT
-        .get("https://zh.wikipedia.org/w/api.php")
-        .query(&[
-            ("action", "query"),
-            ("prop", "pageimages|description"),
-            ("pilicense", "any"),
-            ("pithumbsize", "480"),
-            ("redirects", "1"),
-            ("converttitles", "1"),
-            ("format", "json"),
-            ("formatversion", "2"),
-            ("titles", names.as_str()),
-        ])
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some(rows) = pages["query"]["pages"].as_array() else {
-        return Err("海报服务暂时不可用".into());
-    };
-    let markers: &[&str] = if episode {
-        &["剧", "劇", "电视", "電視", "動畫", "动画", "影集", "series"]
-    } else {
-        &["电影", "電影", "動畫片", "动画片", "film"]
-    };
-    let mut best = None;
-    for page in rows {
-        let detail = format!(
-            "{} {}",
-            page["title"].as_str().unwrap_or_default(),
-            page["description"].as_str().unwrap_or_default()
-        );
-        if !markers.iter().any(|word| detail.contains(word)) {
-            continue;
-        }
-        let thumbnail = &page["thumbnail"];
-        let Some(url) = thumbnail["source"].as_str() else {
-            continue;
-        };
-        if !url.starts_with("https://")
-            || thumbnail["width"].as_i64() >= thumbnail["height"].as_i64()
-        {
-            continue;
-        }
-        let exact_year = year.as_ref().is_some_and(|y| detail.contains(y));
-        if exact_year {
-            return Ok(Some(url.to_owned()));
-        }
-        static DATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(19|20)\d{2}").unwrap());
-        if year.is_some() && DATED.is_match(&detail) {
-            continue;
-        }
-        best = Some(url.to_owned());
-    }
-    Ok(best)
 }
 
 #[tauri::command]

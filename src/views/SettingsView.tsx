@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Download, Monitor, Plus, RefreshCw, Save, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
+import { CheckCircle2, Download, Image, Monitor, Plus, RefreshCw, Save, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api, isTauriEnv } from "../api/tauri";
+import { clearPosterCache } from "./MediaPoster";
 import type { useAppUpdate } from "../hooks/useAppUpdate";
 import type {
   AppConfig,
@@ -35,6 +36,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [tools, setTools] = useState<ToolStatus[]>([]);
   const [downloading, setDownloading] = useState<Record<string, DownloadProgress>>({});
   const [manualPaths, setManualPaths] = useState<Record<string, string>>({});
+  const [tmdbKey, setTmdbKey] = useState(config.tmdb_api_key ?? "");
 
   // Media server form
   const [srvKind, setSrvKind] = useState<MediaServerKind>("jellyfin");
@@ -147,6 +149,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setShUser("");
     setShPass("");
     onNotify("已添加网络共享目录");
+  };
+
+  const handleSaveArtwork = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const key = tmdbKey.trim() || null;
+    try {
+      await onSaveConfig({ ...config, tmdb_api_key: key });
+      if (key !== config.tmdb_api_key) clearPosterCache();
+      setTmdbKey(key ?? "");
+      onNotify("已保存图像获取设置");
+    } catch (error) {
+      onNotify(`保存图像获取设置失败：${String(error)}`);
+    }
   };
 
   let idx = 0;
@@ -444,17 +459,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* NAS Media Servers */}
       <div className="tv-panel">
         <div style={{ fontSize: 19, fontWeight: 700, marginBottom: 14 }}>NAS 媒体服务器 (Jellyfin / Emby / Plex)</div>
-        <form onSubmit={handleAddServer} style={{ display: "grid", gridTemplateColumns: "120px 1fr 1.4fr 1fr 1fr auto", gap: 10, marginBottom: 14 }}>
-          <select className="tv-select" value={srvKind} onChange={(e) => setSrvKind(e.target.value as MediaServerKind)}>
+        <form onSubmit={handleAddServer} className="tv-form-grid">
+          <select className="tv-select" aria-label="媒体服务器类型" value={srvKind} onChange={(e) => setSrvKind(e.target.value as MediaServerKind)}>
             <option value="jellyfin">Jellyfin</option>
             <option value="emby">Emby</option>
             <option value="plex">Plex</option>
           </select>
-          <input className="tv-input" placeholder="名称" value={srvName} onChange={(e) => setSrvName(e.target.value)} />
-          <input className="tv-input" placeholder="http://192.168.1.10:8096" value={srvUrl} onChange={(e) => setSrvUrl(e.target.value)} />
-          <input className="tv-input" placeholder="API Key / Token" value={srvKey} onChange={(e) => setSrvKey(e.target.value)} />
-          <input className="tv-input" placeholder="User ID (Jellyfin/Emby)" value={srvUser} onChange={(e) => setSrvUser(e.target.value)} />
-          <button type="submit" className="tv-btn primary"><Plus size={16} /></button>
+          <input className="tv-input" aria-label="媒体服务器名称" placeholder="名称" value={srvName} onChange={(e) => setSrvName(e.target.value)} />
+          <input className="tv-input" aria-label="媒体服务器地址" placeholder="http://192.168.1.10:8096" value={srvUrl} onChange={(e) => setSrvUrl(e.target.value)} />
+          <input className="tv-input" aria-label="媒体服务器 API Key 或 Token" placeholder="API Key / Token" value={srvKey} onChange={(e) => setSrvKey(e.target.value)} />
+          <input className="tv-input" aria-label="Jellyfin 或 Emby 用户 ID" placeholder="用户 ID" value={srvUser} onChange={(e) => setSrvUser(e.target.value)} />
+          <button type="submit" className="tv-btn primary" aria-label="添加媒体服务器"><Plus size={16} /></button>
         </form>
         {config.media_servers.map((s) => (
           <div key={s.id} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)", marginBottom: 6 }}>
@@ -473,16 +488,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* SMB / WebDAV */}
       <div className="tv-panel">
         <div style={{ fontSize: 19, fontWeight: 700, marginBottom: 14 }}>NAS 共享目录 (SMB / WebDAV)</div>
-        <form onSubmit={handleAddShare} style={{ display: "grid", gridTemplateColumns: "120px 1fr 1.6fr 1fr 1fr auto", gap: 10, marginBottom: 14 }}>
-          <select className="tv-select" value={shKind} onChange={(e) => setShKind(e.target.value as NetworkShareKind)}>
+        <form onSubmit={handleAddShare} className="tv-form-grid">
+          <select className="tv-select" aria-label="共享目录类型" value={shKind} onChange={(e) => setShKind(e.target.value as NetworkShareKind)}>
             <option value="smb">SMB</option>
             <option value="webdav">WebDAV</option>
           </select>
-          <input className="tv-input" placeholder="名称" value={shName} onChange={(e) => setShName(e.target.value)} />
-          <input className="tv-input" placeholder="\\192.168.1.10\Movies 或 https://..." value={shPath} onChange={(e) => setShPath(e.target.value)} />
-          <input className="tv-input" placeholder="用户名 (WebDAV可选)" value={shUser} onChange={(e) => setShUser(e.target.value)} />
-          <input className="tv-input" type="password" placeholder="密码" value={shPass} onChange={(e) => setShPass(e.target.value)} />
-          <button type="submit" className="tv-btn primary"><Plus size={16} /></button>
+          <input className="tv-input" aria-label="共享目录名称" placeholder="名称" value={shName} onChange={(e) => setShName(e.target.value)} />
+          <input className="tv-input" aria-label="共享目录地址" placeholder={shKind === "smb" ? "SMB 路径" : "WebDAV 地址"} value={shPath} onChange={(e) => setShPath(e.target.value)} />
+          <input className="tv-input" aria-label="WebDAV 用户名" placeholder="WebDAV 用户名" value={shUser} onChange={(e) => setShUser(e.target.value)} />
+          <input className="tv-input" type="password" aria-label="WebDAV 密码" placeholder="密码" value={shPass} onChange={(e) => setShPass(e.target.value)} />
+          <button type="submit" className="tv-btn primary" aria-label="添加共享目录"><Plus size={16} /></button>
         </form>
         {config.network_shares.map((s) => (
           <div key={s.id} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", borderRadius: 10, background: "rgba(255,255,255,0.04)", marginBottom: 6 }}>
@@ -497,6 +512,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         ))}
       </div>
+
+      <section className="tv-panel artwork-settings" aria-labelledby="artwork-settings-title">
+        <h3 id="artwork-settings-title"><Image size={20} aria-hidden="true" /> 影视图像获取</h3>
+        <p>缺少海报时会按片名、年份和类型自动补图。Bangumi、TVmaze 和维基百科可直接使用。填写 TMDB API Key 或只读令牌后，会优先使用 TMDB。</p>
+        <form onSubmit={handleSaveArtwork}>
+          <label>
+            <span>TMDB API Key 或只读令牌</span>
+            <input type="password" autoComplete="off" className="tv-input" value={tmdbKey} onChange={e => setTmdbKey(e.target.value)} />
+          </label>
+          <button type="submit" data-tv-idx={idx} onMouseEnter={() => onFocus(idx)}
+            className={`tv-btn primary ${focusIndex === idx ? "focused" : ""}`}>
+            <Save size={16} /> 保存图像获取设置
+          </button>
+        </form>
+        <div className="artwork-credits">
+          公开图源包括 <a href="https://bgm.tv/" target="_blank" rel="noreferrer">Bangumi</a>、
+          <a href="https://www.tvmaze.com/" target="_blank" rel="noreferrer">TVmaze</a>、
+          <a href="https://zh.wikipedia.org/" target="_blank" rel="noreferrer">维基百科</a>。
+          <div className="artwork-tmdb-credit">
+            <a href="https://www.themoviedb.org/" target="_blank" rel="noreferrer">
+              <img src="/tmdb-logo.svg" alt="TMDB" width="35" height="25" />
+            </a>
+            <span lang="en">This product uses the TMDB API but is not endorsed or certified by TMDB.</span>
+          </div>
+        </div>
+      </section>
     </div>
   );
 };

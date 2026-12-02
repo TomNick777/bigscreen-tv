@@ -9,10 +9,17 @@ export type TvAction =
   | "back"
   | "tab_prev"
   | "tab_next"
+  | "tab_1"
+  | "tab_2"
+  | "tab_3"
+  | "tab_4"
+  | "tab_5"
+  | "tab_6"
   | "section_prev"
   | "section_next"
   | "search"
-  | "menu";
+  | "menu"
+  | "help";
 
 export interface DisplaySettings {
   tv_monitor_name: string | null;
@@ -79,6 +86,7 @@ export interface AppConfig {
   streaming_hosts: StreamingHost[];
   media_servers: MediaServer[];
   network_shares: NetworkShare[];
+  tmdb_api_key: string | null;
   bilibili_mode: "web" | "wiliwili";
   ui_sounds: boolean;
   streaming_quality: StreamingQuality;
@@ -103,7 +111,7 @@ export interface AudioDeviceInfo {
 export interface GameEntry {
   id: string;
   name: string;
-  source: "steam" | "nvidia" | "custom";
+  source: "steam" | "custom";
   last_played_at?: number | null;
   launch_target: string;
   args: string | null;

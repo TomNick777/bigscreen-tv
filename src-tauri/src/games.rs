@@ -26,7 +26,7 @@ pub struct ProcessTracker {
 pub struct GameEntry {
     pub id: String,
     pub name: String,
-    pub source: String, // "steam" | "nvidia" | "custom"
+    pub source: String, // "steam" | "custom"
     pub launch_target: String,
     pub args: Option<String>,
     pub cover_url: Option<String>,
@@ -179,86 +179,6 @@ fn find_steam_cover_url(steam_root: &Path, appid: &str) -> Option<String> {
     ))
 }
 
-fn add_nvidia_games(games: &mut Vec<GameEntry>, storage: &Path) {
-    let Ok(file) = fs::File::open(storage) else {
-        return;
-    };
-    let Ok(data) = serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file))
-    else {
-        return;
-    };
-    let Some(entries) = data["Applications"].as_array() else {
-        return;
-    };
-    let mut known_paths: HashSet<String> = games
-        .iter()
-        .map(|g| g.launch_target.to_lowercase())
-        .collect();
-    for entry in entries {
-        let app = &entry["Application"];
-        if app["IsCreativeApplication"] == true
-            || (app["IsOpsSupported"] != true && app["IsStreamingSupported"] != true)
-        {
-            continue;
-        }
-        let (Some(id), Some(name), Some(root), Some(files)) = (
-            entry["LocalId"].as_u64(),
-            app["DisplayName"].as_str(),
-            app["InstallDirectory"].as_str(),
-            app["ImageFiles"].as_array(),
-        ) else {
-            continue;
-        };
-        if name.trim().is_empty()
-            || games
-                .iter()
-                .any(|g| g.source == "steam" && g.name.eq_ignore_ascii_case(name))
-        {
-            continue;
-        }
-        // Launch an installed executable directly. LaunchCmd may contain a shell script.
-        let install_dir = Path::new(root);
-        let Some(path) = files
-            .iter()
-            .filter_map(|p| p.as_str())
-            .map(Path::new)
-            .find(|p| {
-                p.is_absolute()
-                    && p.starts_with(install_dir)
-                    && p.is_file()
-                    && p.extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-            })
-        else {
-            continue;
-        };
-        if known_paths.contains(&path.to_string_lossy().to_lowercase()) {
-            continue;
-        }
-        let launcher = path.with_file_name(format!(
-            "{} Launcher.exe",
-            path.file_stem().unwrap_or_default().to_string_lossy()
-        ));
-        let path = if app["Version"] == "battlenet" && launcher.is_file() {
-            launcher.as_path()
-        } else {
-            path
-        };
-        let target = path.to_string_lossy().into_owned();
-        if known_paths.insert(target.to_lowercase()) {
-            games.push(GameEntry {
-                id: format!("nvidia_{id}"),
-                name: name.to_string(),
-                source: "nvidia".to_string(),
-                launch_target: target,
-                args: None,
-                cover_url: None,
-                last_played_at: None,
-            });
-        }
-    }
-}
-
 #[tauri::command]
 pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEntry>, String> {
     let mut games = Vec::new();
@@ -335,13 +255,6 @@ pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEnt
         }
     }
 
-    if let Some(local) = dirs::data_local_dir() {
-        add_nvidia_games(
-            &mut games,
-            &local.join("NVIDIA Corporation/NVIDIA App/NvBackend/ApplicationStorage.json"),
-        );
-    }
-
     games.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(games)
 }
@@ -407,11 +320,6 @@ pub fn launch_game(
     }
 
     let mut cmd = std::process::Command::new(&launch_target);
-    if source == "nvidia" {
-        if let Some(dir) = Path::new(&launch_target).parent() {
-            cmd.current_dir(dir);
-        }
-    }
     if let Some(ref a) = args {
         let parts: Vec<&str> = a.split_whitespace().collect();
         cmd.args(parts);

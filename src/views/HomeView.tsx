@@ -115,8 +115,8 @@ export function HomeView({ focusIndex, games, config, onFocus, onNotify, onLaunc
     {row.cards.length ? <div className="home-shelf">{row.cards.map(card => {
       const idx = index++;
       return <button key={card.key} data-tv-idx={idx} className={`tv-card ${focusIndex === idx ? "focused" : ""}`}
-        onMouseEnter={() => { onFocus(idx); onBackdropChange(card.cover); }} onClick={card.open}>
-        <div className="tv-card-media">{card.item ? <MediaPoster item={card.item} /> : card.cover ? <img loading="lazy" src={card.cover} referrerPolicy="no-referrer" alt="" /> : <row.icon size={38} />}</div>
+        onMouseEnter={() => { onFocus(idx); onBackdropChange(card.item?.backdrop_url || card.cover); }} onClick={card.open}>
+        <div className="tv-card-media">{card.item ? <MediaPoster item={card.item} landscape /> : card.cover ? <img loading="lazy" src={card.cover} referrerPolicy="no-referrer" alt="" /> : <row.icon size={38} />}</div>
         <div className="tv-card-body"><div className="tv-card-title">{card.title}</div><div className="tv-card-meta">{card.label}</div></div>
       </button>;
     })}</div> : <p className="home-empty">{row.empty}</p>}

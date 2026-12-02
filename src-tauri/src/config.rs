@@ -114,6 +114,7 @@ pub struct AppConfig {
     pub streaming_hosts: Vec<StreamingHost>,
     pub media_servers: Vec<MediaServer>,
     pub network_shares: Vec<NetworkShare>,
+    pub tmdb_api_key: Option<String>,
     /// "web" | "wiliwili"
     pub bilibili_mode: String,
     pub ui_sounds: bool,
@@ -129,6 +130,7 @@ impl Default for AppConfig {
             streaming_hosts: Vec::new(),
             media_servers: Vec::new(),
             network_shares: Vec::new(),
+            tmdb_api_key: None,
             bilibili_mode: "web".to_string(),
             ui_sounds: true,
             streaming_quality: StreamingQuality::default(),

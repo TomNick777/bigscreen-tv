@@ -29,6 +29,7 @@ const defaultConfig: AppConfig = {
   streaming_hosts: [],
   media_servers: [],
   network_shares: [],
+  tmdb_api_key: null,
   bilibili_mode: "web",
   ui_sounds: true,
   streaming_quality: {
@@ -54,7 +55,11 @@ function fetchSmbMedia(shareId: string) {
   const cached = smbLibraries.get(shareId);
   if (cached && cached.expires > Date.now()) return cached.request;
   const request = safeInvoke<MediaItem[]>("fetch_smb_media", { shareId }, []).then(items =>
-    items.map(item => item.poster_url ? { ...item, poster_url: convertFileSrc(item.poster_url) } : item)
+    items.map(item => ({
+      ...item,
+      poster_url: item.poster_url && convertFileSrc(item.poster_url),
+      backdrop_url: item.backdrop_url && convertFileSrc(item.backdrop_url),
+    }))
   );
   const entry = { request, expires: Infinity };
   smbLibraries.set(shareId, entry);
@@ -129,8 +134,8 @@ export const api = {
   fetchMediaItems: (serverId: string, parentId?: string) =>
     safeInvoke<MediaItem[]>("fetch_media_items", { serverId, parentId: parentId || null }, []),
   fetchSmbMedia,
-  lookupMediaPoster: (title: string, year: string | null, episode: boolean) =>
-    safeInvoke<string | null>("lookup_media_poster", { title, year, episode }, null),
+  lookupMediaPoster: (title: string, year: string | null, episode: boolean, excludedUrls: string[]) =>
+    safeInvoke<string | null>("lookup_media_poster", { title, year, episode, excludedUrls }, null),
   mediaFrame: async (path: string) => {
     const frame = await safeInvoke<string | null>("media_frame", { path }, null);
     return frame && convertFileSrc(frame);

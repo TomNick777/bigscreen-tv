@@ -1,8 +1,8 @@
 import { gameKey, recordActivity } from "./utils/activity";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Film, Gamepad2, Home, Monitor, Settings, Tv, Wifi } from "lucide-react";
 import { api } from "./api/tauri";
-import { stepSecondaryNav } from "./hooks/useSecondaryNav";
+import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
 import type { AppConfig, GameEntry, TabId, TvAction } from "./types";
 import { findNextFocusable } from "./utils/spatialNav";
@@ -35,6 +35,8 @@ export const App: React.FC = () => {
   const [backdropUrl, setBackdropUrl] = useState<string | null>(null);
   const [clock, setClock] = useState("");
   const [toast, setToast] = useState<string | null>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const content = useRef<HTMLElement>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -80,11 +82,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     const el = document.querySelector(`[data-tv-idx="${bodyFocusIdx}"]`);
     if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
     }
   }, [bodyFocusIdx, activeTab]);
 
   const switchTab = useCallback((tab: TabId) => {
+    content.current?.scrollTo(0, 0);
     setActiveTab(tab);
     setBodyFocusIdx(0);
     setBackdropUrl(null);
@@ -93,6 +96,18 @@ export const App: React.FC = () => {
   const handleAction = useCallback(
     (action: TvAction) => {
       const soundOn = config?.ui_sounds ?? true;
+      if (action === "help") {
+        tvSound.nav(soundOn);
+        setShowShortcuts((prev) => !prev);
+        return;
+      }
+      if (showShortcuts) {
+        if (action === "back") {
+          tvSound.back(soundOn);
+          setShowShortcuts(false);
+        }
+        return;
+      }
       if (action === "menu") {
         tvSound.confirm(soundOn);
         api.toggleOverlay(true);
@@ -105,8 +120,43 @@ export const App: React.FC = () => {
         switchTab(TABS[(current + delta + TABS.length) % TABS.length].id);
         return;
       }
+      if (
+        action === "tab_1" ||
+        action === "tab_2" ||
+        action === "tab_3" ||
+        action === "tab_4" ||
+        action === "tab_5" ||
+        action === "tab_6"
+      ) {
+        const tabIdx = Number(action.slice(4)) - 1;
+        if (TABS[tabIdx]) {
+          tvSound.nav(soundOn);
+          switchTab(TABS[tabIdx].id);
+        }
+        return;
+      }
       if (action === "section_prev" || action === "section_next") {
         if (stepSecondaryNav(action === "section_prev" ? -1 : 1)) tvSound.nav(soundOn);
+        return;
+      }
+      if (action === "search") {
+        const searchInput = document.querySelector<HTMLInputElement>("[data-tv-search]");
+        if (searchInput) {
+          tvSound.nav(soundOn);
+          searchInput.focus();
+          searchInput.select();
+        }
+        return;
+      }
+      if (action === "back") {
+        if (dispatchBackAction()) {
+          tvSound.back(soundOn);
+          return;
+        }
+        if (activeTab !== "home") {
+          tvSound.back(soundOn);
+          switchTab("home");
+        }
         return;
       }
 
@@ -127,7 +177,7 @@ export const App: React.FC = () => {
         currentEl?.click();
       }
     },
-    [activeTab, bodyFocusIdx, config?.ui_sounds, switchTab]
+    [activeTab, bodyFocusIdx, config?.ui_sounds, showShortcuts, switchTab]
   );
 
   useTvInput(handleAction);
@@ -173,18 +223,26 @@ export const App: React.FC = () => {
       <header className="tv-topbar">
         <nav className="tv-nav-pills" aria-label="主导航">
           {TABS.map((tab) => (
-            <span key={tab.id} className={`tv-nav-pill ${activeTab === tab.id ? "active" : ""}`}
-              aria-current={activeTab === tab.id ? "page" : undefined}>
+            <button
+              key={tab.id}
+              type="button"
+              className={`tv-nav-pill ${activeTab === tab.id ? "active" : ""}`}
+              aria-current={activeTab === tab.id ? "page" : undefined}
+              onClick={() => {
+                tvSound.nav(config.ui_sounds);
+                switchTab(tab.id);
+              }}
+            >
               {tab.icon}
               <span>{tab.label}</span>
-            </span>
+            </button>
           ))}
         </nav>
 
         <div className="tv-status-cluster">
           <span className="tv-status-badge">
             <Gamepad2 size={16} color={gamepadCount > 0 ? "#34d399" : "#94a3b8"} />
-            {gamepadCount > 0 ? `${gamepadCount} 手柄已连接` : "未连接手柄"}
+            {gamepadCount > 0 ? `${gamepadCount} 手柄已连接` : "未连接手柄 · 键鼠模式"}
           </span>
           <span className="tv-status-badge">
             <Monitor size={16} color="#60a5fa" />
@@ -194,7 +252,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <main className="tv-content">
+      <main className="tv-content" ref={content}>
         {activeTab === "home" && (
           <HomeView
             focusIndex={bodyFocusIdx}
@@ -273,7 +331,7 @@ export const App: React.FC = () => {
       </main>
 
       {toast && (
-        <div
+        <div role="status"
           style={{
             position: "fixed",
             bottom: 72,
@@ -292,16 +350,65 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {showShortcuts && (
+        <div
+          className="shortcuts-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="鼠标与键盘快捷键"
+          onClick={() => setShowShortcuts(false)}
+        >
+          <div className="shortcuts-modal" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 18 }}>
+              <h2 style={{ margin: 0, fontSize: 22 }}>鼠标与键盘快捷键</h2>
+              <button type="button" className="tv-btn" style={{ padding: "8px 14px", fontSize: 14 }} onClick={() => setShowShortcuts(false)}>
+                关闭 (Esc)
+              </button>
+            </div>
+            <div className="shortcuts-grid">
+              <div className="shortcuts-row"><span className="tv-keycap">方向键 / WASD</span><span>移动焦点</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">Enter / 空格 / 左键</span><span>确认 / 启动</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">Esc / Backspace / 侧键返回</span><span>返回上一级 / 回首页</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">Q / E 或 1 - 6</span><span>切换主页面 / 点击顶部导航</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">[ / ]</span><span>切换页内栏目 / 点击栏目</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">/ 或 Ctrl+F</span><span>聚焦页面搜索框</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">F1 / M</span><span>呼出或关闭控制中心</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">?</span><span>打开或关闭快捷键说明</span></div>
+              <div className="shortcuts-row"><span className="tv-keycap">B 站播放页 Esc / 左上角按钮</span><span>退出内嵌播放器返回主界面</span></div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <footer className="tv-footer">
         <div className="tv-hints">
-          <span className="tv-hint-item"><span className="tv-keycap">A</span> 确认 / 启动</span>
-          <span className="tv-hint-item"><span className="tv-keycap">LB / RB</span> 切换页面</span>
-          <span className="tv-hint-item"><span className="tv-keycap">LT / RT</span> 切换页内栏目</span>
-          <span className="tv-hint-item"><span className="tv-keycap">Home / F1</span> 呼出控制中心</span>
+          {gamepadCount > 0 ? (
+            <>
+              <span className="tv-hint-item"><span className="tv-keycap">A</span> 确认 / 启动</span>
+              <span className="tv-hint-item"><span className="tv-keycap">LB / RB</span> 切换页面</span>
+              <span className="tv-hint-item"><span className="tv-keycap">LT / RT</span> 切换页内栏目</span>
+              <span className="tv-hint-item"><span className="tv-keycap">Home / F1</span> 呼出控制中心</span>
+            </>
+          ) : (
+            <>
+              <span className="tv-hint-item"><span className="tv-keycap">方向键 / WASD</span> 移动</span>
+              <span className="tv-hint-item"><span className="tv-keycap">Enter / 点击</span> 确认</span>
+              <span className="tv-hint-item"><span className="tv-keycap">Q / E · 1-6</span> 切换页面</span>
+              <span className="tv-hint-item tv-hint-optional"><span className="tv-keycap">[ / ]</span> 切换栏目</span>
+              <span className="tv-hint-item"><span className="tv-keycap">Esc</span> 返回</span>
+              <span className="tv-hint-item tv-hint-optional"><span className="tv-keycap">/</span> 搜索</span>
+              <span className="tv-hint-item tv-hint-optional"><span className="tv-keycap">F1</span> 控制中心</span>
+            </>
+          )}
         </div>
-        <button className="tv-btn" style={{ padding: "8px 16px", fontSize: 14 }} onClick={() => api.toggleOverlay(true)}>
-          打开控制中心
-        </button>
+        <div style={{ display: "flex", gap: 10 }}>
+          <button type="button" className="tv-btn" style={{ padding: "8px 16px", fontSize: 14 }} onClick={() => setShowShortcuts((s) => !s)}>
+            快捷键 (?)
+          </button>
+          <button type="button" className="tv-btn" style={{ padding: "8px 16px", fontSize: 14 }} onClick={() => api.toggleOverlay(true)}>
+            打开控制中心
+          </button>
+        </div>
       </footer>
     </div>
   );

@@ -36,7 +36,8 @@ export function BilibiliView({ focusIndex, onFocus, onError }: Props) {
     return () => { active = false; };
   }, [feed, page, offset, attempt]);
 
-  useSecondaryNav(feedIds.length, feedIds.indexOf(feed), index => {
+  const selectFeed = (index: number) => {
+    if (feedIds[index] === feed) return;
     setFeed(feedIds[index]);
     setPage(1);
     setOffset("");
@@ -45,7 +46,9 @@ export function BilibiliView({ focusIndex, onFocus, onError }: Props) {
     setNeedsLogin(false);
     setNext(null);
     onFocus(0);
-  });
+  };
+
+  useSecondaryNav(feedIds.length, feedIds.indexOf(feed), selectFeed);
 
   function focusProps(index: number) {
     return {
@@ -58,24 +61,27 @@ export function BilibiliView({ focusIndex, onFocus, onError }: Props) {
   return <section className="bili-feed">
     <header><div><strong>哔哩哔哩</strong><h2>{feeds[feed]}</h2></div>
       <nav aria-label="视频栏目">
-        {feedIds.map(id => (
-          <span key={id} aria-current={feed === id ? "true" : undefined}>{feeds[id]}</span>
+        {feedIds.map((id, index) => (
+          <button key={id} type="button" aria-current={feed === id ? "true" : undefined} onClick={() => selectFeed(index)}>
+            {feeds[id]}
+          </button>
         ))}
       </nav>
-      <button {...focusProps(0)} onClick={() => {
-        if (loading) return;
-        if (error || needsLogin) setAttempt(n => n + 1);
-        else if (feed === "following") { setOffset(next || ""); setAttempt(n => n + 1); }
-        else setPage(n => n + 1);
-      }}>{loading ? "加载中…" : error ? "重新加载" : feed === "following" ? next ? "下一页" : "刷新" : "换一批"}</button>
-      {feed !== "popular" && <button {...focusProps(1)} onClick={() => api.openBilibiliLogin().catch(e => onError(String(e)))}>登录 B 站</button>}
+      <div className="tv-page-actions">
+        <button {...focusProps(0)} disabled={loading} onClick={() => {
+          if (error || needsLogin) setAttempt(n => n + 1);
+          else if (feed === "following") { setOffset(next || ""); setAttempt(n => n + 1); }
+          else setPage(n => n + 1);
+        }}>{loading ? "加载中…" : error ? "重新加载" : needsLogin ? "刷新" : feed === "following" ? next ? "下一页" : "刷新" : "换一批"}</button>
+        {feed !== "popular" && <button {...focusProps(1)} onClick={() => api.openBilibiliLogin().catch(e => onError(String(e)))}>登录 B 站</button>}
+      </div>
     </header>
-    {needsLogin && !error && <p>登录 B 站后按 B 返回，再选择「刷新」查看关注动态。</p>}
+    {needsLogin && !error && <p>登录后返回此页，选择「刷新」重新加载。</p>}
     {!needsLogin && !loading && !error && !videos.length && <p>当前没有视频</p>}
     {error && <p role="alert">{error}</p>}
     <div className="bili-grid">{videos.map((video, index) => <button key={video.bvid} {...focusProps(index + 2)}
       onClick={() => api.openBilibili(video.bvid).catch(e => onError(String(e)))}>
-      <div className="bili-cover"><img src={video.pic.replace(/^http:/, "https:")} referrerPolicy="no-referrer" alt="" />
+      <div className="bili-cover"><img loading="lazy" src={video.pic.replace(/^http:/, "https:")} referrerPolicy="no-referrer" alt="" />
         <time>{Math.floor(video.duration / 60)}:{String(video.duration % 60).padStart(2, "0")}</time></div>
       <h3>{video.title}</h3><small>{video.owner.name}</small>
     </button>)}</div>

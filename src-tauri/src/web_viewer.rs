@@ -15,6 +15,7 @@ async fn open(app: AppHandle, url: &str, title: &str, mode: InputMode) -> Result
         view.close().map_err(|e| e.to_string())?;
     }
     let window = app.get_window("main").ok_or("主窗口未就绪")?;
+    let nav_app = app.clone();
     let popup_app = app.clone();
     let builder = WebviewBuilder::new(
         "web-viewer",
@@ -22,7 +23,26 @@ async fn open(app: AppHandle, url: &str, title: &str, mode: InputMode) -> Result
     )
     .auto_resize()
     .initialization_script(include_str!("video_view.js"))
-    .on_navigation(|url| url.scheme() == "https")
+    .on_navigation(move |url| {
+        if url.scheme() == "bigscreen" {
+            let app = nav_app.clone();
+            match url.host_str() {
+                Some("close") => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = close_web_viewer(app);
+                    });
+                }
+                Some("overlay") => {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::windows_sys::toggle_overlay(app, Some(true));
+                    });
+                }
+                _ => {}
+            }
+            return false;
+        }
+        url.scheme() == "https"
+    })
     .on_new_window(move |url, _| {
         if url.scheme() == "https" {
             if let Some(view) = popup_app.get_webview("web-viewer") {

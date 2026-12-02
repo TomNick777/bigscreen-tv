@@ -1,6 +1,7 @@
 mod config;
 mod gamepad;
 mod games;
+mod media_artwork;
 mod nas_media;
 mod smb_library;
 mod streaming;
@@ -80,7 +81,7 @@ pub fn run() {
             streaming::launch_moonlight_stream,
             nas_media::fetch_media_items,
             smb_library::fetch_smb_media,
-            smb_library::lookup_media_poster,
+            media_artwork::lookup_media_poster,
             smb_library::media_frame,
             nas_media::browse_network_share,
             nas_media::play_with_mpv,

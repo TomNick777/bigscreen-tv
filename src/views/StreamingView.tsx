@@ -2,6 +2,7 @@ import { recordActivity, streamKey } from "../utils/activity";
 import React, { useCallback, useEffect, useState } from "react";
 import { Monitor, Play, Plus, Power, RefreshCw, Trash2, Wifi } from "lucide-react";
 import { api } from "../api/tauri";
+import { useBackHandler } from "../hooks/useSecondaryNav";
 import type { AppConfig, StreamingHost } from "../types";
 
 interface StreamingViewProps {
@@ -25,6 +26,14 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const [mac, setMac] = useState("");
   const [moonlightHost, setMoonlightHost] = useState("");
   const [onlineMap, setOnlineMap] = useState<Record<string, boolean>>({});
+
+  useBackHandler(() => {
+    if (showAdd) {
+      setShowAdd(false);
+      return true;
+    }
+    return false;
+  });
 
   const refreshOnline = useCallback(async () => {
     const entries = await Promise.all(
@@ -110,14 +119,14 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
 
   return (
     <div>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
+      <div className="tv-page-heading">
         <div>
-          <h2 style={{ margin: 0, fontSize: 28 }}>局域网游戏串流 (Moonlight + Sunshine/Apollo)</h2>
+          <h2 style={{ margin: 0, fontSize: 28 }}>局域网游戏串流</h2>
           <p style={{ margin: "6px 0 0", color: "var(--text-secondary)" }}>
             当前画质：{config.streaming_quality.resolution} · {config.streaming_quality.fps} FPS · {Math.round(config.streaming_quality.bitrate_kbps / 1000)} Mbps（可在设置页调整）
           </p>
         </div>
-        <div style={{ display: "flex", gap: 10 }}>
+        <div className="tv-page-actions">
           <button
             data-tv-idx={idxCounter++}
             className={`tv-btn ${focusIndex === idxCounter - 1 ? "focused" : ""}`}
@@ -140,23 +149,23 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
 
       {showAdd && (
         <form className="tv-panel" onSubmit={handleAddHost}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr auto", gap: 12, alignItems: "end" }}>
-            <div>
-              <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>主机名称</div>
+          <div className="tv-form-grid">
+            <label>
+              <span className="tv-field-label">主机名称</span>
               <input className="tv-input" placeholder="书房 4090 主机" value={name} onChange={(e) => setName(e.target.value)} />
-            </div>
-            <div>
-              <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>局域网 IP</div>
+            </label>
+            <label>
+              <span className="tv-field-label">局域网 IP</span>
               <input className="tv-input" placeholder="192.168.1.100" value={ip} onChange={(e) => setIp(e.target.value)} />
-            </div>
-            <div>
-              <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>MAC 地址 (WOL)</div>
+            </label>
+            <label>
+              <span className="tv-field-label">MAC 地址（可选）</span>
               <input className="tv-input" placeholder="AA:BB:CC:DD:EE:FF" value={mac} onChange={(e) => setMac(e.target.value)} />
-            </div>
-            <div>
-              <div style={{ fontSize: 13, marginBottom: 6, color: "var(--text-secondary)" }}>Moonlight 主机名 (可选)</div>
+            </label>
+            <label>
+              <span className="tv-field-label">Moonlight 主机名（可选）</span>
               <input className="tv-input" placeholder="默认同 IP" value={moonlightHost} onChange={(e) => setMoonlightHost(e.target.value)} />
-            </div>
+            </label>
             <button type="submit" className="tv-btn primary">保存</button>
           </div>
         </form>
@@ -176,14 +185,15 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
           const refreshIdx = idxCounter++;
           const desktopIdx = idxCounter++;
           const isOnline = onlineMap[host.id];
+          const apps = host.apps.filter(name => name.toLowerCase() !== "desktop");
 
           return (
             <div key={host.id} className="tv-panel">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
+              <div className="tv-page-heading">
                 <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
                   <Monitor size={28} color="#60a5fa" />
                   <div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <div className="tv-page-actions">
                       <span style={{ fontSize: 20, fontWeight: 700 }}>{host.name}</span>
                       <span
                         style={{
@@ -195,7 +205,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                           color: isOnline ? "#34d399" : "#94a3b8",
                         }}
                       >
-                        {isOnline ? "● 在线" : "○ 离线"}
+                        {isOnline === undefined ? "检测中" : isOnline ? "在线" : "离线"}
                       </span>
                     </div>
                     <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 2 }}>
@@ -203,7 +213,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                     </div>
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 10 }}>
+                <div className="tv-page-actions">
                   <button
                     data-tv-idx={wakeIdx}
                     className={`tv-btn ${focusIndex === wakeIdx ? "focused" : ""}`}
@@ -228,15 +238,15 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                   >
                     <Play size={16} /> 串流桌面
                   </button>
-                  <button className="tv-btn danger" onClick={() => handleDelete(host.id)}>
+                  <button className="tv-btn danger" aria-label={`移除 ${host.name}`} onClick={() => handleDelete(host.id)}>
                     <Trash2 size={16} />
                   </button>
                 </div>
               </div>
 
-              {host.apps.length > 0 && (
+              {apps.length > 0 && (
                 <div className="tv-card-row" style={{ paddingBottom: 0 }}>
-                  {host.apps.map((appName) => {
+                  {apps.map((appName) => {
                     const appIdx = idxCounter++;
                     return (
                       <button
