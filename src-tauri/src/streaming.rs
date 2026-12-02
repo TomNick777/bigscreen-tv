@@ -57,13 +57,7 @@ pub async fn discover_streaming_hosts() -> Result<Vec<DiscoveredHost>, String> {
 }
 
 fn moonlight_path(cfg: &ConfigState) -> Result<String, String> {
-    cfg.0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .tools
-        .moonlight_path
-        .clone()
-        .ok_or_else(|| "请先在设置中检测或下载 Moonlight".into())
+    crate::tools_manager::resolve_moonlight_exe(cfg)
 }
 
 fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
@@ -187,14 +181,10 @@ pub async fn launch_moonlight_stream(
     tracker: State<'_, ProcessTracker>,
     session: State<'_, StreamSession>,
 ) -> Result<bool, String> {
-    let (moonlight, quality) = {
+    let moonlight = moonlight_path(&cfg_state)?;
+    let quality = {
         let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-        (
-            cfg.tools.moonlight_path.clone().ok_or_else(|| {
-                "未配置 Moonlight 客户端路径，请先在设置中检测或下载便携版".to_string()
-            })?,
-            cfg.streaming_quality.clone(),
-        )
+        cfg.streaming_quality.clone()
     };
 
     let mut cmd = Command::new(&moonlight);

@@ -93,6 +93,25 @@ pub fn detect_tools(cfg_state: State<'_, ConfigState>) -> Result<Vec<ToolStatus>
     Ok(tools)
 }
 
+pub fn resolve_moonlight_exe(cfg_state: &ConfigState) -> Result<String, String> {
+    let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(path) = cfg.tools.moonlight_path.as_ref() {
+        if Path::new(path).exists() {
+            return Ok(path.clone());
+        }
+    }
+    let detected = inspect_tools(&cfg.tools)
+        .into_iter()
+        .find(|t| t.id == "moonlight")
+        .and_then(|t| t.path);
+    if let Some(path) = detected {
+        cfg.tools.moonlight_path = Some(path.clone());
+        let _ = save_config_to_disk(&cfg);
+        return Ok(path);
+    }
+    Err("未检测到 Moonlight 串流客户端，请先在「设置 → 集成工具」中检测或一键下载 Moonlight".into())
+}
+
 pub fn inspect_tools(paths: &crate::config::ToolPaths) -> Vec<ToolStatus> {
     let moonlight_dirs = vec![
         PathBuf::from(r"C:\Program Files\Moonlight Game Streaming Project"),
