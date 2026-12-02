@@ -36,8 +36,21 @@ pub struct MediaItem {
     pub episode_title: Option<String>,
     pub duration_seconds: Option<u32>,
     pub thumbnail_url: Option<String>,
+    pub video_size: Option<VideoSize>,
     pub poster_title: Option<String>,
     pub poster_year: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct VideoSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl VideoSize {
+    pub(crate) fn new(width: u32, height: u32) -> Option<Self> {
+        (width > 0 && height > 0).then_some(Self { width, height })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +71,7 @@ pub(crate) fn is_video_file(name: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-fn webdav_target(share: &NetworkShare, target: &str) -> Result<Url, String> {
+pub(crate) fn webdav_target(share: &NetworkShare, target: &str) -> Result<Url, String> {
     let root = Url::parse(&share.path).map_err(|e| e.to_string())?;
     let url = Url::parse(target).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "http" | "https") || url.origin() != root.origin() {
@@ -126,9 +139,9 @@ fn webdav_client(origin: &Url) -> Result<reqwest::Client, String> {
 }
 
 // Keep credentials in the backend and let mpv seek with HTTP range requests.
-async fn webdav_playback(
+pub(crate) async fn webdav_playback(
     url: Url,
-    username: String,
+    username: Option<String>,
     password: Option<String>,
 ) -> Result<(String, tokio::task::JoinHandle<()>), String> {
     let client = webdav_client(&url)?;
@@ -140,9 +153,10 @@ async fn webdav_playback(
     let router = Router::new().route(
         &path,
         get(move |method: Method, headers: HeaderMap| {
-            let mut request = client
-                .request(method, url.clone())
-                .basic_auth(&username, password.as_deref());
+            let mut request = client.request(method, url.clone());
+            if let Some(username) = &username {
+                request = request.basic_auth(username, password.as_deref());
+            }
             for key in [header::RANGE, header::IF_RANGE] {
                 if let Some(value) = headers.get(&key) {
                     request = request.header(key, value);
@@ -275,7 +289,7 @@ pub async fn play_with_mpv(
     if let Some(share) = share {
         let url = webdav_target(&share, &target)?;
         if let Some(username) = share.username {
-            let (local_url, task) = webdav_playback(url, username, share.password).await?;
+            let (local_url, task) = webdav_playback(url, Some(username), share.password).await?;
             target = local_url;
             server = Some(task);
         }
@@ -407,7 +421,7 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         let url = Url::parse(&format!("http://{address}/movie.mp4")).unwrap();
-        let (local_url, relay) = webdav_playback(url, "u".into(), Some("p".into()))
+        let (local_url, relay) = webdav_playback(url, Some("u".into()), Some("p".into()))
             .await
             .unwrap();
         let response = reqwest::Client::new()

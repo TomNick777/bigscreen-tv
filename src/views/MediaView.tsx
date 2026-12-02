@@ -7,6 +7,7 @@ import type { AppConfig, MediaItem, MediaScrapeProgress, ShareEntry } from "../t
 import { MediaPoster } from "./MediaPoster";
 import { FeaturePage } from "./FeaturePage";
 import { MediaDetailView, type MediaSelection } from "./MediaDetailView";
+import { manualScrapeFocus } from "./ManualMediaScrape";
 
 interface MediaViewProps {
   focusIndex: number;
@@ -62,6 +63,7 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
   const [entries, setEntries] = useState<ShareEntry[]>([]);
   const [history, setHistory] = useState<string[]>([]);
   const [detail, setDetail] = useState<{ selection: MediaSelection; focus: number; scrollTop: number; sourceId: string } | null>(null);
+  const [manualScrapeOpen, setManualScrapeOpen] = useState(false);
   const returnScroll = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -73,11 +75,12 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
   const [query, setQuery] = useState("");
   const subpath = history[history.length - 1];
   const selectSource = (next: number) => {
-    setSourceIndex(next); setHistory([]); setDetail(null); setQuery(""); onBackdropChange(null);
+    setSourceIndex(next); setHistory([]); setDetail(null); setManualScrapeOpen(false); setQuery(""); onBackdropChange(null);
   };
   const closeDetail = () => {
     returnScroll.current = detail?.scrollTop ?? null;
     setDetail(null);
+    setManualScrapeOpen(false);
     onFocus(detail?.focus ?? selected);
   };
   useLayoutEffect(() => {
@@ -86,6 +89,7 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
     returnScroll.current = null;
   }, [detail]);
   useBackHandler(() => {
+    if (detail && manualScrapeOpen) { setManualScrapeOpen(false); onFocus(manualScrapeFocus); return true; }
     if (detail) { closeDetail(); return true; }
     if (history.length > 0) { setHistory(prev => prev.slice(0, -1)); setQuery(""); onFocus(0); return true; }
     return false;
@@ -216,7 +220,8 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
     const key = seriesKey(detail.selection.item);
     const episodes = key ? groups.get(key)?.episodes ?? detail.selection.episodes : detail.selection.episodes;
     return <MediaDetailView selection={{ ...detail.selection, episodes }} source={source} focusIndex={focusIndex}
-      scrapeRevision={scrapeProgress?.revision ?? 0} onFocus={onFocus} onBack={closeDetail} onPlay={play} />;
+      scrapeRevision={scrapeProgress?.revision ?? 0} manualScrapeOpen={manualScrapeOpen} hasTmdbKey={Boolean(config.tmdb_api_key?.trim())}
+      onManualScrapeOpen={setManualScrapeOpen} onFocus={onFocus} onBack={closeDetail} onPlay={play} />;
   }
   return <FeaturePage
     title="NAS 影视库"

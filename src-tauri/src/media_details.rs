@@ -1,7 +1,7 @@
-use crate::config::{ConfigState, NetworkShareKind};
+use crate::config::{ConfigState, NetworkShare, NetworkShareKind};
 use crate::media_artwork::{tmdb_image, tmdb_match, tmdb_request, CLIENT};
 use crate::media_scrape::MediaScraper;
-use crate::nas_media::is_video_file;
+use crate::nas_media::{is_video_file, webdav_target, MediaItem};
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -217,7 +217,20 @@ async fn tmdb_json(key: &str, path: &str, append: Option<&str>) -> Result<Option
     if let Some(append) = append {
         request = request.query(&[("append_to_response", append)]);
     }
-    let response = request.send().await.map_err(|_| "TMDB 请求失败")?;
+    tmdb_response(request).await
+}
+
+async fn tmdb_response(request: reqwest::RequestBuilder) -> Result<Option<Value>, String> {
+    let retry = request.try_clone();
+    let mut response = request.send().await;
+    let transient = match &response {
+        Ok(response) => response.status().is_server_error(),
+        Err(error) => error.is_connect() || error.is_timeout(),
+    };
+    if let (true, Some(retry)) = (transient, retry) {
+        response = retry.send().await;
+    }
+    let response = response.map_err(|_| "TMDB 连接失败，请重试")?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -278,30 +291,147 @@ impl TitleQuery {
     }
 }
 
-#[tauri::command]
-pub async fn fetch_file_details(
-    share_id: Option<String>,
+#[derive(Deserialize)]
+pub struct FileMediaTarget {
+    source_id: String,
     path: String,
     title: String,
     year: Option<String>,
     series: bool,
+    series_id: Option<String>,
+}
+
+impl FileMediaTarget {
+    pub(crate) fn for_item(source_id: &str, item: &MediaItem) -> Self {
+        Self {
+            source_id: source_id.to_owned(),
+            path: item.stream_url.clone(),
+            title: item.poster_title.as_ref().unwrap_or(&item.title).clone(),
+            year: item.poster_year.clone(),
+            series: item.series_title.is_some(),
+            series_id: item.series_id.clone(),
+        }
+    }
+
+    pub(crate) fn key(&self) -> String {
+        let group = match (self.series, self.series_id.as_deref()) {
+            (false, _) => ("movie", self.path.as_str(), None),
+            (true, Some(id)) => ("series_id", id, None),
+            (true, None) => ("series_title", self.title.trim(), self.year.as_deref()),
+        };
+        serde_json::to_string(&(&self.source_id, group)).expect("media key contains strings")
+    }
+
+    fn source(&self, state: &ConfigState) -> Result<(NetworkShare, Option<String>), String> {
+        let cfg = state.0.lock().map_err(|e| e.to_string())?;
+        let share = cfg.network_shares.iter().find(|share| share.id == self.source_id)
+            .cloned().ok_or("找不到影视共享")?;
+        let key = cfg.tmdb_api_key.clone().filter(|key| !key.trim().is_empty());
+        Ok((share, key))
+    }
+
+    async fn local_metadata(&self, share: NetworkShare, validate_path: bool) -> Result<MediaMetadata, String> {
+        if share.kind == NetworkShareKind::WebDav {
+            if validate_path && !is_video_file(webdav_target(&share, &self.path)?.path()) {
+                return Err("请选择 WebDAV 共享中的视频".into());
+            }
+            return Ok(MediaMetadata::default());
+        }
+        let path = self.path.clone();
+        let series = self.series;
+        tokio::task::spawn_blocking(move || {
+            let root = fs::canonicalize(&share.path);
+            if validate_path {
+                let root = root.as_ref().map_err(|_| "无法读取 SMB 共享")?;
+                let file = fs::canonicalize(&path).map_err(|_| "无法读取影片文件")?;
+                if !file.starts_with(root) || !file.is_file() || !is_video_file(&path) {
+                    return Err("请选择 SMB 共享中的视频".to_owned());
+                }
+            }
+            Ok(root.ok().and_then(|root| local_nfo(&root, &path, series)).unwrap_or_default())
+        }).await.map_err(|e| e.to_string())?
+    }
+}
+
+#[derive(Serialize)]
+pub struct TmdbSearchResult {
+    id: u64,
+    title: String,
+    original_title: Option<String>,
+    release_date: Option<String>,
+    overview: Option<String>,
+    poster_url: Option<String>,
+}
+
+#[tauri::command]
+pub async fn search_manual_media(
+    query: String,
+    series: bool,
+    state: State<'_, ConfigState>,
+) -> Result<Vec<TmdbSearchResult>, String> {
+    let (_, key) = source_config(None, &state)?;
+    let key = key.ok_or("请先在设置中配置 TMDB API Key")?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (kind, title, original, date) = if series {
+        ("tv", "name", "original_name", "first_air_date")
+    } else {
+        ("movie", "title", "original_title", "release_date")
+    };
+    let request = tmdb_request(&CLIENT, key.trim(), &format!("search/{kind}"))
+        .query(&[("language", "zh-CN"), ("query", query), ("include_adult", "false")]);
+    let data = tmdb_response(request).await?.ok_or("TMDB 暂时无法搜索")?;
+    Ok(rows(&data["results"]).filter_map(|item| {
+        Some(TmdbSearchResult {
+            id: item["id"].as_u64()?,
+            title: text(&item[title]).or_else(|| text(&item[original]))?,
+            original_title: text(&item[original]),
+            release_date: text(&item[date]),
+            overview: text(&item["overview"]),
+            poster_url: tmdb_image(&item["poster_path"], "w185"),
+        })
+    }).collect())
+}
+
+#[tauri::command]
+pub async fn apply_manual_media_match(
+    target: FileMediaTarget,
+    tmdb_id: u64,
     state: State<'_, ConfigState>,
     scraper: State<'_, MediaScraper>,
 ) -> Result<MediaMetadata, String> {
-    let (root, key) = source_config(share_id.as_deref(), &state)?;
-    let local = if let Some(root) = root {
-        tauri::async_runtime::spawn_blocking(move || {
-            local_nfo(&fs::canonicalize(root).ok()?, &path, series)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default()
-    } else {
-        MediaMetadata::default()
-    };
-    let query = TitleQuery::new(&local, &title, year.as_deref(), series);
+    let (share, key) = target.source(&state)?;
+    let key = key.ok_or("请先在设置中配置 TMDB API Key")?;
+    let local = target.local_metadata(share, true).await?;
+    let info = scrape_title_by_id(&key, tmdb_id, target.series).await?
+        .ok_or("TMDB 中找不到所选条目")?;
+    scraper.save_manual_match(&target, info.clone())?;
+    Ok(manual_metadata(info, local))
+}
+
+fn manual_metadata(remote: MediaMetadata, local: MediaMetadata) -> MediaMetadata {
+    let mut info = merge_metadata(remote, local);
+    info.scrape_status = Some(ScrapeStatus::Matched);
+    info
+}
+
+#[tauri::command]
+pub async fn fetch_file_details(
+    target: FileMediaTarget,
+    state: State<'_, ConfigState>,
+    scraper: State<'_, MediaScraper>,
+) -> Result<MediaMetadata, String> {
+    let (share, key) = target.source(&state)?;
+    let smb = share.kind == NetworkShareKind::Smb;
+    let local = target.local_metadata(share, false).await?;
+    if let Some(remote) = scraper.manual_match(&target) {
+        return Ok(manual_metadata(remote, local));
+    }
+    let query = TitleQuery::new(&local, &target.title, target.year.as_deref(), target.series);
     let (remote, status) = match key {
-        Some(_) if share_id.is_some() => scraper.title(&query),
+        Some(_) if smb => scraper.title(&query),
         Some(key) => match scrape_title(&query, &key).await {
             Ok(Some(remote)) => (Some(remote), ScrapeStatus::Matched),
             Ok(None) => (None, ScrapeStatus::Unmatched),
@@ -314,10 +444,10 @@ pub async fn fetch_file_details(
     };
     let mut info = merge_metadata(local, remote.unwrap_or_default());
     if info.title.as_ref().is_some_and(|name| name.is_ascii())
-        && !title.is_ascii()
-        && query.title == title.trim()
+        && !target.title.is_ascii()
+        && query.title == target.title.trim()
     {
-        info.title = Some(title);
+        info.title = Some(target.title);
     }
     info.scrape_status = Some(status);
     Ok(info)
@@ -385,7 +515,13 @@ pub(crate) async fn scrape_title(
             row.and_then(|row| row["id"].as_u64())
         }
     };
-    let Some(id) = id else { return Ok(None) };
+    match id {
+        Some(id) => scrape_title_by_id(key, id, series).await,
+        None => Ok(None),
+    }
+}
+
+async fn scrape_title_by_id(key: &str, id: u64, series: bool) -> Result<Option<MediaMetadata>, String> {
     let kind = if series { "tv" } else { "movie" };
     let credits_field = if series {
         "aggregate_credits"
@@ -400,14 +536,7 @@ pub(crate) async fn scrape_title(
         tmdb_id: Some(id),
         title: text(&row[if series { "name" } else { "title" }]),
         overview: text(&row["overview"]),
-        year: text(
-            &row[if series {
-                "first_air_date"
-            } else {
-                "release_date"
-            }],
-        )
-        .and_then(|date| date.split('-').next().map(str::to_owned)),
+        year: release_year(&row[if series { "first_air_date" } else { "release_date" }]),
         duration_seconds: duration(&row["runtime"]),
         rating: row["vote_average"].as_f64().filter(|rating| *rating > 0.0),
         poster_url: tmdb_image(&row["poster_path"], "w780"),
@@ -435,6 +564,10 @@ pub(crate) async fn scrape_title(
             .collect(),
         ..MediaMetadata::default()
     }))
+}
+
+fn release_year(value: &Value) -> Option<String> {
+    text(value).and_then(|date| date.split('-').next().map(str::to_owned))
 }
 
 fn duration(minutes: &Value) -> Option<u32> {

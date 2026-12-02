@@ -1,7 +1,7 @@
-use crate::config::{ConfigState, NetworkShare, NetworkShareKind};
+use crate::config::{write_json_atomic, ConfigState, NetworkShare, NetworkShareKind};
 use crate::media_details::{
-    local_nfo, scrape_season, scrape_title, EpisodeMetadata, MediaMetadata, ScrapeStatus,
-    TitleQuery,
+    local_nfo, scrape_season, scrape_title, EpisodeMetadata, FileMediaTarget, MediaMetadata,
+    ScrapeStatus, TitleQuery,
 };
 use crate::nas_media::MediaItem;
 use crate::smb_library;
@@ -61,6 +61,7 @@ impl SavedSeason {
 
 struct ScrapeJob {
     query: TitleQuery,
+    manual_id: Option<u64>,
     seasons: HashMap<u32, HashSet<u32>>,
 }
 
@@ -83,6 +84,8 @@ pub struct ScrapeProgress {
 pub struct MediaScraper {
     path: PathBuf,
     cache: Mutex<Cache>,
+    manual_path: PathBuf,
+    manual_matches: Mutex<HashMap<String, MediaMetadata>>,
     progress: Mutex<HashMap<String, ScrapeProgress>>,
     revision: AtomicU64,
     dirty: AtomicBool,
@@ -96,14 +99,42 @@ impl MediaScraper {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let manual_path = directory.join("media-manual-matches.json");
+        let manual_matches = std::fs::read(&manual_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         Self {
             path,
             cache: Mutex::new(cache),
+            manual_path,
+            manual_matches: Mutex::new(manual_matches),
             progress: Mutex::default(),
             revision: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             wake: Notify::new(),
         }
+    }
+
+    pub(crate) fn manual_match(&self, target: &FileMediaTarget) -> Option<MediaMetadata> {
+        self.manual_matches.lock().unwrap().get(&target.key()).cloned()
+    }
+
+    pub(crate) fn save_manual_match(&self, target: &FileMediaTarget, info: MediaMetadata) -> Result<(), String> {
+        let mut matches = self.manual_matches.lock().map_err(|e| e.to_string())?;
+        let key = target.key();
+        let previous = matches.insert(key.clone(), info);
+        if let Err(error) = write_json_atomic(&self.manual_path, &*matches) {
+            if let Some(previous) = previous {
+                matches.insert(key, previous);
+            } else {
+                matches.remove(&key);
+            }
+            return Err(format!("无法保存手动刮削结果：{error}"));
+        }
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.rescan();
+        Ok(())
     }
 
     pub(crate) fn title(&self, query: &TitleQuery) -> (Option<MediaMetadata>, ScrapeStatus) {
@@ -135,8 +166,9 @@ impl MediaScraper {
             .unwrap_or((HashMap::new(), ScrapeStatus::Pending))
     }
 
-    pub(crate) fn apply_artwork(&self, items: &mut [MediaItem]) {
+    pub(crate) fn apply_artwork(&self, source_id: &str, items: &mut [MediaItem]) {
         let cache = self.cache.lock().unwrap();
+        let manual_matches = self.manual_matches.lock().unwrap();
         let local = MediaMetadata::default();
         for item in items {
             if item.poster_url.is_some() && item.backdrop_url.is_some() {
@@ -149,10 +181,10 @@ impl MediaScraper {
                 item.poster_year.as_deref(),
                 series,
             );
-            if let Some(info) = cache
-                .titles
-                .get(&query.cache_key())
-                .and_then(|saved| saved.info.as_ref())
+            let target = FileMediaTarget::for_item(source_id, item);
+            if let Some(info) = manual_matches.get(&target.key()).or_else(|| {
+                cache.titles.get(&query.cache_key()).and_then(|saved| saved.info.as_ref())
+            })
             {
                 if item.poster_url.is_none() {
                     item.poster_url.clone_from(&info.poster_url);
@@ -203,10 +235,13 @@ impl MediaScraper {
                     saved.status,
                 )
             });
-        let mut changed = cached.is_none();
-        let (id, status) = if let Some(cached) = cached {
+        let mut changed = false;
+        let (id, status) = if let Some(id) = job.manual_id {
+            (Some(id), ScrapeStatus::Matched)
+        } else if let Some(cached) = cached {
             cached
         } else {
+            changed = true;
             let (info, status, retry_at) = match scrape_title(&job.query, key).await {
                 Ok(Some(info)) => (Some(info), ScrapeStatus::Matched, u64::MAX),
                 Ok(None) => (None, ScrapeStatus::Unmatched, now() + 7 * DAY),
@@ -275,7 +310,11 @@ impl MediaScraper {
             return Ok(());
         }
         let root = PathBuf::from(&share.path);
-        let result = tokio::task::spawn_blocking(move || prepare_jobs(&root))
+        let source_id = share.id.clone();
+        let manual_ids = self.manual_matches.lock().unwrap().iter()
+            .filter_map(|(key, info)| Some((key.clone(), info.tmdb_id?)))
+            .collect();
+        let result = tokio::task::spawn_blocking(move || prepare_jobs(&root, &source_id, &manual_ids))
             .await
             .map_err(|e| e.to_string())?;
         let (files, signature, jobs) = match result {
@@ -350,7 +389,11 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn prepare_jobs(root: &Path) -> Result<(usize, u64, Vec<ScrapeJob>), String> {
+fn prepare_jobs(
+    root: &Path,
+    source_id: &str,
+    manual_ids: &HashMap<String, u64>,
+) -> Result<(usize, u64, Vec<ScrapeJob>), String> {
     let items = smb_library::scan(root)?;
     let canonical_root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut jobs: Vec<ScrapeJob> = Vec::new();
@@ -384,9 +427,11 @@ fn prepare_jobs(root: &Path) -> Result<(usize, u64, Vec<ScrapeJob>), String> {
                 item.poster_year.as_deref(),
                 series,
             );
-            let index = *queries.entry(query.cache_key()).or_insert_with(|| {
+            let manual_id = manual_ids.get(&FileMediaTarget::for_item(source_id, item).key()).copied();
+            let index = *queries.entry((query.cache_key(), manual_id)).or_insert_with(|| {
                 jobs.push(ScrapeJob {
                     query,
+                    manual_id,
                     seasons: HashMap::new(),
                 });
                 jobs.len() - 1
@@ -446,6 +491,35 @@ pub fn media_scrape_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_match_survives_restart_and_only_affects_the_selected_movie() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["one", "two"] {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("Same Name (2026).mp4"), b"").unwrap();
+        }
+        let mut items = smb_library::scan(dir.path()).unwrap();
+        assert_eq!(items.len(), 2);
+        let target = FileMediaTarget::for_item("share", &items[0]);
+        let poster = "https://image.tmdb.org/t/p/w780/selected.jpg";
+        MediaScraper::new(dir.path()).save_manual_match(&target, MediaMetadata {
+            tmdb_id: Some(42),
+            poster_url: Some(poster.into()),
+            ..MediaMetadata::default()
+        }).unwrap();
+
+        let scraper = MediaScraper::new(dir.path());
+        assert_eq!(scraper.manual_match(&target).unwrap().tmdb_id, Some(42));
+        scraper.apply_artwork("share", &mut items);
+        assert_eq!(items[0].poster_url.as_deref(), Some(poster));
+        assert!(items[1].poster_url.is_none());
+
+        let (_, _, jobs) = prepare_jobs(dir.path(), "share", &HashMap::from([(target.key(), 42)])).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs.iter().filter(|job| job.manual_id == Some(42)).count(), 1);
+    }
 
     #[test]
     fn incremental_scan_fetches_a_new_episode_only_when_data_is_missing() {

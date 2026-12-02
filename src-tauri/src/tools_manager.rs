@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +137,31 @@ pub fn inspect_tools(paths: &crate::config::ToolPaths) -> Vec<ToolStatus> {
     ]
 }
 
+fn download_client(direct: bool) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
+        .user_agent(concat!("BigScreen-TV/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(8));
+    let builder = if direct { builder.no_proxy() } else { builder };
+    builder.build().map_err(|e| e.to_string())
+}
+
+async fn github_download(url: &str, limit: Duration) -> Result<reqwest::Response, String> {
+    let mut errors = Vec::new();
+    for direct in [false, true] {
+        match download_client(direct)?
+            .get(url)
+            .timeout(limit)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            Ok(response) => return Ok(response),
+            Err(error) => errors.push(error.without_url().to_string()),
+        }
+    }
+    Err(errors.join(" / "))
+}
+
 #[tauri::command]
 pub async fn download_tool(
     app: AppHandle,
@@ -170,20 +196,13 @@ pub async fn download_tool(
         _ => return Err(format!("Unsupported tool: {tool}")),
     };
 
-    let client = reqwest::Client::builder()
-        .user_agent("BigScreen-TV/0.1")
-        .build()
-        .map_err(|e| e.to_string())?;
-
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let release: serde_json::Value = client
-        .get(&api_url)
-        .send()
+    let release: serde_json::Value = github_download(&api_url, Duration::from_secs(12))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("无法查询 GitHub 发布版本：{e}"))?
         .json()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "无法读取 GitHub 发布信息")?;
 
     let assets = release["assets"]
         .as_array()
@@ -201,26 +220,20 @@ pub async fn download_tool(
         .ok_or_else(|| format!("未找到适用于 Windows x64 的 {tool} 便携压缩包"))?;
 
     let is_7z = download_url.to_lowercase().ends_with(".7z");
-    let tools_dir = app_data_dir().join("tools").join(&tool);
-    fs::create_dir_all(&tools_dir).map_err(|e| e.to_string())?;
-    let archive_path = tools_dir.join(if is_7z {
-        format!("{tool}.7z")
-    } else {
-        format!("{tool}.zip")
-    });
+    let data_dir = app_data_dir();
+    let staging = tempfile::tempdir_in(&data_dir).map_err(|e| e.to_string())?;
+    let archive_path = staging.path().join(if is_7z { "tool.7z" } else { "tool.zip" });
 
-    let resp = client
-        .get(&download_url)
-        .send()
+    let resp = github_download(&download_url, Duration::from_secs(300))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("无法下载 GitHub 压缩包：{e}"))?;
     let total = resp.content_length();
     let mut stream = resp.bytes_stream();
     let mut file = fs::File::create(&archive_path).map_err(|e| e.to_string())?;
     let mut downloaded: u64 = 0;
 
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| e.to_string())?;
+        let bytes = chunk.map_err(|e| format!("下载中断：{}", e.without_url()))?;
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         downloaded += bytes.len() as u64;
         let _ = app.emit(
@@ -233,6 +246,7 @@ pub async fn download_tool(
             },
         );
     }
+    drop(file);
 
     let _ = app.emit(
         "tool:download-progress",
@@ -244,30 +258,34 @@ pub async fn download_tool(
         },
     );
 
-    if is_7z {
-        let status = std::process::Command::new("tar.exe")
-            .args([
-                "-xf",
-                &archive_path.to_string_lossy(),
-                "-C",
-                &tools_dir.to_string_lossy(),
-            ])
-            .status()
-            .map_err(|e| format!("无法调用 tar.exe 解压 7z: {e}"))?;
-        if !status.success() {
-            return Err("tar.exe 解压 .7z 失败，请手动下载便携版并指定 mpv.exe 路径".to_string());
+    let tools_dir = data_dir.join("tools").join(&tool);
+    let exe_path = tauri::async_runtime::spawn_blocking(move || {
+        let payload = staging.path().join("payload");
+        fs::create_dir(&payload).map_err(|e| e.to_string())?;
+        if is_7z {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("tar.exe")
+                .creation_flags(0x08000000)
+                .arg("-xf").arg(&archive_path)
+                .arg("-C").arg(&payload)
+                .status()
+                .map_err(|e| format!("无法调用 tar.exe 解压 7z：{e}"))?;
+            if !status.success() {
+                return Err(format!("解压 7z 压缩包失败（{status}）"));
+            }
+        } else {
+            let zip_file = fs::File::open(&archive_path).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
+            archive.extract(&payload).map_err(|e| e.to_string())?;
         }
-    } else {
-        let zip_file = fs::File::open(&archive_path).map_err(|e| e.to_string())?;
-        let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
-        archive.extract(&tools_dir).map_err(|e| e.to_string())?;
-    }
-    let _ = fs::remove_file(&archive_path);
-
-    let exe_path = find_exe_recursive(&tools_dir, exe_name, 0)
-        .ok_or_else(|| format!("解压成功但未找到 {exe_name}"))?
-        .to_string_lossy()
-        .to_string();
+        let exe = find_exe_recursive(&payload, exe_name, 0)
+            .ok_or_else(|| format!("解压成功但未找到 {exe_name}"))?;
+        let relative = exe.strip_prefix(&payload).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&tools_dir).map_err(|e| e.to_string())?;
+        let installed = tools_dir.join(uuid::Uuid::new_v4().to_string());
+        fs::rename(&payload, &installed).map_err(|e| e.to_string())?;
+        Ok::<_, String>(installed.join(relative).to_string_lossy().into_owned())
+    }).await.map_err(|e| e.to_string())??;
 
     {
         let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;

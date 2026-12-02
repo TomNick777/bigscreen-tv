@@ -1,14 +1,18 @@
 use crate::config::{ConfigState, NetworkShareKind};
 use crate::media_scrape::MediaScraper;
-use crate::nas_media::{is_video_file, MediaItem};
+use crate::nas_media::{is_video_file, webdav_playback, webdav_target, MediaItem, VideoSize};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
+use tokio::{process::Command, sync::Semaphore, time::timeout};
+
+static VIDEO_PROCESSES: Semaphore = Semaphore::const_new(3);
 
 static YEAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?x)[\s.\[(（]+((?:19|20)\d\d)(?:[\s.\])）]|$).*").unwrap());
@@ -179,6 +183,7 @@ pub(crate) fn scan(root: &Path) -> Result<Vec<MediaItem>, String> {
                 episode_title,
                 duration_seconds: None,
                 thumbnail_url,
+                video_size: None,
                 poster_title: Some(poster_title),
                 poster_year,
                 poster_url,
@@ -229,7 +234,7 @@ pub async fn fetch_smb_media(
     })
     .await
     .map_err(|e| e.to_string())??;
-    app.state::<MediaScraper>().apply_artwork(&mut items);
+    app.state::<MediaScraper>().apply_artwork(&share_id, &mut items);
     Ok(items)
 }
 
@@ -240,7 +245,40 @@ pub async fn media_frame(
     cfg_state: State<'_, ConfigState>,
 ) -> Result<String, String> {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    use std::process::Stdio;
+    let path = smb_video_path(&path, &cfg_state).await?;
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut hash = DefaultHasher::new();
+    (path.as_os_str(), meta.len(), meta.modified().ok()).hash(&mut hash);
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("media-frames");
+    let image = cache.join(format!("{:016x}.jpg", hash.finish()));
+    if !image.is_file() {
+        let _permit = VIDEO_PROCESSES.acquire().await.map_err(|e| e.to_string())?;
+        if !image.is_file() {
+            tokio::fs::create_dir_all(&cache)
+                .await
+                .map_err(|e| e.to_string())?;
+            let frame = match extract_frame(&path, "3").await {
+                Ok(frame) => frame,
+                Err(_) => extract_frame(&path, "0").await?,
+            };
+            let mut temp = tempfile::NamedTempFile::new_in(&cache).map_err(|e| e.to_string())?;
+            std::io::Write::write_all(&mut temp, &frame).map_err(|e| e.to_string())?;
+            temp.persist(&image).map_err(|e| e.to_string())?;
+        }
+    }
+    app.asset_protocol_scope()
+        .allow_file(&image)
+        .map_err(|e| e.to_string())?;
+    Ok(image.to_string_lossy().into_owned())
+}
+
+async fn smb_video_path(path: &str, cfg_state: &ConfigState) -> Result<PathBuf, String> {
     let roots: Vec<_> = cfg_state
         .0
         .lock()
@@ -265,54 +303,79 @@ pub async fn media_frame(
     if !allowed || !is_video_file(&path.to_string_lossy()) {
         return Err("视频不在已绑定的 SMB 媒体库内".into());
     }
-    let meta = tokio::fs::metadata(&path)
+    Ok(path)
+}
+
+fn video_command(exe: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.creation_flags(0x08000000)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+async fn extract_frame(path: &Path, seek: &str) -> Result<Vec<u8>, String> {
+    let mut cmd = video_command("ffmpeg");
+    cmd.args(["-nostdin", "-loglevel", "error", "-ss", seek, "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:V:0", "-frames:v", "1", "-vf", "scale=480:-2",
+            "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1",
+        ]);
+    let output = timeout(Duration::from_secs(12), cmd.output())
         .await
+        .map_err(|_| "生成缩略图超时")?
         .map_err(|e| e.to_string())?;
-    let mut hash = DefaultHasher::new();
-    (path.as_os_str(), meta.len(), meta.modified().ok()).hash(&mut hash);
-    let cache = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join("media-frames");
-    let image = cache.join(format!("{:016x}.jpg", hash.finish()));
-    if !image.is_file() {
-        tokio::fs::create_dir_all(&cache)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut cmd = tokio::process::Command::new("ffmpeg");
-        cmd.creation_flags(0x08000000)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .args(["-nostdin", "-loglevel", "error", "-ss", "3", "-i"])
-            .arg(&path)
-            .args([
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=480:-2",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "mjpeg",
-                "pipe:1",
-            ]);
-        let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
-            .await
-            .map_err(|_| "生成缩略图超时")?
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() || output.stdout.is_empty() {
-            return Err("未能提取视频帧".into());
-        }
-        tokio::fs::write(&image, output.stdout)
-            .await
-            .map_err(|e| e.to_string())?;
+    if output.status.success() && !output.stdout.is_empty() {
+        Ok(output.stdout)
+    } else {
+        Err("未能提取视频帧".into())
     }
-    app.asset_protocol_scope()
-        .allow_file(&image)
-        .map_err(|e| e.to_string())?;
-    Ok(image.to_string_lossy().into_owned())
+}
+
+async fn probe_video(path: &std::ffi::OsStr) -> Option<VideoSize> {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        streams: Vec<VideoSize>,
+    }
+
+    let mut cmd = video_command("ffprobe");
+    cmd.args([
+        "-v", "error", "-select_streams", "V:0", "-show_entries", "stream=width,height",
+        "-of", "json", "-i",
+    ]).arg(path);
+    let output = timeout(Duration::from_secs(10), cmd.output()).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let result: Probe = serde_json::from_slice(&output.stdout).ok()?;
+    let size = result.streams.first()?;
+    VideoSize::new(size.width, size.height)
+}
+
+#[tauri::command]
+pub async fn probe_file_video(
+    path: String,
+    webdav_share_id: Option<String>,
+    cfg_state: State<'_, ConfigState>,
+) -> Result<Option<VideoSize>, String> {
+    let _permit = VIDEO_PROCESSES.acquire().await.map_err(|e| e.to_string())?;
+    let Some(id) = webdav_share_id else {
+        let path = smb_video_path(&path, &cfg_state).await?;
+        return Ok(probe_video(path.as_os_str()).await);
+    };
+    let share = cfg_state.0.lock().map_err(|e| e.to_string())?
+        .network_shares.iter()
+        .find(|s| s.id == id && s.kind == NetworkShareKind::WebDav)
+        .cloned()
+        .ok_or("找不到 WebDAV 共享")?;
+    let url = webdav_target(&share, &path)?;
+    if !is_video_file(url.path()) {
+        return Err("无法读取此文件的视频分辨率".into());
+    }
+    let (target, task) = webdav_playback(url, share.username, share.password).await?;
+    let result = probe_video(std::ffi::OsStr::new(&target)).await;
+    task.abort();
+    Ok(result)
 }

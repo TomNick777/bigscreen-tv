@@ -175,8 +175,12 @@ pub fn save_config_to_disk(cfg: &AppConfig) -> Result<(), String> {
 }
 
 fn write_config(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    write_json_atomic(path, cfg)
+}
+
+pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer_pretty(&mut temporary, cfg)?;
+    serde_json::to_writer_pretty(&mut temporary, value)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;

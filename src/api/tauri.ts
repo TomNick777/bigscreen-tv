@@ -10,6 +10,7 @@ import type {
   MediaMetadata,
   MediaScrapeProgress,
   ShareEntry,
+  TmdbSearchResult,
   ToolStatus,
 } from "../types";
 
@@ -62,6 +63,17 @@ export function clearMediaLibraryCache() {
 function mediaAssetUrl(path: string | null | undefined) {
   if (!path) return null;
   return /^https?:\/\//i.test(path) ? path : convertFileSrc(path);
+}
+
+function fileMediaTarget(sourceId: string, item: MediaItem, series: boolean) {
+  return {
+    source_id: sourceId,
+    path: item.stream_url,
+    title: item.poster_title || item.title,
+    year: item.poster_year,
+    series,
+    series_id: item.series_id ?? null,
+  };
 }
 
 function fetchSmbMedia(shareId: string, refresh = false) {
@@ -151,10 +163,17 @@ export const api = {
     safeInvoke<MediaItem[]>("fetch_media_items", { serverId, catalog }, []),
   fetchMediaDetails: (serverId: string, itemId: string, series: boolean) =>
     safeInvoke<{ info: MediaMetadata; episodes: MediaItem[] | null }>("fetch_media_details", { serverId, itemId, series }),
-  fetchFileDetails: (shareId: string | null, item: MediaItem, series: boolean) =>
-    safeInvoke<MediaMetadata>("fetch_file_details", {
-      shareId, path: item.stream_url, title: item.poster_title || item.title, year: item.poster_year, series,
-    }),
+  fetchFileDetails: (sourceId: string, item: MediaItem, series: boolean) =>
+    safeInvoke<MediaMetadata>("fetch_file_details", { target: fileMediaTarget(sourceId, item, series) }),
+  searchManualMedia: (query: string, series: boolean) =>
+    safeInvoke<TmdbSearchResult[]>("search_manual_media", { query, series }),
+  applyManualMediaMatch: async (sourceId: string, item: MediaItem, series: boolean, tmdbId: number) => {
+    const info = await safeInvoke<MediaMetadata>("apply_manual_media_match", {
+      target: fileMediaTarget(sourceId, item, series), tmdbId,
+    });
+    smbLibraries.delete(sourceId);
+    return info;
+  },
   fetchFileEpisodes: (shareId: string | null, items: MediaItem[], season: number | null, tmdbId: number | null) =>
     safeInvoke<FileEpisodeDetails>("fetch_file_episodes", {
       shareId, season, tmdbId, files: items.map(item => ({ id: item.id, episode_number: item.episode_number ?? null })),
@@ -162,6 +181,8 @@ export const api = {
   mediaScrapeProgress: (shareId: string) =>
     safeInvoke<MediaScrapeProgress | null>("media_scrape_progress", { shareId }, null),
   fetchSmbMedia,
+  probeFileVideo: (path: string, webdavShareId: string | null) =>
+    safeInvoke<MediaItem["video_size"]>("probe_file_video", { path, webdavShareId }, null),
   lookupMediaPoster: (title: string, year: string | null, episode: boolean, excludedUrls: string[]) =>
     safeInvoke<string | null>("lookup_media_poster", { title, year, episode, excludedUrls }, null),
   mediaFrame: async (path: string) => {

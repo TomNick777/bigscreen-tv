@@ -1,6 +1,6 @@
 use crate::config::{ConfigState, MediaServer, MediaServerKind};
 use crate::media_details::{rows, text, CastMember, MediaMetadata};
-use crate::nas_media::MediaItem;
+use crate::nas_media::{MediaItem, VideoSize};
 use reqwest::RequestBuilder;
 use serde::Serialize;
 use serde_json::Value;
@@ -113,12 +113,26 @@ fn jellyfin_item(server: &MediaServer, item: &Value) -> Option<MediaItem> {
     };
     let poster_id = series_id.as_deref().unwrap_or(&id);
     let art_id = item["ParentBackdropItemId"].as_str().unwrap_or(poster_id);
+    let video_size = rows(&item["MediaStreams"])
+        .chain(rows(&item["MediaSources"][0]["MediaStreams"]))
+        .filter(|stream| stream["Type"] == "Video" && stream["IsExternal"] != true)
+        .find_map(|stream| {
+            VideoSize::new(unsigned(&stream["Width"])?, unsigned(&stream["Height"])?)
+        });
+    let episode_image = if item["ImageTags"]["Primary"].is_null()
+        && !item["ImageTags"]["Thumb"].is_null()
+    {
+        "Thumb"
+    } else {
+        "Primary"
+    };
     Some(MediaItem {
         poster_url: jellyfin_image(server, poster_id, "Primary", 600),
         backdrop_url: jellyfin_image(server, art_id, "Backdrop", 1280),
         thumbnail_url: is_episode
-            .then(|| jellyfin_image(server, &id, "Primary", 480))
+            .then(|| jellyfin_image(server, &id, episode_image, 480))
             .flatten(),
+        video_size,
         stream_url: if matches!(item_type.as_str(), "Movie" | "Episode" | "Video") {
             linked_url(
                 server,
@@ -175,6 +189,7 @@ fn plex_item(server: &MediaServer, item: &Value) -> Option<MediaItem> {
             .as_str()
             .and_then(|path| linked_url(server, path))
     };
+    let media = &item["Media"][0];
     Some(MediaItem {
         id,
         title,
@@ -186,7 +201,10 @@ fn plex_item(server: &MediaServer, item: &Value) -> Option<MediaItem> {
         poster_url: asset(if episode { "grandparentThumb" } else { "thumb" }),
         backdrop_url: asset("art").or_else(|| asset("grandparentArt")),
         thumbnail_url: episode.then(|| asset("thumb")).flatten(),
-        stream_url: item["Media"][0]["Part"][0]["key"]
+        video_size: unsigned(&media["width"])
+            .zip(unsigned(&media["height"]))
+            .and_then(|(width, height)| VideoSize::new(width, height)),
+        stream_url: media["Part"][0]["key"]
             .as_str()
             .and_then(|path| linked_url(server, path))
             .unwrap_or_default(),
@@ -246,7 +264,7 @@ pub async fn fetch_media_items(
         request.query(&[
             ("Recursive", "true"),
             ("IncludeItemTypes", types),
-            ("Fields", "Overview,DateCreated"),
+            ("Fields", "Overview,DateCreated,MediaStreams"),
             ("EnableUserData", "true"),
             ("SortBy", "DateCreated"),
             ("SortOrder", "Descending"),
@@ -360,7 +378,7 @@ pub async fn fetch_media_details(
         }
         let data = json(request(&server, &format!("/Shows/{id}/Episodes")).query(&[
             ("UserId", user),
-            ("Fields", "Overview"),
+            ("Fields", "Overview,MediaStreams"),
             ("IsMissing", "false"),
         ]))
         .await

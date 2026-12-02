@@ -85,7 +85,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     let unlisten: (() => void) | undefined;
     if (isTauriEnv()) {
       listen<DownloadProgress>("tool:download-progress", (e) => {
-        setDownloading((prev) => ({ ...prev, [e.payload.tool]: e.payload }));
+        setDownloading(prev => prev[e.payload.tool] ? { ...prev, [e.payload.tool]: e.payload } : prev);
       }).then((fn) => {
         unlisten = fn;
       });
@@ -106,13 +106,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleDownloadTool = async (toolId: string) => {
+    setDownloading(previous => ({
+      ...previous,
+      [toolId]: { tool: toolId, downloaded: 0, total: null, stage: "connecting" },
+    }));
     try {
       onNotify(`正在从 GitHub 下载 ${toolId} 便携版...`);
-      await api.downloadTool(toolId);
-      await refreshSystem();
+      const path = await api.downloadTool(toolId);
+      setTools(previous => previous.map(tool => tool.id === toolId ? { ...tool, installed: true, path } : tool));
+      setManualPaths(previous => ({ ...previous, [toolId]: path }));
       onNotify(`${toolId} 下载并配置完成`);
     } catch (e) {
       onNotify(`下载失败: ${String(e)}`);
+    } finally {
+      setDownloading(previous => {
+        const next = { ...previous };
+        delete next[toolId];
+        return next;
+      });
     }
   };
 
@@ -511,12 +522,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div style={{ fontWeight: 600, fontSize: 16 }}>{t.name}</div>
                     <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 3 }}>
                       {t.installed ? "已检测到可用可执行文件" : "未检测到可执行文件"}
+                      {t.id === "wiliwili" && " · B 站内置播放无需安装"}
                     </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                     {prog && prog.stage !== "done" && (
                       <span style={{ fontSize: 13, color: "#93c5fd" }}>
-                        {prog.stage === "extracting" ? "正在解压..." : `下载中 ${pct ?? ""}%`}
+                        {prog.stage === "connecting" ? "正在连接 GitHub…" : prog.stage === "extracting" ? "正在解压…"
+                          : pct === null ? "正在下载…" : `下载中 ${pct}%`}
                       </span>
                     )}
                     {t.installed ? (
@@ -527,6 +540,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         data-tv-idx={dlIdx}
                         className={`tv-btn primary ${focusIndex === dlIdx ? "focused" : ""}`}
+                        disabled={Boolean(prog)}
                         onClick={() => handleDownloadTool(t.id)}
                       >
                         <Download size={16} /> 下载便携版

@@ -127,6 +127,11 @@ export interface ActiveAppInfo {
   pid: number | null;
 }
 
+export interface VideoSize {
+  width: number;
+  height: number;
+}
+
 export interface MediaItem {
   id: string;
   title: string;
@@ -144,6 +149,7 @@ export interface MediaItem {
   episode_title?: string | null;
   duration_seconds?: number | null;
   thumbnail_url?: string | null;
+  video_size?: VideoSize | null;
   poster_title: string | null;
   poster_year: string | null;
 }
@@ -164,6 +170,15 @@ export interface MediaMetadata {
 }
 
 export type ScrapeStatus = "pending" | "matched" | "unmatched" | "retry" | "needs_key";
+
+export interface TmdbSearchResult {
+  id: number;
+  title: string;
+  original_title: string | null;
+  release_date: string | null;
+  overview: string | null;
+  poster_url: string | null;
+}
 
 export interface MediaScrapeProgress {
   files: number;
