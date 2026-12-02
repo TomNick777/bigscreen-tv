@@ -1,6 +1,4 @@
 use crate::config::{ConfigState, NetworkShare, NetworkShareKind};
-use crate::gamepad::{GamepadState, InputMode};
-use crate::games::{ActiveAppInfo, ProcessTracker};
 use axum::{
     body::Body,
     http::{header, HeaderMap, Method, StatusCode},
@@ -10,13 +8,9 @@ use axum::{
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
-use tauri::{AppHandle, Manager, State};
-use tokio::process::Command;
-
-const MPV_PIPE_PATH: &str = r"\\.\pipe\bigscreen-mpv";
+use tauri::State;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaItem {
@@ -138,7 +132,7 @@ fn webdav_client(origin: &Url) -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-// Keep credentials in the backend and let mpv seek with HTTP range requests.
+// Keep credentials in the backend and forward range requests for seeking.
 pub(crate) async fn webdav_playback(
     url: Url,
     username: Option<String>,
@@ -254,121 +248,6 @@ pub async fn browse_network_share(
             parse_webdav_xml(&xml, &directory)
         }
     }
-}
-
-#[tauri::command]
-pub async fn play_with_mpv(
-    app: AppHandle,
-    url_or_path: String,
-    title: String,
-    start_seconds: Option<f64>,
-    share_id: Option<String>,
-    cfg_state: State<'_, ConfigState>,
-    tracker: State<'_, ProcessTracker>,
-) -> Result<(), String> {
-    let (mpv, share) = {
-        let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-        let mpv = cfg
-            .tools
-            .mpv_path
-            .clone()
-            .ok_or("未配置 mpv 播放器路径，请先在设置中检测或下载便携版")?;
-        let share = share_id
-            .map(|id| {
-                cfg.network_shares
-                    .iter()
-                    .find(|s| s.id == id && s.kind == NetworkShareKind::WebDav)
-                    .cloned()
-                    .ok_or("找不到 WebDAV 共享")
-            })
-            .transpose()?;
-        (mpv, share)
-    };
-    let mut target = url_or_path;
-    let mut server = None;
-    if let Some(share) = share {
-        let url = webdav_target(&share, &target)?;
-        if let Some(username) = share.username {
-            let (local_url, task) = webdav_playback(url, Some(username), share.password).await?;
-            target = local_url;
-            server = Some(task);
-        }
-    }
-    let mut cmd = Command::new(&mpv);
-    cmd.args([
-        "--fs",
-        "--hwdec=auto",
-        &format!("--input-ipc-server={MPV_PIPE_PATH}"),
-        &format!("--force-media-title={title}"),
-    ]);
-    if let Some(sec) = start_seconds {
-        if sec > 5.0 {
-            cmd.arg(format!("--start={sec:.1}"));
-        }
-    }
-    cmd.arg("--").arg(target);
-
-    let mut child = cmd.spawn().map_err(|e| {
-        if let Some(task) = &server {
-            task.abort();
-        }
-        format!("Failed to launch mpv: {e}")
-    })?;
-    let pid = child.id();
-    if let Some(task) = server {
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-            task.abort();
-        });
-    }
-
-    if let Ok(mut g) = tracker.active.lock() {
-        *g = Some(ActiveAppInfo {
-            name: format!("mpv: {title}"),
-            kind: "mpv".to_string(),
-            pid,
-            steam: None,
-        });
-    }
-    if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
-        *mode = InputMode::MpvPlayer;
-    }
-    Ok(())
-}
-
-pub fn send_mpv_ipc(command: serde_json::Value) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(MPV_PIPE_PATH)
-        .map_err(|e| format!("无法连接 mpv IPC 管道: {e}"))?;
-    let payload = serde_json::json!({ "command": command });
-    writeln!(file, "{}", payload).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-pub fn mpv_command(app: AppHandle, command: serde_json::Value) -> Result<(), String> {
-    let is_quit = command
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|v| v.as_str())
-        == Some("quit");
-
-    let res = send_mpv_ipc(command);
-
-    if is_quit {
-        if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
-            *mode = InputMode::UiNav;
-        }
-        if let Ok(mut tracker) = app.state::<ProcessTracker>().active.lock() {
-            *tracker = None;
-        }
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.show();
-            let _ = main.set_focus();
-        }
-    }
-    res
 }
 
 #[cfg(test)]

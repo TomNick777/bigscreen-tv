@@ -161,7 +161,7 @@ export const OverlayApp: React.FC = () => {
           <div style={{ fontSize: 17, fontWeight: 700, marginBottom: activeApp ? 12 : 0 }}>
             {activeApp ? activeApp.name : "BigScreen TV 主界面"}
           </div>
-          {activeApp && (activeApp.pid != null || activeApp.kind === "web-viewer") && (() => {
+          {activeApp && (activeApp.pid != null || ["web-viewer", "media-player"].includes(activeApp.kind)) && (() => {
             const itemIdx = idx++;
             return (
               <button
@@ -171,7 +171,7 @@ export const OverlayApp: React.FC = () => {
                 onMouseEnter={() => setFocusIdx(itemIdx)}
                 onClick={() => api.terminateActiveApp()}
               >
-                <span>结束当前应用并返回主界面</span>
+                <span>{activeApp.kind === "media-player" ? "退出播放并保存进度" : "结束当前应用并返回主界面"}</span>
                 <RotateCcw size={18} />
               </button>
             );
@@ -211,8 +211,7 @@ export const OverlayApp: React.FC = () => {
           );
         })()}
 
-        {/* mpv Quick Controls */}
-        {activeApp?.kind === "mpv" && (
+        {activeApp?.kind === "media-player" && (
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             {(() => {
               const i1 = idx++;
@@ -225,7 +224,7 @@ export const OverlayApp: React.FC = () => {
                     data-ov-idx={i1}
                     className={`tv-btn ${focusIdx === i1 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i1)}
-                    onClick={() => api.mpvCommand(["cycle", "pause"])}
+                    onClick={() => api.mediaPlayerControl("pause")}
                   >
                     <Play size={16} /><Pause size={16} /> 播放/暂停
                   </button>
@@ -233,7 +232,7 @@ export const OverlayApp: React.FC = () => {
                     data-ov-idx={i2}
                     className={`tv-btn ${focusIdx === i2 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i2)}
-                    onClick={() => api.mpvCommand(["seek", -15])}
+                    onClick={() => api.mediaPlayerControl("seek_relative", -15)}
                   >
                     <SkipBack size={16} /> 快退 15s
                   </button>
@@ -241,7 +240,7 @@ export const OverlayApp: React.FC = () => {
                     data-ov-idx={i3}
                     className={`tv-btn ${focusIdx === i3 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i3)}
-                    onClick={() => api.mpvCommand(["seek", 15])}
+                    onClick={() => api.mediaPlayerControl("seek_relative", 15)}
                   >
                     <SkipForward size={16} /> 快进 15s
                   </button>
@@ -249,7 +248,7 @@ export const OverlayApp: React.FC = () => {
                     data-ov-idx={i4}
                     className={`tv-btn ${focusIdx === i4 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i4)}
-                    onClick={() => api.mpvCommand(["cycle", "sub"])}
+                    onClick={() => api.mediaPlayerControl("subtitles")}
                   >
                     <Subtitles size={16} /> 切换字幕
                   </button>

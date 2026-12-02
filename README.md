@@ -29,13 +29,13 @@
 - 底层基于 `gilrs` 轮询手柄输入，结合 Win32 `SendInput` 实现多模式切换：
   - **UI 导航模式（`UiNav`）**：主界面、列表、详情页与控制中心的空间焦点移动与确认。
   - **虚拟鼠标模式（`VirtualMouse`）**：在第三方应用或网页界面中用摇杆模拟光标移动、点击与滚轮。
-  - **播放器模式（`BiliPlayer` / `MpvPlayer`）**：针对 B 站网页播放器与 `mpv` 进行按键映射。
+  - **播放器模式（`BiliPlayer` / `MediaPlayer`）**：为 B 站网页播放器与内置影视播放器提供手柄控制。
 
 ### 3. 全局浮层控制中心
 - 独立的透明置顶窗口（`overlay`），在任何界面按下手柄 **Home** 或键盘 **F1 / M** 即可随时呼出：
   - 实时调整 Windows 主音量。
   - 显示当前运行的应用或游戏。可从浮层关闭网页查看器或结束已跟踪的外部进程。Steam 游戏从游戏内退出后，启动器会自动回到前台。
-  - 快捷控制 `mpv` 播放/暂停、快进/快退与字幕切换。
+  - 快捷控制内置播放器的播放、暂停、快进、快退和字幕切换。
   - 内置手柄虚拟键盘与常用快捷词条（`4K`、`HDR`、`电影`、`番剧`、`音乐`），方便在电视端输入文字。
   - 一键恢复桌面环境、系统休眠或关机。
 
@@ -50,11 +50,11 @@
 ### 6. 本地与 NAS 影视中心
 - **多源聚合**：支持连接 **Jellyfin / Emby / Plex** 媒体服务器，以及直接挂载 **SMB / WebDAV** 网络共享目录。
 - **自动刮削与详情页**：后台自动扫描共享目录并结合 TMDB API 刮削影视海报、背景图与剧集详情。SMB 剧集缺少可用剧照时，可通过 FFmpeg 自动抽帧。详情页显示媒体服务器提供的分辨率，或通过 FFprobe 读取共享文件的分辨率。
-- **沉浸式播放**：提供完整的影视详情页与选集浏览，调用 `mpv` 进行本地/网络视频硬件解码播放。
+- **内置播放器**：在应用内使用随安装包分发的 libVLC 播放本地或网络视频，支持音轨和字幕切换。按 Esc 或手柄 B 退出并保存本机续播进度。
 
 ### 7. 在线视频（Bilibili）
 - 支持推荐信息流浏览与账号登录。
-- 点击视频会打开内置 WebView 网页播放器，使用此入口无需安装第三方客户端 **wiliwili**。
+- 点击视频会打开内置 WebView 网页播放器。
 
 ### 8. 电视显示与音频环境自动切换
 - 可在设置中指定电视显示器与电视音频输出设备。
@@ -65,7 +65,7 @@
 - 手机与电脑处于同一局域网时，使用手机浏览器扫码即可方便输入 SMB 账号密码、媒体服务器地址、串流主机信息与 TMDB API Key，后端自动合并多端配置变更并实时同步刷新界面。
 
 ### 10. 生态工具管理与签名自动更新
-- **外部工具管理**：自动检测本地 **Moonlight**、**mpv**、**wiliwili** 路径，支持在应用内一键下载并托管至应用数据目录。
+- **外部工具管理**：自动检测本地 **Moonlight**，支持在应用内下载便携版。
 - **签名自动更新**：基于 `tauri-plugin-updater` 与 GitHub Releases，启动时自动检查新版本并完成签名校验与更新安装（也可在设置页手动检查）。
 
 ---
@@ -155,14 +155,15 @@ pnpm install:desktop
 │   │   ├── games.rs            # Steam / 自定义游戏扫描与进程守护
 │   │   ├── streaming.rs        # Moonlight 串流与 Wake-on-LAN
 │   │   ├── media_server.rs     # Jellyfin / Emby / Plex 客户端
-│   │   ├── nas_media.rs        # SMB / WebDAV 浏览与 mpv 控制
+│   │   ├── nas_media.rs        # SMB / WebDAV 浏览与 WebDAV 播放转发
+│   │   ├── media_player.rs     # 内置播放窗口、会话与续播记录
 │   │   ├── smb_library.rs      # 网络共享媒体扫描与抽帧
 │   │   ├── media_scrape.rs     # 后台媒体刮削调度
 │   │   ├── media_artwork.rs    # TMDB 海报查找与缓存
 │   │   ├── media_details.rs    # 影视与剧集详情解析
 │   │   ├── mobile_settings.rs  # 局域网手机扫码设置服务
 │   │   ├── web_viewer.rs       # Bilibili 信息流与内嵌网页查看器
-│   │   ├── tools_manager.rs    # Moonlight / mpv / wiliwili 检测与下载
+│   │   ├── tools_manager.rs    # Moonlight 检测与下载
 │   │   └── windows_sys.rs      # 显示器、音频、音量、电源与浮层管理
 │   └── tauri.conf.json         # Tauri 窗口、打包与更新配置
 ├── scripts/install-desktop.ps1 # 本机 NSIS 打包与桌面快捷方式安装验证脚本

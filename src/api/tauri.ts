@@ -8,10 +8,15 @@ import type {
   GameEntry,
   MediaItem,
   MediaMetadata,
+  MediaPlayerAction,
+  MediaPlayerStatus,
   MediaScrapeProgress,
+  PlaybackSelection,
   ShareEntry,
   TmdbSearchResult,
   ToolStatus,
+  VideoBounds,
+  WatchProgress,
 } from "../types";
 
 export const isTauriEnv = (): boolean =>
@@ -26,15 +31,12 @@ const defaultConfig: AppConfig = {
   },
   tools: {
     moonlight_path: null,
-    mpv_path: null,
-    wiliwili_path: null,
   },
   custom_games: [],
   streaming_hosts: [],
   media_servers: [],
   network_shares: [],
   tmdb_api_key: null,
-  bilibili_mode: "web",
   ui_sounds: true,
   theme: "default",
   streaming_quality: {
@@ -191,14 +193,23 @@ export const api = {
   },
   browseNetworkShare: (shareId: string, subpath?: string) =>
     safeInvoke<ShareEntry[]>("browse_network_share", { shareId, subpath: subpath || null }, []),
-  playWithMpv: (urlOrPath: string, title: string, startSeconds?: number, shareId?: string) =>
-    safeInvoke<void>("play_with_mpv", {
-      urlOrPath,
-      title,
-      startSeconds: startSeconds ?? null,
-      shareId: shareId ?? null,
+  mediaWatchProgress: () => safeInvoke<WatchProgress>("media_watch_progress", undefined, {}),
+  mediaPlayerOpen: ({ sourceId, item }: PlaybackSelection, bounds: VideoBounds) =>
+    safeInvoke<void>("media_player_open", {
+      request: {
+        source_id: sourceId,
+        item_id: item.id,
+        path: item.stream_url,
+        title: item.title,
+        resume_seconds: item.resume_seconds,
+        bounds,
+      },
     }),
-  mpvCommand: (command: unknown[]) => safeInvoke<void>("mpv_command", { command }),
+  mediaPlayerResize: (bounds: VideoBounds) => safeInvoke<void>("media_player_resize", { bounds }),
+  mediaPlayerStatus: () => safeInvoke<MediaPlayerStatus | null>("media_player_status", undefined, null),
+  mediaPlayerControl: (action: MediaPlayerAction, value?: number) =>
+    safeInvoke<string | null>("media_player_control", { action, value: value ?? null }),
+  mediaPlayerClose: () => safeInvoke<void>("media_player_close"),
 
   detectTools: () => safeInvoke<ToolStatus[]>("detect_tools", undefined, []),
   downloadTool: (tool: string) => safeInvoke<string>("download_tool", { tool }),

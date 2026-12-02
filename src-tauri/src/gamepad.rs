@@ -11,7 +11,7 @@ pub enum InputMode {
     UiNav,
     VirtualMouse,
     BiliPlayer,
-    MpvPlayer,
+    MediaPlayer,
 }
 
 pub struct GamepadState {
@@ -460,54 +460,30 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                         Button::DPadRight => input_sim::send_named_key("right"),
                         _ => {}
                     },
-                    InputMode::MpvPlayer => match btn {
-                        Button::South => {
-                            let _ = crate::nas_media::send_mpv_ipc(serde_json::json!([
-                                "cycle", "pause"
-                            ]));
-                        }
-                        Button::DPadLeft => {
-                            let _ =
-                                crate::nas_media::send_mpv_ipc(serde_json::json!(["seek", -15]));
-                        }
-                        Button::DPadRight => {
-                            let _ = crate::nas_media::send_mpv_ipc(serde_json::json!(["seek", 15]));
-                        }
-                        Button::LeftTrigger => {
-                            let _ =
-                                crate::nas_media::send_mpv_ipc(serde_json::json!(["seek", -60]));
-                        }
-                        Button::RightTrigger => {
-                            let _ = crate::nas_media::send_mpv_ipc(serde_json::json!(["seek", 60]));
-                        }
-                        Button::DPadUp => crate::windows_sys::adjust_master_volume(0.05),
-                        Button::DPadDown => crate::windows_sys::adjust_master_volume(-0.05),
-                        Button::West => {
-                            let _ =
-                                crate::nas_media::send_mpv_ipc(serde_json::json!(["cycle", "sub"]));
-                        }
-                        Button::North => {
-                            let _ = crate::nas_media::send_mpv_ipc(serde_json::json!([
-                                "cycle", "audio"
-                            ]));
-                        }
-                        Button::East => {
-                            let _ = crate::nas_media::send_mpv_ipc(serde_json::json!(["quit"]));
-                            if let Ok(mut g) = mode_ref.lock() {
-                                *g = InputMode::UiNav;
+                    InputMode::MediaPlayer => {
+                        let action = match btn {
+                            Button::South => Some("pause"),
+                            Button::DPadLeft => Some("seek_back"),
+                            Button::DPadRight => Some("seek_forward"),
+                            Button::LeftTrigger => Some("jump_back"),
+                            Button::RightTrigger => Some("jump_forward"),
+                            Button::West => Some("subtitles"),
+                            Button::North => Some("audio"),
+                            Button::East => Some("close"),
+                            Button::DPadUp => {
+                                crate::windows_sys::adjust_master_volume(0.05);
+                                None
                             }
-                            if let Ok(mut tracker) =
-                                app.state::<crate::games::ProcessTracker>().active.lock()
-                            {
-                                *tracker = None;
+                            Button::DPadDown => {
+                                crate::windows_sys::adjust_master_volume(-0.05);
+                                None
                             }
-                            if let Some(main) = app.get_webview_window("main") {
-                                let _ = main.show();
-                                let _ = main.set_focus();
-                            }
+                            _ => None,
+                        };
+                        if let Some(action) = action {
+                            let _ = app.emit_to("main", "media:action", action);
                         }
-                        _ => {}
-                    },
+                    }
                 }
             }
 
@@ -545,22 +521,16 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                             input_sim::mouse_wheel((ry * 45.0) as i32);
                         }
                     }
-                    InputMode::MpvPlayer => {
-                        for (name, active, sec) in [
-                            ("mpv_left", lx < -deadzone, -15),
-                            ("mpv_right", lx > deadzone, 15),
+                    InputMode::MediaPlayer => {
+                        for (action, active) in [
+                            ("seek_back", lx < -deadzone),
+                            ("seek_forward", lx > deadzone),
                         ] {
-                            if active {
-                                let ready = last_axis_emit
-                                    .get(name)
-                                    .map(|t| t.elapsed() >= Duration::from_millis(260))
-                                    .unwrap_or(true);
-                                if ready {
-                                    last_axis_emit.insert(name, Instant::now());
-                                    let _ = crate::nas_media::send_mpv_ipc(serde_json::json!([
-                                        "seek", sec
-                                    ]));
-                                }
+                            if active && last_axis_emit.get(action).is_none_or(|time| {
+                                time.elapsed() >= Duration::from_millis(260)
+                            }) {
+                                last_axis_emit.insert(action, Instant::now());
+                                let _ = app.emit_to("main", "media:action", action);
                             }
                         }
                     }

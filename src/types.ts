@@ -32,8 +32,6 @@ export interface DisplaySettings {
 
 export interface ToolPaths {
   moonlight_path: string | null;
-  mpv_path: string | null;
-  wiliwili_path: string | null;
 }
 
 export interface CustomGame {
@@ -89,7 +87,6 @@ export interface AppConfig {
   media_servers: MediaServer[];
   network_shares: NetworkShare[];
   tmdb_api_key: string | null;
-  bilibili_mode: "web" | "wiliwili";
   ui_sounds: boolean;
   theme: ThemeId;
   streaming_quality: StreamingQuality;
@@ -153,6 +150,29 @@ export interface MediaItem {
   poster_title: string | null;
   poster_year: string | null;
 }
+
+export type WatchProgress = Record<string, { seconds: number; updated_at: number }>;
+
+export interface PlaybackSelection {
+  sourceId: string;
+  item: MediaItem;
+}
+
+export interface VideoBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface MediaPlayerStatus {
+  phase: "loading" | "playing" | "paused" | "ended" | "error";
+  seconds: number | null;
+  duration: number | null;
+  seekable: boolean;
+}
+
+export type MediaPlayerAction = "pause" | "seek" | "seek_relative" | "subtitles" | "audio";
 
 export interface MediaMetadata {
   title: string | null;

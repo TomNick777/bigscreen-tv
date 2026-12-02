@@ -2,8 +2,8 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { ArrowLeft, Film, Folder, Search } from "lucide-react";
 import { api } from "../api/tauri";
 import { useBackHandler } from "../hooks/useSecondaryNav";
-import { mediaKey, recordActivity } from "../utils/activity";
-import type { AppConfig, MediaItem, MediaScrapeProgress, ShareEntry } from "../types";
+import { mediaKey, withWatchProgress } from "../utils/activity";
+import type { AppConfig, MediaItem, MediaScrapeProgress, ShareEntry, WatchProgress } from "../types";
 import { MediaPoster } from "./MediaPoster";
 import { FeaturePage } from "./FeaturePage";
 import { MediaDetailView, type MediaSelection } from "./MediaDetailView";
@@ -12,9 +12,10 @@ import { manualScrapeFocus } from "./ManualMediaScrape";
 interface MediaViewProps {
   focusIndex: number;
   config: AppConfig;
+  watchProgress: WatchProgress;
   onFocus: (idx: number) => void;
   onBackdropChange: (url: string | null) => void;
-  onNotify: (msg: string) => void;
+  onPlayMedia: (sourceId: string, item: MediaItem) => void;
 }
 
 const isSeries = (item: MediaItem) => ["series", "show"].includes(item.item_type.toLowerCase());
@@ -51,7 +52,9 @@ function webdavVideo(entry: ShareEntry): MediaItem {
   };
 }
 
-export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocus, onBackdropChange, onNotify }) => {
+export const MediaView: React.FC<MediaViewProps> = ({
+  focusIndex, config, watchProgress, onFocus, onBackdropChange, onPlayMedia,
+}) => {
   const sources = useMemo(() => [
     ...config.media_servers.map(s => ({ ...s, kind: "server" as const })),
     ...config.network_shares
@@ -134,15 +137,13 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
     return () => { current = false; };
   }, [smbId, loading, scrapeProgress?.revision, scrapeProgress?.running]);
 
-  const play = async (item: MediaItem) => {
-    try {
-      await api.playWithMpv(item.stream_url, item.title, item.resume_seconds, source.kind === "webdav" ? source.id : undefined);
-      recordActivity(mediaKey(source.id, item.id));
-    } catch (e) { onNotify(`启动 mpv 失败：${String(e)}`); }
-  };
-  const library = useMemo(() => source?.kind === "webdav"
-    ? entries.filter(entry => !entry.is_dir && entry.stream_url).map(webdavVideo)
-    : items, [source?.kind, items, entries]);
+  const library = useMemo(() => {
+    if (!source) return [];
+    const videos = source.kind === "webdav"
+      ? entries.filter(entry => !entry.is_dir && entry.stream_url).map(webdavVideo)
+      : items;
+    return videos.map(item => withWatchProgress(item, source.id, watchProgress));
+  }, [source, items, entries, watchProgress]);
   const filtered = useMemo(() => {
     const q = query.trim().toLocaleLowerCase();
     return library.filter(item => [item.title, item.series_title, item.episode_title]
@@ -170,7 +171,9 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
       return [groups.get(key)?.item ?? item];
     });
   }, [filtered, groups]);
-  const resume = source?.kind === "server" ? filtered.filter(it => it.resume_seconds > 10).slice(0, 6) : [];
+  const lastWatched = (item: MediaItem) => watchProgress[mediaKey(source.id, item.id)]?.updated_at ?? 0;
+  const resume = filtered.filter(item => item.resume_seconds > 0)
+    .sort((a, b) => lastWatched(b) - lastWatched(a)).slice(0, 6);
   const sections = sources.length
     ? sources.map(s => ({ id: s.kind + s.id, label: s.name }))
     : [{ id: "library", label: "影视库" }];
@@ -210,7 +213,8 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
       onClick={() => openDetail(item, props["data-tv-idx"], continuing)}>
       <div className={`tv-card-media ${continuing ? "" : "poster"}`}><MediaPoster item={item} landscape={continuing} /></div>
       <div className="tv-card-body"><div className="tv-card-title">{title}</div>
-        <div className="tv-card-meta">{continuing ? `续播至 ${Math.floor(item.resume_seconds / 60)} 分钟`
+        <div className="tv-card-meta">{continuing ? `续播至 ${item.resume_seconds >= 60
+          ? `${Math.floor(item.resume_seconds / 60)} 分钟` : `${Math.floor(item.resume_seconds)} 秒`}`
           : series ? (source.kind === "server" || !count ? "剧集" : `${count} 集`) : "电影"}</div>
       </div>
     </button>;
@@ -219,9 +223,9 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
   if (detail && source?.id === detail.sourceId) {
     const key = seriesKey(detail.selection.item);
     const episodes = key ? groups.get(key)?.episodes ?? detail.selection.episodes : detail.selection.episodes;
-    return <MediaDetailView selection={{ ...detail.selection, episodes }} source={source} focusIndex={focusIndex}
+    return <MediaDetailView selection={{ ...detail.selection, episodes }} source={source} watchProgress={watchProgress} focusIndex={focusIndex}
       scrapeRevision={scrapeProgress?.revision ?? 0} manualScrapeOpen={manualScrapeOpen} hasTmdbKey={Boolean(config.tmdb_api_key?.trim())}
-      onManualScrapeOpen={setManualScrapeOpen} onFocus={onFocus} onBack={closeDetail} onPlay={play} />;
+      onManualScrapeOpen={setManualScrapeOpen} onFocus={onFocus} onBack={closeDetail} onPlay={item => onPlayMedia(source.id, item)} />;
   }
   return <FeaturePage
     title="NAS 影视库"

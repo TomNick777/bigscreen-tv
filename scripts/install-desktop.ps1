@@ -76,6 +76,13 @@ try {
     if ((Get-ExecutableHash $target) -ne $expectedHash) {
         throw "The shortcut executable does not match the new build: $target"
     }
+    foreach ($runtimeFile in @('libvlc.dll', 'libvlccore.dll', 'plugins/codec/libavcodec_plugin.dll')) {
+        $newRuntime = Join-Path $repo "src-tauri/resources/libvlc/$runtimeFile"
+        $installedRuntime = Join-Path $installDirectory "resources/libvlc/$runtimeFile"
+        if ((Get-ExecutableHash $installedRuntime) -ne (Get-ExecutableHash $newRuntime)) {
+            throw "The installed player runtime does not match the new build: $installedRuntime"
+        }
+    }
     if ($shell.CreateShortcut($shortcutPath).TargetPath -ne $target) {
         $shortcut.Save()
     }

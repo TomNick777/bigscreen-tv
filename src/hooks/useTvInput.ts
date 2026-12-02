@@ -3,12 +3,15 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { isTauriEnv } from "../api/tauri";
 import type { TvAction } from "../types";
 
-export function useTvInput(onAction: (action: TvAction) => void) {
+export function useTvInput(onAction: (action: TvAction) => void, keyboardEnabled = true) {
   const handlerRef = useRef(onAction);
   handlerRef.current = onAction;
+  const keyboardEnabledRef = useRef(keyboardEnabled);
+  keyboardEnabledRef.current = keyboardEnabled;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!keyboardEnabledRef.current) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       const isTyping =
@@ -82,6 +85,7 @@ export function useTvInput(onAction: (action: TvAction) => void) {
     };
 
     const onMouseUp = (e: MouseEvent) => {
+      if (!keyboardEnabledRef.current) return;
       if (e.button === 3) {
         e.preventDefault();
         handlerRef.current("back");

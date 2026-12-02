@@ -1,0 +1,6 @@
+BigScreen TV uses the VideoLAN libVLC 3.0.23 Windows runtime for NAS playback.
+The libVLC libraries and VLC plugins are distributed under their upstream licenses.
+Their notices are included in the libvlc directory.
+
+Official distribution and source:
+https://download.videolan.org/pub/videolan/vlc/3.0.23/

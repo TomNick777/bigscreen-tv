@@ -2,7 +2,8 @@ import { AlignLeft, ArrowLeft, Film, Play, Search, Star, UserRound } from "lucid
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/tauri";
 import { useSecondaryNav } from "../hooks/useSecondaryNav";
-import type { EpisodeMetadata, MediaItem, MediaMetadata, ScrapeStatus, VideoSize } from "../types";
+import type { EpisodeMetadata, MediaItem, MediaMetadata, ScrapeStatus, VideoSize, WatchProgress } from "../types";
+import { mediaKey, withWatchProgress } from "../utils/activity";
 import { MediaPoster } from "./MediaPoster";
 import { ManualMediaScrape, manualScrapeFocus } from "./ManualMediaScrape";
 
@@ -16,6 +17,7 @@ export interface MediaSelection {
 interface Props {
   selection: MediaSelection;
   source: { id: string; kind: "server" | "smb" | "webdav" };
+  watchProgress: WatchProgress;
   focusIndex: number;
   scrapeRevision: number;
   manualScrapeOpen: boolean;
@@ -121,7 +123,7 @@ function VideoResolution({ item, source, exact = false }: {
 }
 
 export function MediaDetailView({
-  selection, source, focusIndex, scrapeRevision, manualScrapeOpen, hasTmdbKey,
+  selection, source, watchProgress, focusIndex, scrapeRevision, manualScrapeOpen, hasTmdbKey,
   onManualScrapeOpen, onFocus, onBack, onPlay,
 }: Props) {
   const { item, series, preferredEpisode } = selection;
@@ -129,7 +131,9 @@ export function MediaDetailView({
   const [info, setInfo] = useState<MediaMetadata | null>(null);
   const [detailsRevision, setDetailsRevision] = useState(0);
   const [serverEpisodes, setServerEpisodes] = useState(selection.episodes);
-  const episodes = source.kind === "server" ? serverEpisodes : selection.episodes;
+  const episodes = useMemo(() => source.kind === "server"
+    ? serverEpisodes.map(episode => withWatchProgress(episode, source.id, watchProgress))
+    : selection.episodes, [selection.episodes, serverEpisodes, source.id, source.kind, watchProgress]);
   const [episodeDetails, setEpisodeDetails] = useState<Record<string, EpisodeMetadata>>({});
   const [episodeStatus, setEpisodeStatus] = useState<ScrapeStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -170,7 +174,11 @@ export function MediaDetailView({
     }
     return [...groups.entries()].sort(([a], [b]) => seasonOrder(a) - seasonOrder(b));
   }, [episodes]);
-  const initialSeason = preferredEpisode ? preferredEpisode.season_number ?? null : seasons[0]?.[0];
+  const resumedEpisode = episodes.filter(episode => episode.stream_url && episode.resume_seconds > 0)
+    .sort((a, b) => (watchProgress[mediaKey(source.id, b.id)]?.updated_at ?? 0)
+      - (watchProgress[mediaKey(source.id, a.id)]?.updated_at ?? 0))[0];
+  const initialEpisode = preferredEpisode ?? resumedEpisode;
+  const initialSeason = initialEpisode ? initialEpisode.season_number ?? null : seasons[0]?.[0];
   const selectedSeason = (season === undefined ? initialSeason : season) ?? null;
   const visibleEpisodes = seasons.find(([number]) => number === selectedSeason)?.[1] ?? seasons[0]?.[1];
 
@@ -225,9 +233,9 @@ export function MediaDetailView({
   const backdrop = localArtwork(item.backdrop_url) || info?.backdrop_url || item.backdrop_url;
   const playableEpisodes = visibleEpisodes?.filter(episode => episode.stream_url);
   const next = series
-    ? playableEpisodes?.find(episode => episode.id === preferredEpisode?.id)
-      ?? playableEpisodes?.find(episode => episode.resume_seconds > 10) ?? playableEpisodes?.[0]
-    : item;
+    ? playableEpisodes?.find(episode => episode.id === initialEpisode?.id)
+      ?? playableEpisodes?.find(episode => episode.resume_seconds > 0) ?? playableEpisodes?.[0]
+    : withWatchProgress(item, source.id, watchProgress);
   const canPlay = Boolean(next?.stream_url);
 
   useEffect(() => {
@@ -284,7 +292,7 @@ export function MediaDetailView({
           : info?.scrape_status ? statusMessage(info.scrape_status) : "暂无剧情简介"}</p>}
         <div className="media-detail-actions">
           <button type="button" {...focus(1, "media-detail-button media-detail-play")} disabled={!canPlay} onClick={() => { if (next) play(next); }}>
-            <Play size={22} fill="currentColor" aria-hidden="true" /> {next && next.resume_seconds > 10 ? "继续播放" : series && next?.episode_number != null ? `播放第 ${next.episode_number} 集` : "播放"}
+            <Play size={22} fill="currentColor" aria-hidden="true" /> {next && next.resume_seconds > 0 ? "继续播放" : series && next?.episode_number != null ? `播放第 ${next.episode_number} 集` : "播放"}
           </button>
           {overview && (overviewClipped || expanded) &&
             <button type="button" {...focus(2, "media-detail-button")} aria-expanded={expanded} aria-controls="media-detail-overview"
@@ -321,8 +329,8 @@ export function MediaDetailView({
                 framePath={source.kind === "smb" ? episode.stream_url : undefined}
                 fallbackImages={[episode.backdrop_url, backdrop, poster.poster_url]} fallback={<Film size={30} />} />
               <div className="media-episode-copy">
-                <small>{[number, time, episode.resume_seconds > 10 ? "可续播" : null].filter(Boolean).join(" · ")}
-                  {(number || time || episode.resume_seconds > 10) && " · "}
+                <small>{[number, time, episode.resume_seconds > 0 ? "可续播" : null].filter(Boolean).join(" · ")}
+                  {(number || time || episode.resume_seconds > 0) && " · "}
                   <VideoResolution key={`${episode.stream_url}:${episode.updated_at}`} item={episode} source={source} />
                 </small>
                 <span className="media-episode-title">{name}</span>

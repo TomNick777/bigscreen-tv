@@ -458,12 +458,14 @@ pub fn adjust_master_volume(delta: f32) {
 
 #[tauri::command]
 pub fn exit_to_desktop(app: AppHandle) {
+    crate::media_player::remember_before_exit(&app);
     restore_environment_on_exit(&app);
     app.exit(0);
 }
 
 #[tauri::command]
 pub fn system_sleep(app: AppHandle) -> Result<(), String> {
+    crate::media_player::remember_before_exit(&app);
     restore_environment_on_exit(&app);
     win_impl::sleep_system()
 }

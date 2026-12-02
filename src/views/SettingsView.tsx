@@ -131,8 +131,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const pathVal = manualPaths[toolId]?.trim() || null;
     const nextTools = { ...config.tools };
     if (toolId === "moonlight") nextTools.moonlight_path = pathVal;
-    if (toolId === "mpv") nextTools.mpv_path = pathVal;
-    if (toolId === "wiliwili") nextTools.wiliwili_path = pathVal;
     if (!await saveConfig({ ...config, tools: nextTools })) return;
     if (!mobileDevices) await refreshSystem();
     onNotify(`已保存 ${toolId} 路径`);
@@ -522,7 +520,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div style={{ fontWeight: 600, fontSize: 16 }}>{t.name}</div>
                     <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 3 }}>
                       {t.installed ? "已检测到可用可执行文件" : "未检测到可执行文件"}
-                      {t.id === "wiliwili" && " · B 站内置播放无需安装"}
                     </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>

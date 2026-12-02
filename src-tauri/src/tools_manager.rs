@@ -89,8 +89,6 @@ pub fn detect_tools(cfg_state: State<'_, ConfigState>) -> Result<Vec<ToolStatus>
     let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
     let tools = inspect_tools(&cfg.tools);
     cfg.tools.moonlight_path = tools[0].path.clone();
-    cfg.tools.mpv_path = tools[1].path.clone();
-    cfg.tools.wiliwili_path = tools[2].path.clone();
     let _ = save_config_to_disk(&cfg);
     Ok(tools)
 }
@@ -100,41 +98,17 @@ pub fn inspect_tools(paths: &crate::config::ToolPaths) -> Vec<ToolStatus> {
         PathBuf::from(r"C:\Program Files\Moonlight Game Streaming Project"),
         PathBuf::from(r"C:\Program Files (x86)\Moonlight Game Streaming Project"),
     ];
-    let mpv_dirs = vec![
-        PathBuf::from(r"C:\Program Files\mpv"),
-        PathBuf::from(r"C:\mpv"),
-    ];
-    let wili_dirs = vec![PathBuf::from(r"C:\Program Files\wiliwili")];
-
     let moonlight = detect_single_tool(
         paths.moonlight_path.as_ref(),
         &["Moonlight.exe", "moonlight.exe"],
         &moonlight_dirs,
     );
-    let mpv = detect_single_tool(paths.mpv_path.as_ref(), &["mpv.exe"], &mpv_dirs);
-    let wiliwili =
-        detect_single_tool(paths.wiliwili_path.as_ref(), &["wiliwili.exe"], &wili_dirs);
-
-    vec![
-        ToolStatus {
-            id: "moonlight".to_string(),
-            name: "Moonlight (局域网串流)".to_string(),
-            installed: moonlight.is_some(),
-            path: moonlight,
-        },
-        ToolStatus {
-            id: "mpv".to_string(),
-            name: "mpv (NAS 高清硬解播放器)".to_string(),
-            installed: mpv.is_some(),
-            path: mpv,
-        },
-        ToolStatus {
-            id: "wiliwili".to_string(),
-            name: "wiliwili (原生手柄 B站客户端)".to_string(),
-            installed: wiliwili.is_some(),
-            path: wiliwili,
-        },
-    ]
+    vec![ToolStatus {
+        id: "moonlight".to_string(),
+        name: "Moonlight (局域网串流)".to_string(),
+        installed: moonlight.is_some(),
+        path: moonlight,
+    }]
 }
 
 fn download_client(direct: bool) -> Result<reqwest::Client, String> {
@@ -168,36 +142,11 @@ pub async fn download_tool(
     tool: String,
     cfg_state: State<'_, ConfigState>,
 ) -> Result<String, String> {
-    let (repo, asset_match, exe_name): (&str, fn(&str) -> bool, &str) = match tool.as_str() {
-        "moonlight" => (
-            "moonlight-stream/moonlight-qt",
-            |name| {
-                let l = name.to_lowercase();
-                l.contains("portable") && l.contains("x64") && l.ends_with(".zip")
-            },
-            "Moonlight.exe",
-        ),
-        "wiliwili" => (
-            "xfangfang/wiliwili",
-            |name| {
-                let l = name.to_lowercase();
-                l.contains("windows") && l.contains("x86_64") && l.ends_with(".zip")
-            },
-            "wiliwili.exe",
-        ),
-        "mpv" => (
-            "shinchiro/mpv-winbuild-cmake",
-            |name| {
-                let l = name.to_lowercase();
-                l.starts_with("mpv-x86_64") && !l.contains("v3") && (l.ends_with(".7z") || l.ends_with(".zip"))
-            },
-            "mpv.exe",
-        ),
-        _ => return Err(format!("Unsupported tool: {tool}")),
-    };
-
-    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let release: serde_json::Value = github_download(&api_url, Duration::from_secs(12))
+    if tool != "moonlight" {
+        return Err(format!("Unsupported tool: {tool}"));
+    }
+    let api_url = "https://api.github.com/repos/moonlight-stream/moonlight-qt/releases/latest";
+    let release: serde_json::Value = github_download(api_url, Duration::from_secs(12))
         .await
         .map_err(|e| format!("无法查询 GitHub 发布版本：{e}"))?
         .json()
@@ -210,8 +159,8 @@ pub async fn download_tool(
     let download_url = assets
         .iter()
         .find_map(|a| {
-            let name = a["name"].as_str()?;
-            if asset_match(name) {
+            let name = a["name"].as_str()?.to_ascii_lowercase();
+            if name.contains("portable") && name.contains("x64") && name.ends_with(".zip") {
                 a["browser_download_url"].as_str().map(|s| s.to_string())
             } else {
                 None
@@ -219,10 +168,9 @@ pub async fn download_tool(
         })
         .ok_or_else(|| format!("未找到适用于 Windows x64 的 {tool} 便携压缩包"))?;
 
-    let is_7z = download_url.to_lowercase().ends_with(".7z");
     let data_dir = app_data_dir();
     let staging = tempfile::tempdir_in(&data_dir).map_err(|e| e.to_string())?;
-    let archive_path = staging.path().join(if is_7z { "tool.7z" } else { "tool.zip" });
+    let archive_path = staging.path().join("tool.zip");
 
     let resp = github_download(&download_url, Duration::from_secs(300))
         .await
@@ -262,24 +210,11 @@ pub async fn download_tool(
     let exe_path = tauri::async_runtime::spawn_blocking(move || {
         let payload = staging.path().join("payload");
         fs::create_dir(&payload).map_err(|e| e.to_string())?;
-        if is_7z {
-            use std::os::windows::process::CommandExt;
-            let status = std::process::Command::new("tar.exe")
-                .creation_flags(0x08000000)
-                .arg("-xf").arg(&archive_path)
-                .arg("-C").arg(&payload)
-                .status()
-                .map_err(|e| format!("无法调用 tar.exe 解压 7z：{e}"))?;
-            if !status.success() {
-                return Err(format!("解压 7z 压缩包失败（{status}）"));
-            }
-        } else {
-            let zip_file = fs::File::open(&archive_path).map_err(|e| e.to_string())?;
-            let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
-            archive.extract(&payload).map_err(|e| e.to_string())?;
-        }
-        let exe = find_exe_recursive(&payload, exe_name, 0)
-            .ok_or_else(|| format!("解压成功但未找到 {exe_name}"))?;
+        let zip_file = fs::File::open(&archive_path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
+        archive.extract(&payload).map_err(|e| e.to_string())?;
+        let exe = find_exe_recursive(&payload, "Moonlight.exe", 0)
+            .ok_or("解压成功但未找到 Moonlight.exe")?;
         let relative = exe.strip_prefix(&payload).map_err(|e| e.to_string())?;
         fs::create_dir_all(&tools_dir).map_err(|e| e.to_string())?;
         let installed = tools_dir.join(uuid::Uuid::new_v4().to_string());
@@ -289,12 +224,7 @@ pub async fn download_tool(
 
     {
         let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-        match tool.as_str() {
-            "moonlight" => cfg.tools.moonlight_path = Some(exe_path.clone()),
-            "mpv" => cfg.tools.mpv_path = Some(exe_path.clone()),
-            "wiliwili" => cfg.tools.wiliwili_path = Some(exe_path.clone()),
-            _ => {}
-        }
+        cfg.tools.moonlight_path = Some(exe_path.clone());
         save_config_to_disk(&cfg)?;
     }
 

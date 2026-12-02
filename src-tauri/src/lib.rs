@@ -1,8 +1,10 @@
 mod config;
 mod gamepad;
 mod games;
+mod libvlc_engine;
 mod media_artwork;
 mod media_details;
+mod media_player;
 mod media_scrape;
 mod media_server;
 mod mobile_settings;
@@ -48,6 +50,7 @@ pub fn run() {
         .manage(ProcessTracker::default())
         .manage(web_viewer::WebViewerState::default())
         .manage(mobile_settings::MobileSettings::default())
+        .manage(media_player::MediaPlayerState::new(&config::app_data_dir()))
         .manage(media_scrape::MediaScraper::new(&config::app_data_dir()))
         .setup(|app| {
             let handle = app.handle().clone();
@@ -61,6 +64,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    media_player::remember_before_exit(window.app_handle());
                     restore_environment_on_exit(window.app_handle());
                 }
             }
@@ -112,8 +116,12 @@ pub fn run() {
             smb_library::media_frame,
             smb_library::probe_file_video,
             nas_media::browse_network_share,
-            nas_media::play_with_mpv,
-            nas_media::mpv_command,
+            media_player::media_watch_progress,
+            media_player::media_player_open,
+            media_player::media_player_resize,
+            media_player::media_player_status,
+            media_player::media_player_control,
+            media_player::media_player_close,
             tools_manager::detect_tools,
             tools_manager::download_tool,
         ])

@@ -34,6 +34,7 @@ roxmltree = "0.21"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+libloading = "0.8"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
   "Win32_Foundation",

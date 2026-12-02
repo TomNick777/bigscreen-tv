@@ -12,7 +12,7 @@ use tauri::{AppHandle, Manager, State};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveAppInfo {
     pub name: String,
-    /// "web-viewer" | "external" | "mpv" | "moonlight" | "steam"
+    /// "web-viewer" | "external" | "media-player" | "moonlight" | "steam"
     pub kind: String,
     pub pid: Option<u32>,
     #[serde(skip)]
@@ -413,10 +413,15 @@ pub fn get_active_app(tracker: State<'_, ProcessTracker>) -> Option<ActiveAppInf
 }
 
 #[tauri::command]
-pub fn terminate_active_app(
+pub async fn terminate_active_app(
     app: AppHandle,
     tracker: State<'_, ProcessTracker>,
 ) -> Result<(), String> {
+    let media_playing = tracker.active.lock().map_err(|e| e.to_string())?
+        .as_ref().is_some_and(|info| info.kind == "media-player");
+    if media_playing {
+        return crate::media_player::media_player_close(app).await;
+    }
     {
         let mut active = tracker.active.lock().map_err(|e| e.to_string())?;
         if let Some(info) = active.as_ref() {

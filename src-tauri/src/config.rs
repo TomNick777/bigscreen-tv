@@ -30,8 +30,6 @@ impl Default for DisplaySettings {
 #[serde(default)]
 pub struct ToolPaths {
     pub moonlight_path: Option<String>,
-    pub mpv_path: Option<String>,
-    pub wiliwili_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,8 +115,6 @@ pub struct AppConfig {
     pub media_servers: Vec<MediaServer>,
     pub network_shares: Vec<NetworkShare>,
     pub tmdb_api_key: Option<String>,
-    /// "web" | "wiliwili"
-    pub bilibili_mode: String,
     pub ui_sounds: bool,
     /// "default" | "liquid-glass"
     pub theme: String,
@@ -135,7 +131,6 @@ impl Default for AppConfig {
             media_servers: Vec::new(),
             network_shares: Vec::new(),
             tmdb_api_key: None,
-            bilibili_mode: "web".to_string(),
             ui_sounds: true,
             theme: "default".to_string(),
             streaming_quality: StreamingQuality::default(),

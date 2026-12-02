@@ -5,13 +5,14 @@ import { listen } from "@tauri-apps/api/event";
 import { api, clearMediaLibraryCache, isTauriEnv } from "./api/tauri";
 import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
-import type { AppConfig, GameEntry, TabId, TvAction } from "./types";
+import type { AppConfig, GameEntry, MediaItem, PlaybackSelection, TabId, TvAction, WatchProgress } from "./types";
 import { findNextFocusable } from "./utils/spatialNav";
 import { tvSound } from "./utils/sound";
 import { BilibiliView } from "./views/BilibiliView";
 import { GamesView } from "./views/GamesView";
 import { HomeView } from "./views/HomeView";
 import { MediaView } from "./views/MediaView";
+import { NasPlayer } from "./views/NasPlayer";
 import { clearPosterCache } from "./views/MediaPoster";
 import { SettingsView } from "./views/SettingsView";
 import { StreamingView } from "./views/StreamingView";
@@ -39,6 +40,8 @@ export const App: React.FC = () => {
   const [clock, setClock] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [playback, setPlayback] = useState<PlaybackSelection | null>(null);
+  const [watchProgress, setWatchProgress] = useState<WatchProgress>({});
   const content = useRef<HTMLElement>(null);
 
   const notify = useCallback((msg: string) => {
@@ -47,6 +50,24 @@ export const App: React.FC = () => {
   }, []);
   const appUpdate = useAppUpdate(notify);
   const theme = config?.theme ?? "default";
+
+  const playMedia = useCallback((sourceId: string, item: MediaItem) => {
+    setPlayback(current => current ?? { sourceId, item });
+  }, []);
+
+  const refreshWatchProgress = useCallback(() => {
+    void api.mediaWatchProgress().then(setWatchProgress).catch(error => notify(String(error)));
+  }, [notify]);
+
+  useEffect(() => {
+    refreshWatchProgress();
+    if (!isTauriEnv()) return;
+    const subscription = listen("media:closed", () => {
+      refreshWatchProgress();
+      setPlayback(null);
+    });
+    return () => { void subscription.then(unlisten => unlisten()); };
+  }, [refreshWatchProgress]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -113,6 +134,10 @@ export const App: React.FC = () => {
 
   const handleAction = useCallback(
     (action: TvAction) => {
+      if (playback) {
+        if (action === "back") void api.mediaPlayerClose().catch(error => notify(String(error)));
+        return;
+      }
       const soundOn = config?.ui_sounds ?? true;
       if (action === "help") {
         tvSound.nav(soundOn);
@@ -195,10 +220,10 @@ export const App: React.FC = () => {
         currentEl?.click();
       }
     },
-    [activeTab, bodyFocusIdx, config?.ui_sounds, showShortcuts, switchTab]
+    [activeTab, bodyFocusIdx, config?.ui_sounds, notify, playback, showShortcuts, switchTab]
   );
 
-  useTvInput(handleAction);
+  useTvInput(handleAction, !playback);
 
   const handleSaveConfig = async (next: AppConfig) => {
     try {
@@ -233,7 +258,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="tv-shell">
+    <div className={`tv-shell${playback ? " is-playing" : ""}`}>
       <div
         className="tv-backdrop"
         style={{
@@ -287,6 +312,7 @@ export const App: React.FC = () => {
             onFocus={setBodyFocusIdx}
             onNotify={notify}
             onLaunchGame={handleLaunchGame}
+            onPlayMedia={playMedia}
             onBackdropChange={setBackdropUrl}
           />
         )}
@@ -330,9 +356,10 @@ export const App: React.FC = () => {
           <MediaView
             focusIndex={bodyFocusIdx}
             config={config}
+            watchProgress={watchProgress}
             onFocus={setBodyFocusIdx}
             onBackdropChange={setBackdropUrl}
-            onNotify={notify}
+            onPlayMedia={playMedia}
           />
         )}
 
@@ -355,6 +382,8 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+
+      {playback && <NasPlayer selection={playback} onNotify={notify} />}
 
       {toast && (
         <div role="status" className="tv-toast">

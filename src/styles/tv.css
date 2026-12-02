@@ -670,6 +670,45 @@ textarea {
 }
 
 .media-detail-heading.focused { outline: 2px solid #fff; outline-offset: 4px; }
+
+.tv-shell.is-playing > :is(.tv-topbar, .tv-content, .tv-footer) { visibility: hidden; }
+
+.nas-player {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: #000;
+  outline: none;
+}
+
+.nas-player-header, .nas-player-controls {
+  padding: 12px var(--page-gutter);
+  background: #111722;
+}
+
+.nas-player-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+
+.nas-player-header h2 {
+  margin: 0;
+  font-size: clamp(17px, 1.5vw, 26px);
+}
+
+.nas-player-header [role="status"], .nas-player-timeline { color: var(--text-secondary); }
+.nas-player-header [role="alert"] { color: #fca5a5; }
+.nas-player-surface { min-height: 0; }
+.nas-player-controls { display: grid; gap: 8px; }
+.nas-player-timeline, .nas-player-buttons { display: flex; gap: 10px; align-items: center; }
+.nas-player-timeline { font-variant-numeric: tabular-nums; }
+.nas-player-timeline input { flex: 1; min-width: 0; accent-color: var(--accent-blue); }
+.nas-player-buttons { flex-wrap: wrap; justify-content: center; }
+
 .media-detail-seasons { margin-bottom: 16px; }
 .media-detail-empty { color: var(--text-secondary); margin: 0 0 12px; }
 

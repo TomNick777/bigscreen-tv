@@ -12,6 +12,7 @@ interface Props {
   onFocus: (index: number) => void;
   onNotify: (message: string) => void;
   onLaunchGame: (game: GameEntry) => void;
+  onPlayMedia: (sourceId: string, item: MediaItem) => void;
   onBackdropChange: (url: string | null) => void;
 }
 
@@ -36,7 +37,7 @@ function latestPerSeries(cards: Card[]) {
   });
 }
 
-export function HomeView({ focusIndex, games, config, onFocus, onNotify, onLaunchGame, onBackdropChange }: Props) {
+export function HomeView({ focusIndex, games, config, onFocus, onNotify, onLaunchGame, onPlayMedia, onBackdropChange }: Props) {
   const [activity, setActivity] = useState(readActivity);
   const [videos, setVideos] = useState<BiliVideo[]>([]);
   const [feedStatus, setFeedStatus] = useState("正在加载关注动态…");
@@ -90,8 +91,7 @@ export function HomeView({ focusIndex, games, config, onFocus, onNotify, onLaunc
   const mediaCards: Card[] = [...media].sort((a, b) => b.item.updated_at - a.item.updated_at).map(({ source, item }) => {
     const key = mediaKey(source, item.id);
     return { key, item, series: item.series_title ? JSON.stringify([source, item.series_title, item.poster_year]) : undefined, title: item.title, cover: item.poster_url, label: item.item_type.toLowerCase() === "episode" ? "剧集" : "影视",
-      open: () => api.playWithMpv(item.stream_url, item.title, item.resume_seconds)
-        .then(() => recordActivity(key)).catch(e => onNotify(String(e))) };
+      open: () => onPlayMedia(source, item) };
   });
   const lastUsed = (card: Card) => Math.max(activity[card.key] ?? 0, card.lastPlayed ?? 0);
   const recent = [
