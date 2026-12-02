@@ -255,7 +255,7 @@ pub async fn media_frame(
         .path()
         .app_cache_dir()
         .map_err(|e| e.to_string())?
-        .join("media-frames");
+        .join("media-frames-v2");
     let image = cache.join(format!("{:016x}.jpg", hash.finish()));
     if !image.is_file() {
         let _permit = VIDEO_PROCESSES.acquire().await.map_err(|e| e.to_string())?;
@@ -263,7 +263,7 @@ pub async fn media_frame(
             tokio::fs::create_dir_all(&cache)
                 .await
                 .map_err(|e| e.to_string())?;
-            let frame = match extract_frame(&path, "3").await {
+            let frame = match extract_frame(&path, "300").await {
                 Ok(frame) => frame,
                 Err(_) => extract_frame(&path, "0").await?,
             };

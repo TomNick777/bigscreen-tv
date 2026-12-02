@@ -343,10 +343,11 @@ export function MediaDetailView({
             return <button type="button" key={episode.id} {...focus(1000 + index, "tv-card media-episode")}
               disabled={!episode.stream_url} onClick={() => play(episode)}>
               <div className="ps5-ep-art-wrap">
-                <DetailImage className="media-episode-art" src={episode.thumbnail_url} alternatives={[details?.thumbnail_url]}
+                <DetailImage className="media-episode-art" src={details?.thumbnail_url} alternatives={[episode.thumbnail_url]}
                   framePath={source.kind === "smb" ? episode.stream_url : undefined}
                   fallbackImages={[episode.backdrop_url, backdrop, poster.poster_url]} fallback={<Film size={30} />} />
                 {number && <span className="ps5-ep-badge">{number}</span>}
+                <span className="ps5-ep-badge ps5-ep-resolution"><VideoResolution key={episode.stream_url} item={episode} source={source} /></span>
                 {episode.resume_seconds > 0 && (
                   <div className="ps5-ep-progress">
                     <div style={{ width: `${Math.min(96, Math.max(8, ((episode.resume_seconds) / Math.max(1, details?.duration_seconds || episode.duration_seconds || 2700)) * 100))}%` }} />
@@ -354,11 +355,8 @@ export function MediaDetailView({
                 )}
               </div>
               <div className="media-episode-copy">
-                <small>{[number, time, watchStatus].filter(Boolean).join(" · ")}
-                  {(number || time || watchStatus) && " · "}
-                  <VideoResolution key={`${episode.stream_url}:${episode.updated_at}`} item={episode} source={source} />
-                </small>
                 <span className="media-episode-title">{name}</span>
+                <small>{[time, watchStatus].filter(Boolean).join(" · ")}</small>
                 {summary && <p>{summary}</p>}
               </div>
             </button>;
