@@ -1,9 +1,10 @@
-import { AlignLeft, ArrowLeft, Film, Play, Search, Star, UserRound } from "lucide-react";
+import { AlignLeft, ArrowLeft, Film, Play, Search, Star } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/tauri";
 import { useSecondaryNav } from "../hooks/useSecondaryNav";
 import type { EpisodeMetadata, MediaItem, MediaMetadata, ScrapeStatus, VideoSize, WatchProgress } from "../types";
-import { mediaKey, withWatchProgress } from "../utils/activity";
+import { withWatchProgress } from "../utils/activity";
+import { episodeSeasons, mediaEpisodes, seasonLabel, seriesContinuation, type MediaSource } from "../utils/mediaLibrary";
 import { MediaPoster } from "./MediaPoster";
 import { ManualMediaScrape, manualScrapeFocus } from "./ManualMediaScrape";
 
@@ -16,7 +17,7 @@ export interface MediaSelection {
 
 interface Props {
   selection: MediaSelection;
-  source: { id: string; kind: "server" | "smb" | "webdav" };
+  source: MediaSource;
   watchProgress: WatchProgress;
   focusIndex: number;
   scrapeRevision: number;
@@ -28,9 +29,6 @@ interface Props {
   onPlay: (item: MediaItem) => void;
 }
 
-const catalogOrder = new Intl.Collator("zh-CN", { numeric: true });
-const seasonLabel = (season: number | null) => season === null ? "未分季" : season === 0 ? "特别篇" : `第 ${season} 季`;
-const seasonOrder = (season: number | null) => season === null ? Infinity : season === 0 ? Number.MAX_SAFE_INTEGER : season;
 function runtime(seconds: number | null | undefined) {
   if (!seconds || seconds < 60) return null;
   const minutes = Math.round(seconds / 60);
@@ -41,9 +39,7 @@ function runtime(seconds: number | null | undefined) {
 }
 
 const detailSections = {
-  episodes: "剧集",
-  cast: "演职人员",
-  info: "详细资料",
+  episodes: "剧集选集",
 };
 type DetailSection = keyof typeof detailSections;
 
@@ -130,10 +126,10 @@ export function MediaDetailView({
   const shareId = source.kind === "smb" ? source.id : null;
   const [info, setInfo] = useState<MediaMetadata | null>(null);
   const [detailsRevision, setDetailsRevision] = useState(0);
-  const [serverEpisodes, setServerEpisodes] = useState(selection.episodes);
-  const episodes = useMemo(() => source.kind === "server"
-    ? serverEpisodes.map(episode => withWatchProgress(episode, source.id, watchProgress))
-    : selection.episodes, [selection.episodes, serverEpisodes, source.id, source.kind, watchProgress]);
+  const [remoteEpisodes, setRemoteEpisodes] = useState<MediaItem[]>();
+  const episodes = useMemo(() => (remoteEpisodes ?? selection.episodes)
+    .map(episode => withWatchProgress(episode, source.id, watchProgress)),
+  [selection.episodes, remoteEpisodes, source.id, watchProgress]);
   const [episodeDetails, setEpisodeDetails] = useState<Record<string, EpisodeMetadata>>({});
   const [episodeStatus, setEpisodeStatus] = useState<ScrapeStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -153,31 +149,27 @@ export function MediaDetailView({
     request.then(data => {
       if (!active) return;
       setInfo(data.info);
-      if (data.episodes) setServerEpisodes(data.episodes);
+      if (data.episodes) setRemoteEpisodes(data.episodes);
       else if (series && source.kind === "server") setFailed(true);
     }).catch(() => { if (active && source.kind === "server") setFailed(true); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [item, series, source.id, source.kind, scrapeRevision, detailsRevision]);
 
-  const seasons = useMemo(() => {
-    const groups = new Map<number | null, MediaItem[]>();
-    for (const episode of episodes) {
-      const number = episode.season_number ?? null;
-      const group = groups.get(number) ?? [];
-      group.push(episode);
-      groups.set(number, group);
-    }
-    for (const group of groups.values()) {
-      group.sort((a, b) => (a.episode_number ?? Infinity) - (b.episode_number ?? Infinity)
-        || catalogOrder.compare(a.episode_title || a.title, b.episode_title || b.title));
-    }
-    return [...groups.entries()].sort(([a], [b]) => seasonOrder(a) - seasonOrder(b));
-  }, [episodes]);
-  const resumedEpisode = episodes.filter(episode => episode.stream_url && episode.resume_seconds > 0)
-    .sort((a, b) => (watchProgress[mediaKey(source.id, b.id)]?.updated_at ?? 0)
-      - (watchProgress[mediaKey(source.id, a.id)]?.updated_at ?? 0))[0];
-  const initialEpisode = preferredEpisode ?? resumedEpisode;
+  useEffect(() => {
+    if (!series || source.kind !== "webdav") return;
+    let active = true;
+    void mediaEpisodes(source, item, selection.episodes).then(episodes => {
+      if (active && episodes.length > selection.episodes.length) setRemoteEpisodes(episodes);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [series, source, item, selection.episodes]);
+
+  const seasons = useMemo(() => episodeSeasons(episodes), [episodes]);
+  const orderedEpisodes = seasons.flatMap(([, group]) => group);
+  const preferred = preferredEpisode && orderedEpisodes.find(episode => episode.id === preferredEpisode.id && episode.stream_url
+    && episode.resume_seconds > 0);
+  const initialEpisode = preferred ?? seriesContinuation(orderedEpisodes, source.id, watchProgress);
   const initialSeason = initialEpisode ? initialEpisode.season_number ?? null : seasons[0]?.[0];
   const selectedSeason = (season === undefined ? initialSeason : season) ?? null;
   const visibleEpisodes = seasons.find(([number]) => number === selectedSeason)?.[1] ?? seasons[0]?.[1];
@@ -194,7 +186,7 @@ export function MediaDetailView({
     return () => { active = false; };
   }, [info?.tmdb_id, loading, selectedSeason, shareId, source.kind, visibleEpisodes, scrapeRevision]);
 
-  const sections: DetailSection[] = series ? ["episodes", "cast", "info"] : ["cast", "info"];
+  const sections: DetailSection[] = series ? ["episodes"] : [];
   const selectSection = (index: number) => {
     const heading = document.getElementById(`media-detail-${sections[index]}`);
     heading?.focus({ preventScroll: true });
@@ -222,8 +214,6 @@ export function MediaDetailView({
   const title = info?.title || (series ? item.series_title || item.title : item.title);
   const overview = info?.overview || (!series || !item.series_title ? item.overview : null);
   const genres = info?.genres ?? [];
-  const cast = info?.cast ?? [];
-  const directors = info?.directors ?? [];
   const year = info?.year || item.poster_year;
   const duration = runtime(info?.duration_seconds || (!series ? item.duration_seconds : null));
   const rating = info?.rating && info.rating > 0 ? info.rating.toFixed(1) : null;
@@ -234,9 +224,13 @@ export function MediaDetailView({
   const playableEpisodes = visibleEpisodes?.filter(episode => episode.stream_url);
   const next = series
     ? playableEpisodes?.find(episode => episode.id === initialEpisode?.id)
-      ?? playableEpisodes?.find(episode => episode.resume_seconds > 0) ?? playableEpisodes?.[0]
+      ?? playableEpisodes?.find(episode => !episode.played) ?? playableEpisodes?.[0]
     : withWatchProgress(item, source.id, watchProgress);
   const canPlay = Boolean(next?.stream_url);
+  const watched = series
+    ? !loading && !failed && orderedEpisodes.some(episode => episode.stream_url)
+      && orderedEpisodes.every(episode => !episode.stream_url || episode.played)
+    : next?.played;
 
   useEffect(() => {
     if (initialFocusSet.current || (!canPlay && loading)) return;
@@ -272,47 +266,69 @@ export function MediaDetailView({
       </div>
     } />
     <header className="media-detail-hero">
-      <button type="button" {...focus(0, "media-detail-button media-detail-back")} onClick={onBack}>
-        <ArrowLeft size={20} aria-hidden="true" /> 返回影视库
-      </button>
       <div className="media-detail-intro">
-        <h2 id="media-detail-title">{title}</h2>
-        <div className="media-detail-facts">
-          {duration && <span>{duration}</span>}
-          {year && <span>{year}</span>}
-          <span>{series ? "电视剧" : "电影"}</span>
-          {!series && <VideoResolution key={item.stream_url} item={item} source={source} exact />}
-          {series && episodes.length > 0 && <span>{episodes.length} 集可播放</span>}
+        <div className="ps5-detail-badges">
+          {rating && <span className="ps5-badge ps5-badge-star"><Star size={12} fill="currentColor" aria-hidden="true" /> {rating}</span>}
+          {year && <span className="ps5-badge">{year}</span>}
+          {duration && <span className="ps5-badge">{duration}</span>}
+          {!series && <span className="ps5-badge"><VideoResolution key={item.stream_url} item={item} source={source} exact /></span>}
+          <span className="ps5-badge">{series ? (episodes.length > 0 ? `剧集 · ${episodes.length} 集` : "剧集") : "电影"}</span>
+          {watched && <span className="ps5-badge">已看完</span>}
+          {genres.length > 0 && <span className="ps5-badge">{genres.slice(0, 3).join(" · ")}</span>}
         </div>
-        {genres.length > 0 && <p className="media-detail-genres">{genres.join(" · ")}</p>}
-        {rating && <div className="media-rating"><Star size={17} fill="currentColor" aria-hidden="true" /> 评分 {rating}</div>}
+        <h2 id="media-detail-title">{title}</h2>
         {overview && <p id="media-detail-overview" ref={overviewRef}
           className={`media-detail-overview${!expanded ? " is-collapsed" : ""}`}>{overview}</p>}
         {!overview && <p className="media-detail-overview muted" role="status">{loading ? "正在读取影视资料…"
           : info?.scrape_status ? statusMessage(info.scrape_status) : "暂无剧情简介"}</p>}
         <div className="media-detail-actions">
           <button type="button" {...focus(1, "media-detail-button media-detail-play")} disabled={!canPlay} onClick={() => { if (next) play(next); }}>
-            <Play size={22} fill="currentColor" aria-hidden="true" /> {next && next.resume_seconds > 0 ? "继续播放" : series && next?.episode_number != null ? `播放第 ${next.episode_number} 集` : "播放"}
+            <Play size={22} fill="currentColor" aria-hidden="true" /> {next && next.resume_seconds > 0 ? "继续播放" : next?.played ? "重播" : series && next?.episode_number != null ? `播放第 ${next.episode_number} 集` : "播放"}
           </button>
           {overview && (overviewClipped || expanded) &&
             <button type="button" {...focus(2, "media-detail-button")} aria-expanded={expanded} aria-controls="media-detail-overview"
               onClick={() => setExpanded(value => !value)}><AlignLeft size={18} aria-hidden="true" /> {expanded ? "收起简介" : "完整简介"}</button>}
+          {source.kind !== "server" && (
+            <button type="button" {...focus(manualScrapeFocus, "media-detail-button")}
+              aria-expanded={manualScrapeOpen} aria-controls="media-manual-scrape"
+              onClick={() => onManualScrapeOpen(!manualScrapeOpen)}>
+              <Search size={18} aria-hidden="true" /> 手动匹配
+            </button>
+          )}
+          <button type="button" {...focus(0, "media-detail-button")} onClick={onBack}>
+            <ArrowLeft size={18} aria-hidden="true" /> 返回片库
+          </button>
         </div>
+        {source.kind !== "server" && manualScrapeOpen && (
+          <ManualMediaScrape item={item} series={series} sourceId={source.id} hasKey={hasTmdbKey}
+            focus={focus} onFocus={onFocus} onClose={closeManualScrape}
+            onMatched={selected => {
+              if (selected.tmdb_id !== info?.tmdb_id) {
+                setEpisodeDetails({});
+                setEpisodeStatus(null);
+              }
+              setInfo(selected);
+              setDetailsRevision(value => value + 1);
+              closeManualScrape();
+            }} />
+        )}
       </div>
     </header>
     <div className="media-detail-body">
       {series && <section className="media-detail-section" aria-labelledby="media-detail-episodes">
-        <h3 {...headingProps("episodes")}>{detailSections.episodes}</h3>
-        {seasons.length > 0 &&
-          <nav className="feature-nav media-detail-seasons" aria-label="剧集季数">
-            {seasons.map(([number, group], index) => <button type="button" key={number ?? "ungrouped"} {...focus(100 + index, "")}
-              aria-current={visibleEpisodes === group ? "true" : undefined}
-              onClick={() => {
-                if (visibleEpisodes !== group) setEpisodeStatus(null);
-                setSeason(number);
-                onFocus(100 + index);
-              }}>{seasonLabel(number)}</button>)}
-          </nav>}
+        <div className="ps5-ep-header">
+          <h3 {...headingProps("episodes")}>{detailSections.episodes}</h3>
+          {seasons.length > 0 &&
+            <nav className="feature-nav media-detail-seasons" aria-label="剧集季数">
+              {seasons.map(([number, group], index) => <button type="button" key={number ?? "ungrouped"} {...focus(100 + index, "")}
+                aria-current={visibleEpisodes === group ? "true" : undefined}
+                onClick={() => {
+                  if (visibleEpisodes !== group) setEpisodeStatus(null);
+                  setSeason(number);
+                  onFocus(100 + index);
+                }}>{seasonLabel(number)}</button>)}
+            </nav>}
+        </div>
         {failed && <p role="status" className="media-detail-empty">暂时无法读取服务器上的完整剧集。</p>}
         {episodeStatus && episodeStatus !== "matched" &&
           <p role="status" className="media-detail-empty">本季 · {statusMessage(episodeStatus)}</p>}
@@ -323,14 +339,23 @@ export function MediaDetailView({
             const number = episode.episode_number == null ? null : `第 ${episode.episode_number} 集`;
             const time = runtime(details?.duration_seconds || episode.duration_seconds);
             const summary = details?.overview || episode.overview;
+            const watchStatus = episode.played ? "已看" : episode.resume_seconds > 0 ? "可续播" : null;
             return <button type="button" key={episode.id} {...focus(1000 + index, "tv-card media-episode")}
               disabled={!episode.stream_url} onClick={() => play(episode)}>
-              <DetailImage className="media-episode-art" src={episode.thumbnail_url} alternatives={[details?.thumbnail_url]}
-                framePath={source.kind === "smb" ? episode.stream_url : undefined}
-                fallbackImages={[episode.backdrop_url, backdrop, poster.poster_url]} fallback={<Film size={30} />} />
+              <div className="ps5-ep-art-wrap">
+                <DetailImage className="media-episode-art" src={episode.thumbnail_url} alternatives={[details?.thumbnail_url]}
+                  framePath={source.kind === "smb" ? episode.stream_url : undefined}
+                  fallbackImages={[episode.backdrop_url, backdrop, poster.poster_url]} fallback={<Film size={30} />} />
+                {number && <span className="ps5-ep-badge">{number}</span>}
+                {episode.resume_seconds > 0 && (
+                  <div className="ps5-ep-progress">
+                    <div style={{ width: `${Math.min(96, Math.max(8, ((episode.resume_seconds) / Math.max(1, details?.duration_seconds || episode.duration_seconds || 2700)) * 100))}%` }} />
+                  </div>
+                )}
+              </div>
               <div className="media-episode-copy">
-                <small>{[number, time, episode.resume_seconds > 0 ? "可续播" : null].filter(Boolean).join(" · ")}
-                  {(number || time || episode.resume_seconds > 0) && " · "}
+                <small>{[number, time, watchStatus].filter(Boolean).join(" · ")}
+                  {(number || time || watchStatus) && " · "}
                   <VideoResolution key={`${episode.stream_url}:${episode.updated_at}`} item={episode} source={source} />
                 </small>
                 <span className="media-episode-title">{name}</span>
@@ -340,46 +365,6 @@ export function MediaDetailView({
           })}
         </div> : <p role="status" className="media-detail-empty">{loading ? "正在加载剧集…" : "暂无可播放的剧集"}</p>}
       </section>}
-      <section className="media-detail-section" aria-labelledby="media-detail-cast">
-        <h3 {...headingProps("cast")}>{detailSections.cast}</h3>
-        {cast.length > 0 ? <ul className="media-cast-grid" data-tv-horizontal-row="">
-          {cast.map((person, index) => <li key={`${person.name}-${index}`} tabIndex={0} {...focus(-1000 - index, "media-cast")}>
-            <DetailImage className="media-cast-photo" src={person.image_url} fallback={<UserRound size={34} />} />
-            <strong>{person.name}</strong>
-            {person.role && <span>{person.role}</span>}
-          </li>)}
-        </ul> : !directors.length && <p role="status" className="media-detail-empty">{loading ? "正在加载演职人员…" : "暂无演职人员资料"}</p>}
-        {directors.length > 0 && <p className="media-directors"><strong>导演</strong> {directors.join(" · ")}</p>}
-      </section>
-      <section className="media-detail-section" aria-labelledby="media-detail-info">
-        <h3 {...headingProps("info")}>{detailSections.info}</h3>
-        <dl className="media-credits">
-          <div><dt>媒体来源</dt><dd>{source.kind === "server" ? "媒体服务器" : source.kind === "smb" ? "SMB 共享" : "WebDAV"}</dd></div>
-          {year && <div><dt>年份</dt><dd>{year}</dd></div>}
-          {genres.length > 0 && <div><dt>类型</dt><dd>{genres.join(" · ")}</dd></div>}
-          {duration && <div><dt>时长</dt><dd>{duration}</dd></div>}
-        </dl>
-        {info?.tmdb_id != null && <p className="media-provider"><img src="/tmdb-logo.svg" alt="TMDB" width="35" height="25" />
-          部分影视资料来自 TMDB</p>}
-      </section>
-      {source.kind !== "server" && <footer className="media-detail-maintenance">
-        <button type="button" {...focus(manualScrapeFocus, "media-detail-button")}
-          aria-expanded={manualScrapeOpen} aria-controls="media-manual-scrape"
-          onClick={() => onManualScrapeOpen(!manualScrapeOpen)}>
-          <Search size={18} aria-hidden="true" /> 手动刮削
-        </button>
-        {manualScrapeOpen && <ManualMediaScrape item={item} series={series} sourceId={source.id} hasKey={hasTmdbKey}
-          focus={focus} onFocus={onFocus} onClose={closeManualScrape}
-          onMatched={selected => {
-            if (selected.tmdb_id !== info?.tmdb_id) {
-              setEpisodeDetails({});
-              setEpisodeStatus(null);
-            }
-            setInfo(selected);
-            setDetailsRevision(value => value + 1);
-            closeManualScrape();
-          }} />}
-      </footer>}
     </div>
   </article>;
 }

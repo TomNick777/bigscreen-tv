@@ -9,8 +9,11 @@ import type {
   MediaItem,
   MediaMetadata,
   MediaPlayerAction,
+  MediaPlayerOptions,
   MediaPlayerStatus,
   MediaScrapeProgress,
+  MediaSegment,
+  MediaTrackKind,
   PlaybackSelection,
   ShareEntry,
   TmdbSearchResult,
@@ -39,6 +42,7 @@ const defaultConfig: AppConfig = {
   tmdb_api_key: null,
   ui_sounds: true,
   theme: "default",
+  home_layout: "ps5",
   streaming_quality: {
     resolution: "1920x1080",
     fps: 60,
@@ -117,6 +121,7 @@ export const api = {
   restoreDesktopEnvironment: () => safeInvoke<void>("restore_desktop_environment"),
   getMasterVolume: () => safeInvoke<number>("get_master_volume", undefined, 0.5),
   setMasterVolume: (level: number) => safeInvoke<void>("set_master_volume", { level }),
+  adjustMasterVolume: (delta: number) => safeInvoke<void>("adjust_master_volume", { delta }),
   exitToDesktop: () => safeInvoke<void>("exit_to_desktop"),
   systemSleep: () => safeInvoke<void>("system_sleep"),
   systemShutdown: () => safeInvoke<void>("system_shutdown"),
@@ -164,7 +169,9 @@ export const api = {
   fetchMediaItems: (serverId: string, catalog = false) =>
     safeInvoke<MediaItem[]>("fetch_media_items", { serverId, catalog }, []),
   fetchMediaDetails: (serverId: string, itemId: string, series: boolean) =>
-    safeInvoke<{ info: MediaMetadata; episodes: MediaItem[] | null }>("fetch_media_details", { serverId, itemId, series }),
+    safeInvoke<{ info: MediaMetadata; episodes: MediaItem[] | null; item: MediaItem | null }>("fetch_media_details", { serverId, itemId, series }),
+  fetchMediaSegments: (serverId: string, itemId: string) =>
+    safeInvoke<MediaSegment[]>("fetch_media_segments", { serverId, itemId }, []),
   fetchFileDetails: (sourceId: string, item: MediaItem, series: boolean) =>
     safeInvoke<MediaMetadata>("fetch_file_details", { target: fileMediaTarget(sourceId, item, series) }),
   searchManualMedia: (query: string, series: boolean) =>
@@ -194,7 +201,8 @@ export const api = {
   browseNetworkShare: (shareId: string, subpath?: string) =>
     safeInvoke<ShareEntry[]>("browse_network_share", { shareId, subpath: subpath || null }, []),
   mediaWatchProgress: () => safeInvoke<WatchProgress>("media_watch_progress", undefined, {}),
-  mediaPlayerOpen: ({ sourceId, item }: PlaybackSelection, bounds: VideoBounds) =>
+  mediaPlayerOpen: ({ sourceId, item }: PlaybackSelection, bounds: VideoBounds, seriesKey: string | null,
+    replacement?: { itemId: string; endedOnly: boolean }) =>
     safeInvoke<void>("media_player_open", {
       request: {
         source_id: sourceId,
@@ -202,11 +210,17 @@ export const api = {
         path: item.stream_url,
         title: item.title,
         resume_seconds: item.resume_seconds,
+        replacement: replacement ? { item_id: replacement.itemId, ended_only: replacement.endedOnly } : null,
+        is_episode: item.item_type.toLowerCase() === "episode",
+        series_key: seriesKey,
         bounds,
       },
     }),
   mediaPlayerResize: (bounds: VideoBounds) => safeInvoke<void>("media_player_resize", { bounds }),
   mediaPlayerStatus: () => safeInvoke<MediaPlayerStatus | null>("media_player_status", undefined, null),
+  mediaPlayerOptions: () => safeInvoke<MediaPlayerOptions | null>("media_player_options", undefined, null),
+  mediaPlayerSelectTrack: (kind: MediaTrackKind, trackId: number, defaultForAll: boolean) =>
+    safeInvoke<void>("media_player_select_track", { kind, trackId, defaultForAll }),
   mediaPlayerControl: (action: MediaPlayerAction, value?: number) =>
     safeInvoke<string | null>("media_player_control", { action, value: value ?? null }),
   mediaPlayerClose: () => safeInvoke<void>("media_player_close"),

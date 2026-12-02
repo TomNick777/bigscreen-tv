@@ -118,6 +118,8 @@ pub struct AppConfig {
     pub ui_sounds: bool,
     /// "default" | "liquid-glass"
     pub theme: String,
+    /// "ps5" | "shelves"
+    pub home_layout: String,
     pub streaming_quality: StreamingQuality,
 }
 
@@ -133,6 +135,7 @@ impl Default for AppConfig {
             tmdb_api_key: None,
             ui_sounds: true,
             theme: "default".to_string(),
+            home_layout: "ps5".to_string(),
             streaming_quality: StreamingQuality::default(),
         }
     }

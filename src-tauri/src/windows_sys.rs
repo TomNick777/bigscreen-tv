@@ -450,10 +450,10 @@ pub fn set_master_volume(level: f32) -> Result<(), String> {
     win_impl::set_master_volume(level)
 }
 
-pub fn adjust_master_volume(delta: f32) {
-    if let Ok(cur) = win_impl::get_master_volume() {
-        let _ = win_impl::set_master_volume((cur + delta).clamp(0.0, 1.0));
-    }
+#[tauri::command]
+pub fn adjust_master_volume(delta: f32) -> Result<(), String> {
+    let current = win_impl::get_master_volume()?;
+    win_impl::set_master_volume((current + delta).clamp(0.0, 1.0))
 }
 
 #[tauri::command]

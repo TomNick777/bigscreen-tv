@@ -240,24 +240,19 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
               </div>
 
               {apps.length > 0 && (
-                <div className="tv-card-row" style={{ paddingBottom: 0 }}>
+                <div className="ps5-stream-apps">
                   {apps.map((appName) => {
                     const appIdx = idxCounter++;
                     return (
                       <button
                         key={appName}
                         data-tv-idx={appIdx}
-                        className={`tv-card ${focusIndex === appIdx ? "focused" : ""}`}
+                        className={`ps5-stream-app ${focusIndex === appIdx ? "focused" : ""}`}
                         onMouseEnter={() => onFocus(appIdx)}
                         onClick={() => handleLaunch(host, appName)}
                       >
-                        <div className="tv-card-media" style={{ background: "linear-gradient(135deg, #1d3557, #0f172a)" }}>
-                          <Play size={34} color="#93c5fd" />
-                        </div>
-                        <div className="tv-card-body">
-                          <div className="tv-card-title">{appName}</div>
-                          <div className="tv-card-meta">点击立即串流</div>
-                        </div>
+                        <div className="ps5-stream-app-title">{appName}</div>
+                        <div className="ps5-stream-app-meta">4K {config.streaming_quality.fps}Hz · 点击串流</div>
                       </button>
                     );
                   })}

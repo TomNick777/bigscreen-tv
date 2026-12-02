@@ -46,9 +46,7 @@ export const OverlayApp: React.FC = () => {
 
   useEffect(() => {
     const syncTheme = () => {
-      void api.getConfig().then((cfg) => {
-        document.documentElement.dataset.theme = cfg.theme ?? "default";
-      }).catch(() => {});
+      document.documentElement.dataset.theme = "default";
     };
     syncTheme();
     refreshState();
@@ -212,7 +210,7 @@ export const OverlayApp: React.FC = () => {
         })()}
 
         {activeApp?.kind === "media-player" && (
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+          <div className="overlay-mpv-grid">
             {(() => {
               const i1 = idx++;
               const i2 = idx++;

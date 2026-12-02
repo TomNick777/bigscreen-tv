@@ -81,6 +81,116 @@ fn unsigned(value: &Value) -> Option<u32> {
     number.try_into().ok()
 }
 
+#[derive(Serialize)]
+pub struct MediaSegment {
+    kind: &'static str,
+    start: f64,
+    end: f64,
+}
+
+fn segment(kind: &str, start: f64, end: f64) -> Option<MediaSegment> {
+    let kind = match kind {
+        "Intro" | "intro" => "intro",
+        "Outro" | "credits" => "outro",
+        _ => return None,
+    };
+    (start.is_finite() && end.is_finite() && start >= 0.0 && end > start).then_some(MediaSegment {
+        kind,
+        start,
+        end,
+    })
+}
+
+fn time_seconds(value: &Value, scale: f64) -> Option<f64> {
+    Some(
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse::<f64>().ok())?
+            / scale,
+    )
+}
+
+fn emby_segments(item: &Value) -> Vec<MediaSegment> {
+    let mut chapters: Vec<_> = rows(&item["Chapters"])
+        .filter_map(|chapter| Some((time_seconds(&chapter["StartPositionTicks"], 1e7)?, chapter)))
+        .collect();
+    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut intro_start = None;
+    let mut segments = Vec::new();
+    for (index, &(start, chapter)) in chapters.iter().enumerate() {
+        match chapter["MarkerType"].as_str() {
+            Some("IntroStart") => intro_start = Some(start),
+            Some("IntroEnd") => {
+                if let Some(intro) = intro_start
+                    .take()
+                    .and_then(|intro| segment("Intro", intro, start))
+                {
+                    segments.push(intro);
+                }
+            }
+            Some("CreditsStart") => {
+                let end = chapters[index + 1..]
+                    .iter()
+                    .find(|(seconds, chapter)| {
+                        *seconds > start && chapter["MarkerType"] != "CreditsStart"
+                    })
+                    .map(|(seconds, _)| *seconds)
+                    .or_else(|| time_seconds(&item["RunTimeTicks"], 1e7));
+                if let Some(outro) = end.and_then(|end| segment("Outro", start, end)) {
+                    segments.push(outro);
+                }
+            }
+            _ => {}
+        }
+    }
+    segments
+}
+
+#[tauri::command]
+pub async fn fetch_media_segments(
+    server_id: String,
+    item_id: String,
+    cfg_state: State<'_, ConfigState>,
+) -> Result<Vec<MediaSegment>, String> {
+    let server = server_config(&server_id, &cfg_state)?;
+    let id = encode(&item_id);
+    match server.kind {
+        MediaServerKind::Jellyfin => {
+            let data = json(request(&server, &format!("/MediaSegments/{id}"))).await?;
+            Ok(rows(&data["Items"])
+                .filter_map(|row| {
+                    segment(
+                        row["Type"].as_str()?,
+                        time_seconds(&row["StartTicks"], 1e7)?,
+                        time_seconds(&row["EndTicks"], 1e7)?,
+                    )
+                })
+                .collect())
+        }
+        MediaServerKind::Emby => {
+            let user = encode(user_id(&server)?);
+            let item = json(request(&server, &format!("/Users/{user}/Items/{id}"))).await?;
+            Ok(emby_segments(&item))
+        }
+        MediaServerKind::Plex => {
+            let data = json(
+                request(&server, &format!("/library/metadata/{id}"))
+                    .query(&[("includeMarkers", "1")]),
+            )
+            .await?;
+            Ok(rows(&data["MediaContainer"]["Metadata"][0]["Marker"])
+                .filter_map(|row| {
+                    segment(
+                        row["type"].as_str()?,
+                        time_seconds(&row["startTimeOffset"], 1000.0)?,
+                        time_seconds(&row["endTimeOffset"], 1000.0)?,
+                    )
+                })
+                .collect())
+        }
+    }
+}
+
 fn year(value: &Value) -> Option<String> {
     unsigned(value).map(|year| year.to_string())
 }
@@ -298,6 +408,7 @@ pub async fn fetch_media_items(
 pub struct ServerDetails {
     info: MediaMetadata,
     episodes: Option<Vec<MediaItem>>,
+    item: Option<MediaItem>,
 }
 
 #[tauri::command]
@@ -364,6 +475,7 @@ pub async fn fetch_media_details(
                 ..MediaMetadata::default()
             },
             episodes,
+            item: (!series).then(|| plex_item(&server, item)).flatten(),
         });
     }
     let user = user_id(&server)?;
@@ -425,5 +537,6 @@ pub async fn fetch_media_details(
             ..MediaMetadata::default()
         },
         episodes,
+        item: (!series).then(|| jellyfin_item(&server, &item)).flatten(),
     })
 }

@@ -1,4 +1,4 @@
-import { gameKey, recordActivity } from "./utils/activity";
+import { gameKey, mediaKey, recordActivity } from "./utils/activity";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Film, Gamepad2, Home, Monitor, Settings, Tv, Wifi } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
@@ -7,6 +7,7 @@ import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
 import type { AppConfig, GameEntry, MediaItem, PlaybackSelection, TabId, TvAction, WatchProgress } from "./types";
 import { findNextFocusable } from "./utils/spatialNav";
+import { mediaSources } from "./utils/mediaLibrary";
 import { tvSound } from "./utils/sound";
 import { BilibiliView } from "./views/BilibiliView";
 import { GamesView } from "./views/GamesView";
@@ -17,7 +18,6 @@ import { clearPosterCache } from "./views/MediaPoster";
 import { SettingsView } from "./views/SettingsView";
 import { StreamingView } from "./views/StreamingView";
 import { useAppUpdate } from "./hooks/useAppUpdate";
-import { LiquidGlassLayer } from "./components/LiquidGlassLayer";
 
 const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: "home", label: "首页", icon: <Home size={18} /> },
@@ -40,7 +40,7 @@ export const App: React.FC = () => {
   const [clock, setClock] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
-  const [playback, setPlayback] = useState<PlaybackSelection | null>(null);
+  const [playback, setPlayback] = useState<(PlaybackSelection & { alreadyOpen?: boolean }) | null>(null);
   const [watchProgress, setWatchProgress] = useState<WatchProgress>({});
   const content = useRef<HTMLElement>(null);
 
@@ -49,7 +49,6 @@ export const App: React.FC = () => {
     setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 3500);
   }, []);
   const appUpdate = useAppUpdate(notify);
-  const theme = config?.theme ?? "default";
 
   const playMedia = useCallback((sourceId: string, item: MediaItem) => {
     setPlayback(current => current ?? { sourceId, item });
@@ -70,8 +69,8 @@ export const App: React.FC = () => {
   }, [refreshWatchProgress]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    document.documentElement.dataset.theme = "default";
+  }, []);
 
   const loadConfig = useCallback(async () => {
     setConfigError("");
@@ -121,7 +120,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const el = document.querySelector(`[data-tv-idx="${bodyFocusIdx}"]`);
     if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+      el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
     }
   }, [bodyFocusIdx, activeTab]);
 
@@ -256,6 +255,7 @@ export const App: React.FC = () => {
       </div>
     );
   }
+  const playbackSource = playback && mediaSources(config).find(source => source.id === playback.sourceId);
 
   return (
     <div className={`tv-shell${playback ? " is-playing" : ""}`}>
@@ -267,9 +267,6 @@ export const App: React.FC = () => {
         }}
       />
       <div className="tv-backdrop-vignette" />
-      {theme === "liquid-glass" && (
-        <LiquidGlassLayer backdropUrl={backdropUrl} activeTab={activeTab} contentRef={content} />
-      )}
 
       <header className="tv-topbar">
         <nav className="tv-nav-pills" aria-label="主导航">
@@ -284,7 +281,6 @@ export const App: React.FC = () => {
                 switchTab(tab.id);
               }}
             >
-              {tab.icon}
               <span>{tab.label}</span>
             </button>
           ))}
@@ -309,6 +305,7 @@ export const App: React.FC = () => {
             focusIndex={bodyFocusIdx}
             games={games}
             config={config}
+            watchProgress={watchProgress}
             onFocus={setBodyFocusIdx}
             onNotify={notify}
             onLaunchGame={handleLaunchGame}
@@ -383,7 +380,10 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {playback && <NasPlayer selection={playback} onNotify={notify} />}
+      {playback && <NasPlayer key={mediaKey(playback.sourceId, playback.item.id)}
+        selection={playback} source={playbackSource ?? undefined} alreadyOpen={playback.alreadyOpen} onNotify={notify}
+        onSwitch={item => setPlayback(current => current === playback
+          ? { sourceId: current.sourceId, item, alreadyOpen: true } : current)} />}
 
       {toast && (
         <div role="status" className="tv-toast">
@@ -425,10 +425,11 @@ export const App: React.FC = () => {
         <div className="tv-hints">
           {gamepadCount > 0 ? (
             <>
-              <span className="tv-hint-item"><span className="tv-keycap">A</span> 确认 / 启动</span>
+              <span className="tv-hint-item"><span className="tv-keycap tv-keycap-a">A</span> 确认 / 启动</span>
+              <span className="tv-hint-item"><span className="tv-keycap tv-keycap-b">B</span> 返回</span>
               <span className="tv-hint-item"><span className="tv-keycap">LB / RB</span> 切换页面</span>
               <span className="tv-hint-item"><span className="tv-keycap">LT / RT</span> 切换页内栏目</span>
-              <span className="tv-hint-item"><span className="tv-keycap">Home / F1</span> 呼出控制中心</span>
+              <span className="tv-hint-item"><span className="tv-keycap">Start / F1</span> 控制中心</span>
             </>
           ) : (
             <>

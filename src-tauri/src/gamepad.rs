@@ -267,7 +267,7 @@ mod xinput {
     use gilrs::Button;
     use windows::Win32::UI::Input::XboxController::*;
 
-    const BUTTONS: [(XINPUT_GAMEPAD_BUTTON_FLAGS, Button); 11] = [
+    const BUTTONS: [(XINPUT_GAMEPAD_BUTTON_FLAGS, Button); 12] = [
         (XINPUT_GAMEPAD_DPAD_UP, Button::DPadUp),
         (XINPUT_GAMEPAD_DPAD_DOWN, Button::DPadDown),
         (XINPUT_GAMEPAD_DPAD_LEFT, Button::DPadLeft),
@@ -279,6 +279,7 @@ mod xinput {
         (XINPUT_GAMEPAD_LEFT_SHOULDER, Button::LeftTrigger),
         (XINPUT_GAMEPAD_RIGHT_SHOULDER, Button::RightTrigger),
         (XINPUT_GAMEPAD_START, Button::Start),
+        (XINPUT_GAMEPAD_LEFT_THUMB, Button::LeftThumb),
     ];
 
     #[derive(Default)]
@@ -288,9 +289,10 @@ mod xinput {
     }
 
     impl Fallback {
-        pub fn poll(&mut self) -> (Vec<(Button, bool)>, Vec<(f32, f32, f32)>) {
+        pub fn poll(&mut self) -> (Vec<(Button, bool)>, Vec<(f32, f32, f32)>, [bool; 2]) {
             let mut presses = Vec::new();
             let mut sticks = Vec::new();
+            let mut horizontal = [false; 2];
 
             for (slot, previous) in self.previous_buttons.iter_mut().enumerate() {
                 let mut state = XINPUT_STATE::default();
@@ -302,6 +304,8 @@ mod xinput {
 
                 let pad = state.Gamepad;
                 let buttons = pad.wButtons.0;
+                horizontal[0] |= buttons & XINPUT_GAMEPAD_DPAD_LEFT.0 != 0;
+                horizontal[1] |= buttons & XINPUT_GAMEPAD_DPAD_RIGHT.0 != 0;
                 let newly_pressed = buttons & !*previous;
                 *previous = buttons;
                 let overlay_buttons = XINPUT_GAMEPAD_LEFT_SHOULDER.0
@@ -331,7 +335,7 @@ mod xinput {
                     pad.sThumbRY as f32 / 32768.0,
                 ));
             }
-            (presses, sticks)
+            (presses, sticks, horizontal)
         }
     }
 }
@@ -353,10 +357,12 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
         let mut last_overlay_toggle = Instant::now() - Duration::from_secs(2);
         let deadzone = 0.45_f32;
         let repeat_interval = Duration::from_millis(165);
+        let mut media_seek: Option<(&str, Instant, Instant)> = None;
 
         loop {
             let mut presses = Vec::new();
             let mut sticks = Vec::new();
+            let mut horizontal = [false; 2];
             if let Some(gilrs) = &mut gilrs {
                 while let Some(ev) = gilrs.next_event() {
                     if let EventType::ButtonPressed(button, _) = ev.event {
@@ -369,6 +375,8 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                 }
                 sticks.extend(gilrs.gamepads().filter(|(_, pad)| pad.is_connected()).map(
                     |(_, pad)| {
+                        horizontal[0] |= pad.is_pressed(Button::DPadLeft);
+                        horizontal[1] |= pad.is_pressed(Button::DPadRight);
                         (
                             pad.value(Axis::LeftStickX),
                             pad.value(Axis::LeftStickY),
@@ -379,13 +387,14 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
             }
             #[cfg(windows)]
             {
-                let (xinput_presses, xinput_sticks) = fallback.poll();
+                let (xinput_presses, xinput_sticks, xinput_horizontal) = fallback.poll();
                 if !xinput_sticks.is_empty() {
                     // Windows may expose the same controller through both APIs.
                     // Retain Guide from GilRs since XInputGetState does not report it.
                     presses.retain(|(button, _)| *button == Button::Mode);
                     presses.extend(xinput_presses);
                     sticks = xinput_sticks;
+                    horizontal = xinput_horizontal;
                 }
             }
 
@@ -463,21 +472,16 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                     InputMode::MediaPlayer => {
                         let action = match btn {
                             Button::South => Some("pause"),
-                            Button::DPadLeft => Some("seek_back"),
-                            Button::DPadRight => Some("seek_forward"),
                             Button::LeftTrigger => Some("jump_back"),
                             Button::RightTrigger => Some("jump_forward"),
+                            Button::LeftTrigger2 => Some("episodes"),
+                            Button::RightTrigger2 => Some("skip"),
+                            Button::LeftThumb => Some("autoplay"),
                             Button::West => Some("subtitles"),
                             Button::North => Some("audio"),
                             Button::East => Some("close"),
-                            Button::DPadUp => {
-                                crate::windows_sys::adjust_master_volume(0.05);
-                                None
-                            }
-                            Button::DPadDown => {
-                                crate::windows_sys::adjust_master_volume(-0.05);
-                                None
-                            }
+                            Button::DPadUp => Some("up"),
+                            Button::DPadDown => Some("down"),
                             _ => None,
                         };
                         if let Some(action) = action {
@@ -501,6 +505,35 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                 *mode_ref.lock().unwrap_or_else(|e| e.into_inner())
             };
 
+            let seek = if current_mode == InputMode::MediaPlayer {
+                let left = horizontal[0] || sticks.iter().any(|(lx, _, _)| *lx < -deadzone);
+                let right = horizontal[1] || sticks.iter().any(|(lx, _, _)| *lx > deadzone);
+                match (left, right) {
+                    (true, false) => Some(("seek_back", "seek_back_hold")),
+                    (false, true) => Some(("seek_forward", "seek_forward_hold")),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if media_seek.as_ref().map(|(action, _, _)| *action) != seek.map(|(action, _)| action) {
+                if media_seek.take().is_some() {
+                    let _ = app.emit_to("main", "media:action", "seek_commit");
+                }
+                if let Some((action, _)) = seek {
+                    let now = Instant::now();
+                    media_seek = Some((action, now, now));
+                    let _ = app.emit_to("main", "media:action", action);
+                }
+            } else if let (Some((_, started, last)), Some((_, repeat))) = (&mut media_seek, seek) {
+                if started.elapsed() >= Duration::from_millis(420)
+                    && last.elapsed() >= repeat_interval
+                {
+                    *last = Instant::now();
+                    let _ = app.emit_to("main", "media:action", repeat);
+                }
+            }
+
             for (lx, ly, ry) in sticks {
                 match current_mode {
                     InputMode::VirtualMouse => {
@@ -521,19 +554,7 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                             input_sim::mouse_wheel((ry * 45.0) as i32);
                         }
                     }
-                    InputMode::MediaPlayer => {
-                        for (action, active) in [
-                            ("seek_back", lx < -deadzone),
-                            ("seek_forward", lx > deadzone),
-                        ] {
-                            if active && last_axis_emit.get(action).is_none_or(|time| {
-                                time.elapsed() >= Duration::from_millis(260)
-                            }) {
-                                last_axis_emit.insert(action, Instant::now());
-                                let _ = app.emit_to("main", "media:action", action);
-                            }
-                        }
-                    }
+                    InputMode::MediaPlayer => {}
                     InputMode::UiNav | InputMode::BiliPlayer => {
                         let dirs = [
                             ("up", ly > deadzone),

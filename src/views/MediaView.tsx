@@ -3,6 +3,7 @@ import { ArrowLeft, Film, Folder, Search } from "lucide-react";
 import { api } from "../api/tauri";
 import { useBackHandler } from "../hooks/useSecondaryNav";
 import { mediaKey, withWatchProgress } from "../utils/activity";
+import { isEpisode, isSeries, mediaSources, seriesKey, webdavVideo } from "../utils/mediaLibrary";
 import type { AppConfig, MediaItem, MediaScrapeProgress, ShareEntry, WatchProgress } from "../types";
 import { MediaPoster } from "./MediaPoster";
 import { FeaturePage } from "./FeaturePage";
@@ -18,12 +19,6 @@ interface MediaViewProps {
   onPlayMedia: (sourceId: string, item: MediaItem) => void;
 }
 
-const isSeries = (item: MediaItem) => ["series", "show"].includes(item.item_type.toLowerCase());
-const isEpisode = (item: MediaItem) => item.item_type.toLowerCase() === "episode";
-const seriesKey = (item: MediaItem) => isSeries(item) || item.series_title
-  ? item.series_id || (isSeries(item) ? item.id : JSON.stringify([item.series_title, item.poster_year]))
-  : null;
-
 function scrapeSummary(progress: MediaScrapeProgress) {
   if (progress.scan_failed) return "暂时无法扫描共享，后台将重试";
   if (progress.needs_key) return "待刮削 · 请在设置中配置 TMDB";
@@ -36,29 +31,11 @@ function scrapeSummary(progress: MediaScrapeProgress) {
   ].filter(Boolean).join(" · ");
 }
 
-function webdavVideo(entry: ShareEntry): MediaItem {
-  const stem = entry.name.replace(/\.[^.]+$/, "");
-  const episode = stem.match(/^(.*?)[ ._-]+S(\d{1,3})[ ._-]*E(\d{1,4})(.*)$/i);
-  const label = episode?.[1] || stem;
-  const year = label.match(/\s*[（([]((?:19|20)\d{2})[）)\]]\s*$/);
-  const title = (year?.index === undefined ? label : label.slice(0, year.index)).trim();
-  return {
-    id: entry.full_path, title: episode ? stem : title, stream_url: entry.stream_url || "",
-    item_type: episode ? "Episode" : "Movie", overview: null, poster_url: null, backdrop_url: null,
-    resume_seconds: 0, updated_at: 0, series_title: episode ? title : null, poster_title: title,
-    poster_year: year?.[1] ?? null, season_number: episode ? Number(episode[2]) : null,
-    episode_number: episode ? Number(episode[3]) : null,
-    episode_title: episode?.[4].replace(/^[ ._-]+/, "").trim() || (episode ? `第 ${Number(episode[3])} 集` : null),
-  };
-}
-
 export const MediaView: React.FC<MediaViewProps> = ({
   focusIndex, config, watchProgress, onFocus, onBackdropChange, onPlayMedia,
 }) => {
-  const sources = useMemo(() => [
-    ...config.media_servers.map(s => ({ ...s, kind: "server" as const })),
-    ...config.network_shares
-  ], [config.media_servers, config.network_shares]);
+  const { media_servers, network_shares } = config;
+  const sources = useMemo(() => mediaSources({ media_servers, network_shares }), [media_servers, network_shares]);
   const [sourceIndex, setSourceIndex] = useState(0);
   const selected = sources[sourceIndex] ? sourceIndex : 0;
   const source = sources[selected];
@@ -76,9 +53,10 @@ export const MediaView: React.FC<MediaViewProps> = ({
   const smbId = source?.kind === "smb" ? source.id : null;
   const scrapeProgress = smbId === scrape?.sourceId ? scrape?.progress : undefined;
   const [query, setQuery] = useState("");
+  const [expandedLibrary, setExpandedLibrary] = useState(false);
   const subpath = history[history.length - 1];
   const selectSource = (next: number) => {
-    setSourceIndex(next); setHistory([]); setDetail(null); setManualScrapeOpen(false); setQuery(""); onBackdropChange(null);
+    setSourceIndex(next); setHistory([]); setDetail(null); setManualScrapeOpen(false); setQuery(""); setExpandedLibrary(false); onBackdropChange(null);
   };
   const closeDetail = () => {
     returnScroll.current = detail?.scrollTop ?? null;
@@ -212,14 +190,15 @@ export const MediaView: React.FC<MediaViewProps> = ({
     const props = cardProps();
     const title = series ? item.series_title || item.title : item.title;
     return <button key={item.id} {...props}
+      className={`${props.className} ${continuing ? "ps5-tile-card" : "ps5-poster-tile"}`}
       onMouseEnter={() => { props.onMouseEnter(); onBackdropChange(item.backdrop_url || item.poster_url); }}
-      onFocus={() => onFocus(props["data-tv-idx"])}
+      onFocus={() => { onFocus(props["data-tv-idx"]); onBackdropChange(item.backdrop_url || item.poster_url); }}
       onClick={() => openDetail(item, props["data-tv-idx"], continuing)}>
       <div className={`tv-card-media ${continuing ? "" : "poster"}`}><MediaPoster item={item} landscape={continuing} /></div>
-      <div className="tv-card-body"><div className="tv-card-title">{title}</div>
+      <div className="ps5-tile-overlay"><div className="tv-card-title">{title}</div>
         <div className="tv-card-meta">{continuing ? `续播至 ${item.resume_seconds >= 60
           ? `${Math.floor(item.resume_seconds / 60)} 分钟` : `${Math.floor(item.resume_seconds)} 秒`}`
-          : series ? (source.kind === "server" || !count ? "剧集" : `${count} 集`) : "电影"}</div>
+          : series ? (source.kind === "server" || !count ? "剧集" : `${count} 集`) : item.played ? "电影 · 已看" : "电影"}</div>
       </div>
     </button>;
   };
@@ -227,6 +206,18 @@ export const MediaView: React.FC<MediaViewProps> = ({
     const term = query.trim().toLowerCase();
     return entries.filter(entry => entry.is_dir && entry.name.toLowerCase().includes(term));
   }, [entries, query]);
+  const canCollapseLibrary = !expandedLibrary && !query.trim() && visible.length > 6;
+  const shownLibrary = canCollapseLibrary ? visible.slice(0, 6) : visible;
+  const expandIdx = canCollapseLibrary
+    ? nextIndex + (history.length > 0 ? 1 : 0) + (error ? 1 : 0) + resume.length + folders.length + shownLibrary.length
+    : -1;
+
+  useEffect(() => {
+    if (canCollapseLibrary && focusIndex === expandIdx) {
+      setExpandedLibrary(true);
+    }
+  }, [canCollapseLibrary, focusIndex, expandIdx]);
+
   if (detail && source?.id === detail.sourceId) {
     const key = seriesKey(detail.selection.item);
     const episodes = key ? groups.get(key)?.episodes ?? detail.selection.episodes : detail.selection.episodes;
@@ -236,35 +227,44 @@ export const MediaView: React.FC<MediaViewProps> = ({
   }
   return <FeaturePage
     title="NAS 影视库"
-    description="播放时 空格/A 暂停 · 左右快进退 · 上下音量 · X 字幕 · Y 音轨 · Esc/B 退出"
+    description="播放时 空格/A 暂停 · 长按左右快速定位 · X 字幕 · Y 音轨 · LT 选集 · RT 跳过片头片尾"
     navigationLabel="影视来源"
     sections={sections}
     selected={selected}
     onSelect={selectSource}
     focusIndex={focusIndex}
     onFocus={onFocus}
-    actions={source && <label className="feature-search"><Search size={16} aria-hidden="true" />
-      <input data-tv-search="" className="tv-input" aria-label="搜索影视" placeholder="搜索影视" value={query} onChange={e => { setQuery(e.target.value); onFocus(selected); }} /></label>}
+    actions={source && <>
+      {scrapeProgress && <span className="ps5-scrape-inline" role="status">{scrapeSummary(scrapeProgress)}</span>}
+      <label className="feature-search"><Search size={16} aria-hidden="true" />
+        <input data-tv-search="" className="tv-input" aria-label="搜索影视" placeholder="搜索影视" value={query} onChange={e => { setQuery(e.target.value); onFocus(selected); }} /></label>
+    </>}
   >
     {!source ? <div className="tv-panel"><Film /> 请前往设置添加媒体服务器或共享文件夹。</div> : <>
-      {scrapeProgress && <p className="media-detail-empty" role="status">{scrapeSummary(scrapeProgress)}</p>}
       {history.length > 0 && <button {...cardProps()} style={{ padding: 12, marginBottom: 12 }} onClick={() => {
         setHistory(prev => prev.slice(0, -1));
         setQuery(""); onFocus(0);
       }}><ArrowLeft size={16} />返回上级目录</button>}
       {loading ? <div className="tv-panel" role="status">正在读取媒体库…</div> :
         error ? <div className="tv-panel" role="alert">{error}<button {...cardProps()} onClick={() => setRetry(n => n + 1)}>重试</button></div> :
-        <>
+        <div className={canCollapseLibrary ? "ps5-media-collapsed" : undefined}>
           {resume.length > 0 && <><div className="tv-section-title">继续观看</div>
-            <div className="tv-card-row">{resume.map(item => renderMedia(item, true))}</div></>}
+            <div className="home-shelf" data-tv-horizontal-row="">{resume.map(item => renderMedia(item, true))}</div></>}
           {folders.length > 0 && <div className="tv-card-row">{folders.map(entry => (
             <button key={entry.full_path} {...cardProps()} onClick={() => {
               setHistory(prev => [...prev, entry.full_path]); setQuery(""); onFocus(selected);
             }}><div className="tv-card-media"><Folder /></div><div className="tv-card-body"><div className="tv-card-title">{entry.name}</div></div></button>
           ))}</div>}
-          {visible.length > 0 && <div className="tv-card-row tv-poster-grid">{visible.map(item => renderMedia(item))}</div>}
+          {visible.length > 0 && <div className={canCollapseLibrary ? "ps5-media-library-block" : undefined}>
+            <div className="tv-section-title" onClick={() => canCollapseLibrary && setExpandedLibrary(true)}>全部片库 ({visible.length})</div>
+            <div className="tv-card-row tv-poster-grid">{shownLibrary.map(item => renderMedia(item))}</div>
+            {canCollapseLibrary && (
+              <button type="button" aria-label={`展开全部 ${visible.length} 部影视`} {...cardProps()} className="ps5-expand-sentinel"
+                onClick={() => setExpandedLibrary(true)} />
+            )}
+          </div>}
           {!visible.length && !folders.length && <div className="tv-panel">{query ? "没有匹配的影视" : "媒体库中没有可播放的视频"}</div>}
-        </>}
+        </div>}
     </>}
   </FeaturePage>;
 };

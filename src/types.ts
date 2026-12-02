@@ -2,6 +2,8 @@ export type TabId = "home" | "games" | "streaming" | "media" | "video" | "settin
 
 export type ThemeId = "default" | "liquid-glass";
 
+export type HomeLayoutId = "ps5" | "shelves";
+
 export type TvAction =
   | "up"
   | "down"
@@ -89,6 +91,7 @@ export interface AppConfig {
   tmdb_api_key: string | null;
   ui_sounds: boolean;
   theme: ThemeId;
+  home_layout?: HomeLayoutId;
   streaming_quality: StreamingQuality;
 }
 
@@ -136,6 +139,7 @@ export interface MediaItem {
   poster_url: string | null;
   backdrop_url: string | null;
   resume_seconds: number;
+  played?: boolean;
   stream_url: string;
   item_type: string;
   updated_at: number;
@@ -151,7 +155,7 @@ export interface MediaItem {
   poster_year: string | null;
 }
 
-export type WatchProgress = Record<string, { seconds: number; updated_at: number }>;
+export type WatchProgress = Record<string, { seconds: number; updated_at: number; played: boolean; is_episode?: boolean }>;
 
 export interface PlaybackSelection {
   sourceId: string;
@@ -172,7 +176,30 @@ export interface MediaPlayerStatus {
   seekable: boolean;
 }
 
-export type MediaPlayerAction = "pause" | "seek" | "seek_relative" | "subtitles" | "audio";
+export type MediaPlayerAction = "pause" | "seek" | "seek_relative" | "subtitles" | "audio" | "skip_credits";
+
+export type MediaTrackKind = "audio" | "subtitles";
+export interface MediaTrack {
+  id: number;
+  name: string;
+  language: string | null;
+}
+
+export interface MediaChapter {
+  start: number;
+  end: number | null;
+  title: string | null;
+}
+
+export type MediaPlayerOptions = Record<MediaTrackKind, { selected: number; items: MediaTrack[] }> & {
+  chapters: MediaChapter[];
+};
+
+export interface MediaSegment {
+  kind: "intro" | "outro";
+  start: number;
+  end: number;
+}
 
 export interface MediaMetadata {
   title: string | null;

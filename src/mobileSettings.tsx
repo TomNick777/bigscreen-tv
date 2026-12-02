@@ -58,8 +58,8 @@ function MobileSettingsPage() {
   }, [attempt]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = config?.theme ?? "default";
-  }, [config?.theme]);
+    document.documentElement.dataset.theme = "default";
+  }, []);
 
   useEffect(() => {
     if (!message) return;

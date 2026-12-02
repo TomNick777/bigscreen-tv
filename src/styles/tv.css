@@ -1,15 +1,15 @@
 :root {
-  --bg-obsidian: #090b10;
-  --bg-surface: rgba(20, 25, 36, 0.72);
-  --bg-surface-strong: rgba(24, 30, 44, 0.9);
-  --border-subtle: rgba(255, 255, 255, 0.1);
+  --bg-obsidian: #05070c;
+  --bg-surface: rgba(14, 18, 28, 0.72);
+  --bg-surface-strong: rgba(16, 20, 32, 0.88);
+  --border-subtle: rgba(255, 255, 255, 0.12);
   --text-primary: #f5f7fa;
   --text-secondary: rgba(235, 240, 250, 0.65);
-  --accent-blue: #3b82f6;
-  --accent-glow: rgba(96, 165, 250, 0.55);
-  --focus-ring: 0 0 0 3px rgba(255, 255, 255, 0.92), 0 18px 45px rgba(59, 130, 246, 0.4);
+  --accent-blue: #ffffff;
+  --accent-glow: rgba(255, 255, 255, 0.35);
+  --focus-ring: 0 0 0 2.5px rgba(255, 255, 255, 0.96), 0 22px 48px rgba(0, 0, 0, 0.72), 0 0 26px rgba(255, 255, 255, 0.22);
   --ease-tv: cubic-bezier(0.22, 1, 0.36, 1);
-  --page-gutter: clamp(20px, 4.375vw, 56px);
+  --page-gutter: clamp(24px, 4.2vw, 56px);
 }
 
 * {
@@ -45,16 +45,16 @@ textarea {
   display: flex;
   flex-direction: column;
   overflow: clip;
-  background: radial-gradient(circle at 20% 10%, #172033 0%, #090b10 65%);
+  background: radial-gradient(ellipse at 72% 24%, rgba(56, 189, 248, 0.12), transparent 55%), #05070c;
 }
 
 .tv-backdrop {
   position: absolute;
-  inset: -40px;
+  inset: 0;
   background-size: cover;
   background-position: center;
-  filter: blur(48px) saturate(1.3) brightness(0.42);
-  transform: scale(1.08);
+  filter: brightness(0.56) saturate(1.12);
+  transform: none;
   transition: background-image 480ms ease, opacity 480ms ease;
   pointer-events: none;
   z-index: 0;
@@ -63,17 +63,15 @@ textarea {
 .tv-backdrop-vignette {
   position: absolute;
   inset: 0;
-  background: linear-gradient(
-    180deg,
-    rgba(9, 11, 16, 0.55) 0%,
-    rgba(9, 11, 16, 0.35) 38%,
-    rgba(9, 11, 16, 0.92) 100%
-  );
+  background:
+    radial-gradient(ellipse at 72% 28%, rgba(56, 189, 248, 0.14), transparent 55%),
+    linear-gradient(90deg, rgba(5, 7, 12, 0.94) 0%, rgba(5, 7, 12, 0.56) 46%, rgba(5, 7, 12, 0.24) 100%),
+    linear-gradient(180deg, rgba(5, 7, 12, 0.72) 0%, rgba(5, 7, 12, 0.12) 40%, rgba(5, 7, 12, 0.96) 100%);
   pointer-events: none;
   z-index: 1;
 }
 
-/* Top Glassmorphic Nav Bar */
+/* Top Borderless PS5 Horizon Nav Bar */
 .tv-topbar {
   position: relative;
   z-index: 10;
@@ -81,34 +79,35 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 26px var(--page-gutter) 14px;
+  padding: 22px var(--page-gutter) 12px;
 }
 
 .tv-nav-pills {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 6px;
-  border-radius: 999px;
-  background: rgba(18, 22, 32, 0.65);
-  backdrop-filter: blur(22px);
-  border: 1px solid var(--border-subtle);
+  gap: 26px;
+  padding: 4px 0;
+  border-radius: 0;
+  background: transparent;
+  backdrop-filter: none;
+  border: none;
 }
 
 .tv-nav-pill {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 22px;
-  border-radius: 999px;
+  padding: 8px 2px;
+  border-radius: 0;
   border: none;
   background: transparent;
-  color: var(--text-secondary);
-  font-size: 17px;
+  color: rgba(255, 255, 255, 0.52);
+  font-size: 16px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: all 220ms var(--ease-tv);
+  transition: color 200ms var(--ease-tv), transform 200ms var(--ease-tv);
 }
 
 .tv-nav-pills .tv-nav-pill {
@@ -116,20 +115,35 @@ textarea {
 }
 
 .tv-nav-pill:hover:not(.active) {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-primary);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.88);
 }
 
 .tv-nav-pill.active {
-  background: rgba(255, 255, 255, 0.16);
+  background: transparent;
   color: #ffffff;
+  font-weight: 800;
+}
+
+.tv-nav-pill.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 2.5px;
+  border-radius: 2px;
+  background: #ffffff;
+  box-shadow: 0 0 12px rgba(255, 255, 255, 0.72);
 }
 
 .tv-nav-pill.focused {
   background: #ffffff;
-  color: #090b10;
-  transform: scale(1.06);
-  box-shadow: 0 8px 28px rgba(255, 255, 255, 0.25);
+  color: #05070c;
+  padding: 8px 16px;
+  border-radius: 999px;
+  transform: scale(1.05);
+  box-shadow: 0 8px 28px rgba(255, 255, 255, 0.28);
 }
 
 .tv-status-cluster {
@@ -143,15 +157,14 @@ textarea {
 .tv-status-badge {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
+  gap: 7px;
+  padding: 4px 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: var(--text-primary);
-  font-size: 14px;
-  font-weight: 500;
+  background: transparent;
+  border: none;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 13px;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -196,8 +209,20 @@ textarea {
 }
 
 .tv-poster-grid {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(148px, 13.3vw, 230px)), 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 1200px) {
+  .tv-poster-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 780px) {
+  .tv-poster-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .tv-poster-grid .tv-card-body {
@@ -221,10 +246,12 @@ textarea {
 
 .tv-card:hover,
 .tv-card.focused {
-  transform: scale(1.055);
+  transform: scale(1.045);
+  outline: 2.5px solid #ffffff;
+  outline-offset: 4px;
   box-shadow: var(--focus-ring);
-  border-color: #ffffff;
-  z-index: 3;
+  border-color: rgba(255, 255, 255, 0.85);
+  z-index: 4;
 }
 
 .tv-card-media {
@@ -286,35 +313,39 @@ textarea {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 12px 22px;
-  border-radius: 14px;
+  padding: 10px 18px;
+  border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px);
   color: #ffffff;
-  font-size: 16px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
   transition: all 200ms var(--ease-tv);
 }
 
 .tv-btn.primary {
-  background: #245fcc;
-  border-color: #60a5fa;
+  background: #ffffff;
+  color: #05070c;
+  border-color: transparent;
 }
 
 .tv-btn.danger {
-  background: rgba(239, 68, 68, 0.25);
+  background: rgba(239, 68, 68, 0.24);
   border-color: rgba(248, 113, 113, 0.45);
   color: #fecaca;
 }
 
 .tv-btn:hover,
 .tv-btn.focused {
-  transform: scale(1.05);
+  transform: scale(1.045);
+  outline: 2.5px solid #ffffff;
+  outline-offset: 3px;
   box-shadow: var(--focus-ring);
   background: #ffffff;
-  color: #090b10;
+  color: #05070c;
 }
 
 .tv-btn > svg, .tv-nav-pill > svg, .tv-status-badge > svg {
@@ -358,36 +389,45 @@ textarea {
 .feature-toolbar {
   justify-content: space-between;
   gap: 12px;
-  padding: 8px;
+  padding: 0;
   margin-bottom: 20px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 16px;
-  min-height: 62px;
+  background: transparent;
+  backdrop-filter: none;
+  border: none;
+  border-radius: 0;
+  min-height: auto;
+}
+
+.feature-nav {
+  gap: 10px;
 }
 
 .feature-nav button {
   min-width: 0;
-  min-height: 44px;
-  padding: 8px 16px;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text-primary);
+  min-height: 40px;
+  padding: 9px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f5f7fa;
   font: inherit;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 700;
   overflow-wrap: anywhere;
   cursor: pointer;
+  transition: all 180ms var(--ease-tv);
 }
 
 .feature-nav button:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
 }
 
 .feature-nav [aria-current="true"] {
-  color: #dbeafe;
-  background: rgba(59, 130, 246, 0.24);
-  border-color: rgba(96, 165, 250, 0.45);
+  color: #05070c;
+  background: #ffffff;
+  border-color: transparent;
+  font-weight: 800;
 }
 
 .feature-nav button.focused, .feature-nav button:focus-visible {
@@ -421,10 +461,13 @@ textarea {
 }
 
 .media-detail {
-  --detail-bg: #0c111b;
+  --detail-bg: #05070c;
   position: relative;
   isolation: isolate;
-  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 100vh;
   background: var(--detail-bg);
 }
 
@@ -469,18 +512,18 @@ textarea {
   position: relative;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  min-height: 87svh;
-  padding: clamp(116px, 21vh, 240px) var(--page-gutter) clamp(32px, 6vh, 76px);
+  justify-content: flex-start;
+  min-height: 0;
+  padding: clamp(44px, 7vh, 72px) var(--page-gutter) clamp(24px, 4vh, 40px);
 }
 
 .media-detail-intro {
-  width: min(56vw, 52rem);
+  width: min(62vw, 52rem);
 }
 
 .media-detail-intro h2 {
   margin: 0 0 14px;
-  font-size: clamp(38px, 4.35vw, 80px);
+  font-size: clamp(36px, 3.8vw, 56px);
   font-weight: 800;
   letter-spacing: -0.03em;
   line-height: 1.1;
@@ -611,23 +654,27 @@ textarea {
   gap: 8px;
   min-height: 44px;
   max-width: 100%;
-  padding: 8px 15px;
-  border: 1px solid #edf4ff30;
-  border-radius: 10px;
-  background: #131c2bd1;
+  padding: 10px 20px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 12px;
+  background: rgba(12, 15, 24, 0.72);
+  backdrop-filter: blur(18px);
   color: var(--text-primary);
   font: inherit;
-  font-size: clamp(14px, 1.2vw, 19px);
-  font-weight: 650;
+  font-size: 15px;
+  font-weight: 700;
   cursor: pointer;
+  transition: all 180ms var(--ease-tv);
 }
 
 .media-detail-button > svg { flex-shrink: 0; }
-.media-detail-button:hover:not(:disabled) { background: #354253; }
+.media-detail-button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.18); }
 .media-detail-button.focused:not(:disabled),
 .media-detail-button:focus-visible {
-  outline: 2px solid #fff;
+  outline: 2.5px solid #fff;
   outline-offset: 3px;
+  transform: scale(1.045);
+  box-shadow: var(--focus-ring);
 }
 
 .media-detail-back {
@@ -637,23 +684,75 @@ textarea {
 }
 
 .media-detail-play {
-  min-height: clamp(54px, 7.6vh, 76px);
-  min-width: min(100%, clamp(208px, 22vw, 320px));
-  padding-inline: 22px;
+  min-height: 46px;
+  min-width: 0;
+  padding-inline: 26px;
   border-color: transparent;
-  background: #edf3fa;
-  color: #101722;
-  font-size: clamp(17px, 1.5vw, 25px);
-  font-weight: 750;
+  background: #ffffff;
+  color: #05070c;
+  font-size: 15px;
+  font-weight: 800;
 }
 
 .media-detail-play:hover:not(:disabled) { background: #fff; }
 .media-detail-play:disabled, .media-episode:disabled { opacity: 0.55; cursor: default; }
 
 .media-detail-body {
+  margin-top: auto;
   display: grid;
-  gap: clamp(32px, 5.3vh, 60px);
-  padding: 0 var(--page-gutter) clamp(32px, 6vh, 72px);
+  gap: clamp(28px, 4.5vh, 48px);
+  padding: 24px var(--page-gutter) clamp(24px, 4vh, 42px);
+}
+
+.ps5-expand-sentinel {
+  display: block;
+  width: 100%;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ps5-scrape-inline {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.62);
+  white-space: nowrap;
+  margin-right: 8px;
+}
+
+.ps5-media-collapsed {
+  min-height: calc(100vh - 230px);
+  display: flex;
+  flex-direction: column;
+}
+.ps5-media-library-block {
+  margin-top: auto;
+}
+.ps5-media-library-block .tv-poster-grid {
+  padding-bottom: 4px;
+}
+
+.ps5-ep-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+.ps5-ep-header .media-detail-heading {
+  margin: 0;
+}
+.ps5-ep-header .media-detail-seasons {
+  margin: 0;
+}
+.ps5-ep-header .media-detail-seasons button {
+  border-radius: 999px;
+  min-height: 34px;
+  padding: 6px 15px;
+  font-size: 12px;
 }
 
 .media-detail-section { min-width: 0; }
@@ -684,30 +783,71 @@ textarea {
 }
 
 .nas-player-header, .nas-player-controls {
-  padding: 12px var(--page-gutter);
-  background: #111722;
+  padding: 16px var(--page-gutter);
+  background: rgba(7, 10, 16, 0.92);
+  backdrop-filter: blur(24px);
+  border-color: rgba(255, 255, 255, 0.08);
 }
 
 .nas-player-header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 16px;
+  justify-content: space-between;
+  gap: 10px 18px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.nas-player-header-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.nas-player-header-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 .nas-player-header h2 {
   margin: 0;
-  font-size: clamp(17px, 1.5vw, 26px);
+  font-size: clamp(18px, 1.6vw, 26px);
+  font-weight: 800;
 }
 
 .nas-player-header [role="status"], .nas-player-timeline { color: var(--text-secondary); }
 .nas-player-header [role="alert"] { color: #fca5a5; }
 .nas-player-surface { min-height: 0; }
-.nas-player-controls { display: grid; gap: 8px; }
-.nas-player-timeline, .nas-player-buttons { display: flex; gap: 10px; align-items: center; }
-.nas-player-timeline { font-variant-numeric: tabular-nums; }
-.nas-player-timeline input { flex: 1; min-width: 0; accent-color: var(--accent-blue); }
-.nas-player-buttons { flex-wrap: wrap; justify-content: center; }
+.nas-player-controls {
+  display: grid;
+  gap: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.nas-player-timeline, .nas-player-buttons { display: flex; gap: 12px; align-items: center; }
+.nas-player-timeline { font-variant-numeric: tabular-nums; font-size: 14px; font-weight: 600; }
+.nas-player-timeline input { flex: 1; min-width: 0; accent-color: #ffffff; height: 6px; cursor: pointer; }
+.nas-player-buttons { flex-wrap: wrap; justify-content: space-between; }
+.nas-player-btn-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.nas-player-play-btn { width: 50px; height: 50px; padding: 0; border-radius: 50%; }
+.nas-player-panel { display: grid; gap: 8px; width: min(100%, 530px); }
+.nas-player-seasons { display: flex; gap: 8px; overflow-x: auto; padding: 3px; }
+.nas-player-seasons .tv-btn { flex: 0 0 auto; }
+.nas-player-seasons .tv-btn[aria-pressed="true"] { border-color: currentColor; }
+.nas-player-panel-list {
+  display: grid;
+  gap: 8px;
+  max-height: min(30vh, 260px);
+  overflow: auto;
+  padding: 3px;
+}
+.nas-player-panel-list .tv-btn { justify-content: space-between; text-align: left; }
+.nas-player-panel-list .tv-btn:focus { outline: 2px solid #fff; outline-offset: 1px; }
+.nas-player-panel-list .tv-btn small { display: inline-flex; align-items: center; gap: 10px; color: var(--text-secondary); }
+.nas-player-next { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
 
 .media-detail-seasons { margin-bottom: 16px; }
 .media-detail-empty { color: var(--text-secondary); margin: 0 0 12px; }
@@ -716,10 +856,10 @@ textarea {
 .media-cast-grid {
   display: grid;
   grid-auto-flow: column;
-  margin: -6px;
-  padding: 6px;
+  margin: -6px -14px;
+  padding: 12px 16px 20px;
   overflow-x: auto;
-  scroll-padding-inline: 6px;
+  scroll-padding-inline: 16px;
   scrollbar-width: none;
 }
 
@@ -729,21 +869,26 @@ textarea {
 }
 
 .media-episode-row {
-  grid-auto-columns: clamp(208px, 16vw, 608px);
-  gap: clamp(18px, 0.94vw, 36px);
+  grid-auto-columns: clamp(230px, 18vw, 340px);
+  gap: clamp(16px, 1.1vw, 24px);
 }
 
 .media-episode {
   min-width: 0;
+  border-radius: 16px;
+  background: rgba(12, 15, 24, 0.72);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .media-episode:hover,
 .media-episode.focused,
 .media-episode:focus-visible {
-  transform: none;
-  box-shadow: none;
-  outline: clamp(2px, 0.1vw, 4px) solid #fff;
-  outline-offset: 2px;
+  transform: scale(1.045);
+  box-shadow: var(--focus-ring);
+  outline: 2.5px solid #fff;
+  outline-offset: 4px;
+  z-index: 4;
 }
 
 .media-episode-art, .media-cast-photo {
@@ -837,8 +982,128 @@ textarea {
   backdrop-filter: blur(20px);
 }
 
-.settings-view { max-width: 1080px; }
-.settings-view > h2 { margin: 0 0 20px; font-size: 28px; }
+.settings-view { max-width: none; }
+.settings-view > h2 { margin: 0 0 18px; font-size: 26px; font-weight: 800; }
+.settings-layout {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.settings-sidebar {
+  position: sticky;
+  top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 13px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: all 180ms var(--ease-tv);
+}
+.settings-nav-item:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+.settings-nav-item.active {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.35);
+  color: #ffffff;
+  font-weight: 800;
+}
+.settings-nav-item.focused {
+  background: #ffffff;
+  color: #05070c;
+  outline: 2.5px solid #ffffff;
+  outline-offset: 3px;
+  transform: scale(1.03);
+  box-shadow: var(--focus-ring);
+}
+.settings-content {
+  min-width: 0;
+}
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+.settings-grid > .tv-panel {
+  margin-bottom: 0;
+  height: 100%;
+}
+@media (max-width: 960px) {
+  .settings-layout { grid-template-columns: 1fr; }
+  .settings-sidebar { position: static; flex-direction: row; flex-wrap: wrap; }
+  .settings-nav-item { width: auto; }
+  .settings-grid { grid-template-columns: 1fr; }
+}
+.mobile-settings-shell .settings-grid { grid-template-columns: 1fr; }
+
+.layout-options-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 14px;
+}
+.layout-option-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: all 180ms var(--ease-tv);
+}
+.layout-option-card.selected {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.48);
+}
+.layout-option-card.focused,
+.layout-option-card:hover {
+  transform: scale(1.03);
+  outline: 2.5px solid #ffffff;
+  outline-offset: 3px;
+  box-shadow: var(--focus-ring);
+}
+.layout-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.layout-option-title { font-size: 16px; font-weight: 700; }
+.layout-option-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #05070c;
+  font-size: 11px;
+  font-weight: 800;
+}
+.layout-option-desc {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
 .settings-panel-heading, .settings-tool-heading, .settings-tool-path {
   display: flex;
   align-items: center;
@@ -966,41 +1231,51 @@ html.mobile-settings-page, .mobile-settings-page body, .mobile-settings-page #ro
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 26px;
-  height: 26px;
+  min-width: 24px;
+  height: 24px;
   padding: 0 8px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.25);
   color: #ffffff;
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 11px;
+  font-weight: 800;
 }
 
-/* Overlay Drawer */
+.tv-keycap-a { background: #22c55e; color: #05160b; border-color: transparent; }
+.tv-keycap-b { background: #ef4444; color: #ffffff; border-color: transparent; }
+
+/* Overlay PS5 Bottom Floating Panel */
 .overlay-backdrop {
   width: 100vw;
   height: 100vh;
-  background: rgba(4, 6, 10, 0.52);
-  backdrop-filter: blur(8px);
+  background: rgba(4, 6, 10, 0.54);
+  backdrop-filter: blur(12px);
   display: flex;
-  justify-content: flex-end;
-  align-items: stretch;
+  justify-content: center;
+  align-items: flex-end;
   padding: 24px;
 }
 
 .overlay-drawer {
-  width: 440px;
-  max-width: 92vw;
-  background: rgba(15, 20, 30, 0.92);
+  width: min(760px, 94vw);
+  max-height: 86vh;
+  background: rgba(12, 16, 24, 0.92);
   backdrop-filter: blur(32px);
   border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 28px;
-  padding: 28px;
+  border-radius: 24px;
+  padding: 24px 28px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  box-shadow: -20px 0 60px rgba(0, 0, 0, 0.65);
+  gap: 14px;
+  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.72);
   overflow-y: auto;
+}
+
+.overlay-mpv-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .overlay-item {
@@ -1067,14 +1342,205 @@ html.mobile-settings-page, .mobile-settings-page body, .mobile-settings-page #ro
 .bili-cover time { position:absolute; right:8px; bottom:8px; background:#13131be0; padding:2px 7px; border-radius:5px; }
 .bili-grid .tv-card-title { white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
 
+.ps5-home-hero {
+  padding: 8px 4px 20px;
+  max-width: 680px;
+}
+.ps5-home-hero-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffffff;
+  margin-bottom: 10px;
+}
+.ps5-home-hero-title {
+  margin: 0 0 8px;
+  font-size: clamp(32px, 3.2vw, 48px);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+.ps5-home-hero-sub {
+  margin: 0;
+  font-size: 15px;
+  color: rgba(255, 255, 255, 0.74);
+}
+.ps5-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 20px;
+}
+.ps5-home-stage {
+  min-height: calc(100vh - 165px);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding-bottom: 18px;
+}
+.ps5-shelf-kicker {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.58);
+  margin: 4px 0 6px;
+}
+.ps5-top-shelf {
+  grid-auto-columns: clamp(190px, 15vw, 240px);
+}
+.ps5-tile-card {
+  position: relative;
+  border-radius: 16px;
+}
+.ps5-tile-card .tv-card-media {
+  aspect-ratio: 16 / 9;
+}
+.ps5-tile-overlay {
+  position: absolute;
+  inset: auto 0 0 0;
+  padding: 26px 14px 12px;
+  background: linear-gradient(180deg, transparent 0%, rgba(4, 6, 10, 0.92) 78%);
+  pointer-events: none;
+}
+.ps5-tile-overlay .tv-card-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+.ps5-tile-overlay .tv-card-meta {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.ps5-games-stage {
+  min-height: calc(100vh - 155px);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.ps5-games-hero {
+  margin: auto 0;
+  padding: 24px 4px;
+  max-width: 640px;
+}
+.ps5-games-strip {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: clamp(156px, 12.8vw, 200px);
+  gap: 18px;
+  overflow-x: auto;
+  padding: 14px 16px 22px;
+  margin: 0 -16px;
+  scroll-padding-inline: 16px;
+  scrollbar-width: none;
+}
+.ps5-games-strip::-webkit-scrollbar { display: none; }
+.ps5-poster-tile {
+  position: relative;
+  border-radius: 14px;
+}
+.ps5-poster-tile .tv-card-media.poster {
+  aspect-ratio: 2 / 3;
+}
+
+.ps5-stream-apps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+@media (max-width: 1080px) {
+  .ps5-stream-apps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.ps5-stream-app {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: all 180ms var(--ease-tv);
+}
+.ps5-stream-app.focused,
+.ps5-stream-app:hover {
+  transform: scale(1.04);
+  outline: 2.5px solid #ffffff;
+  outline-offset: 3px;
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: var(--focus-ring);
+}
+.ps5-stream-app-title { font-size: 14px; font-weight: 700; }
+.ps5-stream-app-meta { font-size: 11px; color: var(--text-secondary); margin-top: 4px; }
+
+.ps5-detail-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.ps5-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
+}
+.ps5-badge-star {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+.ps5-ep-art-wrap {
+  position: relative;
+  overflow: hidden;
+}
+.ps5-ep-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+}
+.ps5-ep-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.22);
+}
+.ps5-ep-progress > div {
+  height: 100%;
+  background: #ffffff;
+}
+
 .home-shelf {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: clamp(180px, 17vw, 290px);
+  grid-auto-columns: clamp(190px, 17vw, 290px);
   gap: 20px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
-  padding: 12px 10px 20px;
+  padding: 12px 16px 22px;
+  scroll-padding-inline: 16px;
   scrollbar-width: none;
 }
 .home-shelf::-webkit-scrollbar { display: none; }
@@ -1206,236 +1672,4 @@ html.mobile-settings-page, .mobile-settings-page body, .mobile-settings-page #ro
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   font-size: 15px;
   font-weight: 600;
-}
-
-.theme-options-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-  gap: 14px;
-}
-
-.theme-option-card {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  width: 100%;
-  padding: 14px 16px;
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-  transition: transform 200ms var(--ease-tv), border-color 200ms ease, box-shadow 200ms ease, background 200ms ease;
-}
-
-.theme-option-card:hover {
-  background: rgba(255, 255, 255, 0.09);
-  border-color: rgba(255, 255, 255, 0.28);
-}
-
-.theme-option-card.selected {
-  background: rgba(59, 130, 246, 0.16);
-  border-color: rgba(96, 165, 250, 0.65);
-}
-
-.theme-option-card.focused {
-  transform: scale(1.025);
-  border-color: #ffffff;
-  box-shadow: var(--focus-ring);
-}
-
-.theme-swatch {
-  flex-shrink: 0;
-  width: 48px;
-  height: 48px;
-  border-radius: 14px;
-  display: grid;
-  place-items: center;
-  color: #ffffff;
-}
-
-.theme-swatch-default {
-  background: linear-gradient(135deg, #1e293b 0%, #090b10 100%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-}
-
-.theme-swatch-liquid {
-  background: radial-gradient(circle at 25% 20%, rgba(125, 211, 252, 0.72), rgba(99, 102, 241, 0.42) 55%, rgba(15, 23, 42, 0.85) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.42);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 6px 18px rgba(56, 189, 248, 0.3);
-}
-
-.theme-option-copy {
-  min-width: 0;
-  flex: 1;
-}
-
-.theme-option-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 16px;
-  font-weight: 700;
-}
-
-.theme-option-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(96, 165, 250, 0.22);
-  border: 1px solid rgba(147, 197, 253, 0.45);
-  color: #dbeafe;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.theme-option-desc {
-  margin-top: 4px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  line-height: 1.4;
-}
-
-/* ==========================================================================
-   Liquid Glass Theme (WebGL2 QuartzCore + Specular Glass UI)
-   ========================================================================== */
-
-.liquid-glass-canvas {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  z-index: 2;
-  pointer-events: none;
-}
-
-[data-theme="liquid-glass"] {
-  --bg-surface: rgba(255, 255, 255, 0.08);
-  --bg-surface-strong: rgba(255, 255, 255, 0.1);
-  --border-subtle: rgba(255, 255, 255, 0.22);
-  --focus-ring: 0 0 0 2.5px rgba(255, 255, 255, 0.95), 0 16px 42px rgba(56, 189, 248, 0.36);
-}
-
-[data-theme="liquid-glass"] .tv-shell {
-  background: #060911;
-}
-
-[data-theme="liquid-glass"] .tv-backdrop,
-[data-theme="liquid-glass"] .tv-backdrop-vignette {
-  opacity: 0 !important;
-}
-
-/* WebGL2-synced HUD & Panel containers remain transparent so the QuartzCore
-   refraction, chromatic dispersion, and specular rim render directly behind them */
-[data-theme="liquid-glass"] .tv-nav-pills,
-[data-theme="liquid-glass"] .tv-status-badge,
-[data-theme="liquid-glass"] .tv-panel,
-[data-theme="liquid-glass"] .feature-toolbar,
-[data-theme="liquid-glass"] .shortcuts-modal,
-[data-theme="liquid-glass"] .tv-toast {
-  background: transparent;
-  border-color: transparent;
-  backdrop-filter: none;
-  box-shadow: none;
-}
-
-[data-theme="liquid-glass"] .tv-topbar,
-[data-theme="liquid-glass"] .tv-content,
-[data-theme="liquid-glass"] .tv-footer {
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
-}
-
-[data-theme="liquid-glass"] .tv-nav-pill.active {
-  background: transparent;
-  color: #ffffff;
-}
-
-[data-theme="liquid-glass"] .tv-nav-pill.focused {
-  background: rgba(255, 255, 255, 0.92);
-  color: #090b10;
-  text-shadow: none;
-  box-shadow: 0 8px 28px rgba(255, 255, 255, 0.32);
-}
-
-/* Non-WebGL2 interactive elements styled with matching Liquid Glass specular feel */
-[data-theme="liquid-glass"] .tv-card {
-  background: rgba(255, 255, 255, 0.085);
-  border-color: rgba(255, 255, 255, 0.22);
-  backdrop-filter: blur(18px) saturate(1.35);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 12px 32px rgba(0, 0, 0, 0.32);
-}
-
-[data-theme="liquid-glass"] .tv-btn {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.26);
-  backdrop-filter: blur(16px) saturate(1.3);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3);
-}
-
-[data-theme="liquid-glass"] .tv-btn.primary {
-  background: linear-gradient(135deg, rgba(59, 130, 246, 0.62), rgba(56, 189, 248, 0.45));
-  border-color: rgba(147, 197, 253, 0.65);
-}
-
-[data-theme="liquid-glass"] .tv-btn:hover,
-[data-theme="liquid-glass"] .tv-btn.focused {
-  background: rgba(255, 255, 255, 0.94);
-  color: #090b10;
-  text-shadow: none;
-}
-
-[data-theme="liquid-glass"] .tv-input,
-[data-theme="liquid-glass"] .tv-select {
-  background: rgba(9, 13, 24, 0.48);
-  border-color: rgba(255, 255, 255, 0.24);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-}
-
-[data-theme="liquid-glass"] .tv-keycap {
-  background: rgba(255, 255, 255, 0.18);
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
-}
-
-[data-theme="liquid-glass"] .theme-option-card {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.22);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
-}
-
-[data-theme="liquid-glass"] .theme-option-card.selected {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: rgba(125, 211, 252, 0.72);
-}
-
-[data-theme="liquid-glass"] .media-detail-button {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.28);
-  backdrop-filter: blur(18px) saturate(1.35);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3);
-}
-
-[data-theme="liquid-glass"] .overlay-drawer {
-  background: linear-gradient(145deg, rgba(22, 32, 52, 0.72), rgba(10, 15, 28, 0.78));
-  border-color: rgba(255, 255, 255, 0.28);
-  backdrop-filter: blur(36px) saturate(1.45);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), -20px 0 60px rgba(0, 0, 0, 0.65);
-}
-
-[data-theme="liquid-glass"] .overlay-item {
-  background: rgba(255, 255, 255, 0.09);
-  border-color: rgba(255, 255, 255, 0.2);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
-}
-
-/* Mobile settings does not mount WebGL2 canvas, so keep frosted glass panels */
-[data-theme="liquid-glass"] .mobile-settings-shell .tv-panel {
-  background: rgba(255, 255, 255, 0.085);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  backdrop-filter: blur(22px) saturate(1.35);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }

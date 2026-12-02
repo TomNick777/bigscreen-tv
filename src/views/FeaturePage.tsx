@@ -25,10 +25,6 @@ export function FeaturePage({
 
   return (
     <section className="feature-page" aria-label={title}>
-      <header className="feature-heading">
-        <h2>{title}</h2>
-        {description && <p>{description}</p>}
-      </header>
       <div className="feature-toolbar">
         <nav className="feature-nav" aria-label={navigationLabel}>
           {sections.map(({ id, label }, index) => (

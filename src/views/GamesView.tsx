@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Gamepad2, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import type { GameEntry } from "../types";
 
@@ -81,17 +81,35 @@ export const GamesView: React.FC<GamesViewProps> = ({
   const scanIndex = sources.length;
   const addIndex = scanIndex + 1;
   let idxCounter = addIndex + 1;
+  const rawGameIdx = focusIndex - (addIndex + 1);
+  const activeGame = (rawGameIdx >= 0 && filteredGames[rawGameIdx]) ? filteredGames[rawGameIdx] : filteredGames[0];
+
+  useEffect(() => {
+    if (activeGame) {
+      onBackdropChange(activeGame.cover_url);
+    }
+  }, [activeGame?.id, onBackdropChange]);
 
   return (
-    <FeaturePage
-      title="本机游戏库"
-      navigationLabel="游戏来源"
-      sections={sources.map(source => ({ id: source, label: source === "all" ? `全部 (${games.length})` : labels[source] }))}
-      selected={sources.indexOf(filterSource)}
-      onSelect={index => setFilterSource(sources[index])}
-      focusIndex={focusIndex}
-      onFocus={onFocus}
-      actions={<>
+    <div className="ps5-games-stage">
+      <div className="feature-toolbar">
+        <nav className="feature-nav" aria-label="游戏来源">
+          {sources.map((source, index) => (
+            <button
+              key={source}
+              type="button"
+              aria-current={filterSource === source ? "true" : undefined}
+              data-tv-idx={index}
+              className={focusIndex === index ? "focused" : undefined}
+              onMouseEnter={() => onFocus(index)}
+              onFocus={() => onFocus(index)}
+              onClick={() => { setFilterSource(source); onFocus(index); }}
+            >
+              {source === "all" ? `全部 (${games.length})` : labels[source]}
+            </button>
+          ))}
+        </nav>
+        <div className="feature-actions">
           <label className="feature-search">
             <Search size={16} aria-hidden="true" />
             <input data-tv-search="" className="tv-input" aria-label="搜索游戏" placeholder="搜索游戏" value={query} onChange={e => setQuery(e.target.value)} />
@@ -103,51 +121,36 @@ export const GamesView: React.FC<GamesViewProps> = ({
             onClick={handleScan}
             disabled={scanning}
           >
-            <RefreshCw size={18} />
-            {scanning ? "扫描中..." : "重新扫描游戏"}
+            <RefreshCw size={16} />
+            {scanning ? "扫描中..." : "重新扫描"}
           </button>
           <button
             data-tv-idx={addIndex}
-            className={`tv-btn primary ${focusIndex === addIndex ? "focused" : ""}`}
+            className={`tv-btn ${focusIndex === addIndex ? "focused" : ""}`}
             onMouseEnter={() => onFocus(addIndex)}
             aria-expanded={showAdd}
             onClick={() => setShowAdd(!showAdd)}
           >
-            <Plus size={18} />
-            添加本地游戏
+            <Plus size={16} />
+            添加游戏
           </button>
-      </>}
-    >
+        </div>
+      </div>
 
       {showAdd && (
         <form className="tv-panel" onSubmit={handleAdd}>
           <div className="tv-form-grid">
             <label>
               <span className="tv-field-label">游戏名称</span>
-              <input
-                className="tv-input"
-                placeholder="例如：黑神话：悟空"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
+              <input className="tv-input" placeholder="例如：黑神话：悟空" value={name} onChange={(e) => setName(e.target.value)} />
             </label>
             <label>
               <span className="tv-field-label">可执行文件路径 (.exe)</span>
-              <input
-                className="tv-input"
-                placeholder="D:\Games\MyGame\game.exe"
-                value={exePath}
-                onChange={(e) => setExePath(e.target.value)}
-              />
+              <input className="tv-input" placeholder="D:\Games\MyGame\game.exe" value={exePath} onChange={(e) => setExePath(e.target.value)} />
             </label>
             <label>
               <span className="tv-field-label">启动参数（可选）</span>
-              <input
-                className="tv-input"
-                placeholder="-fullscreen"
-                value={args}
-                onChange={(e) => setArgs(e.target.value)}
-              />
+              <input className="tv-input" placeholder="-fullscreen" value={args} onChange={(e) => setArgs(e.target.value)} />
             </label>
             <button type="submit" className="tv-btn primary">保存</button>
           </div>
@@ -158,65 +161,52 @@ export const GamesView: React.FC<GamesViewProps> = ({
         <div className="tv-panel" style={{ textAlign: "center", padding: 48 }}>
           <Gamepad2 size={48} color="#64748b" style={{ marginBottom: 12 }} />
           <div style={{ fontSize: 18, marginBottom: 6 }}>没有匹配的游戏</div>
-          <div style={{ color: "var(--text-secondary)" }}>
-            点击上方“重新扫描游戏”或“添加本地游戏”
-          </div>
+          <div style={{ color: "var(--text-secondary)" }}>点击上方“重新扫描”或“添加游戏”</div>
         </div>
       ) : (
-        <div className="tv-card-row tv-poster-grid">
-          {filteredGames.map((g) => {
-            const idx = idxCounter++;
-            return (
-              <div
-                key={g.id}
-                data-tv-idx={idx}
-                className={`tv-card ${focusIndex === idx ? "focused" : ""}`}
-                onMouseEnter={() => {
-                  onFocus(idx);
-                  onBackdropChange(g.cover_url);
-                }}
-                onClick={() => onLaunchGame(g)}
-              >
-                <div className="tv-card-media poster">
-                  {g.cover_url ? (
-                    <img src={g.cover_url} alt={g.name} />
-                  ) : (
-                    <Gamepad2 size={46} color="#64748b" />
-                  )}
-                  {g.source === "custom" && (
-                    <button
-                      title="删除"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRemoveCustomGame(g.id);
-                      }}
-                      style={{
-                        position: "absolute",
-                        top: 10,
-                        right: 10,
-                        background: "rgba(0,0,0,0.65)",
-                        border: "none",
-                        borderRadius: 10,
-                        padding: 8,
-                        color: "#fca5a5",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <Trash2 size={16} />
-                    </button>
-                  )}
-                </div>
-                <div className="tv-card-body">
-                  <div className="tv-card-title">{g.name}</div>
-                  <div className="tv-card-meta">
-                    {labels[g.source]}
-                  </div>
-                </div>
+        <>
+          {activeGame && (
+            <div className="ps5-games-hero">
+              <span className="ps5-home-hero-badge">{labels[activeGame.source]}</span>
+              <h1 className="ps5-home-hero-title">{activeGame.name}</h1>
+              <div className="ps5-hero-actions">
+                <button type="button" className="tv-btn primary" onClick={() => onLaunchGame(activeGame)}>
+                  立即启动
+                </button>
+                {activeGame.source === "custom" && (
+                  <button type="button" className="tv-btn danger" onClick={() => onRemoveCustomGame(activeGame.id)}>
+                    <Trash2 size={16} /> 移除自定义游戏
+                  </button>
+                )}
               </div>
-            );
-          })}
-        </div>
+            </div>
+          )}
+
+          <div className="ps5-games-strip" data-tv-horizontal-row="">
+            {filteredGames.map((g) => {
+              const idx = idxCounter++;
+              return (
+                <button
+                  key={g.id}
+                  type="button"
+                  data-tv-idx={idx}
+                  className={`tv-card ps5-poster-tile ${focusIndex === idx ? "focused" : ""}`}
+                  onMouseEnter={() => { onFocus(idx); onBackdropChange(g.cover_url); }}
+                  onClick={() => onLaunchGame(g)}
+                >
+                  <div className="tv-card-media poster">
+                    {g.cover_url ? <img src={g.cover_url} alt={g.name} /> : <Gamepad2 size={46} color="#64748b" />}
+                  </div>
+                  <div className="ps5-tile-overlay">
+                    <div className="tv-card-title">{g.name}</div>
+                    <div className="tv-card-meta">{labels[g.source]}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </>
       )}
-    </FeaturePage>
+    </div>
   );
 };

@@ -7,7 +7,7 @@ export const gameKey = (id: string) => JSON.stringify(["game", id]);
 
 export function withWatchProgress(item: MediaItem, sourceId: string, progress: WatchProgress) {
   const saved = progress[mediaKey(sourceId, item.id)];
-  return saved ? { ...item, resume_seconds: saved.seconds } : item;
+  return saved ? { ...item, resume_seconds: saved.seconds, played: saved.played } : item;
 }
 
 export function readActivity(): Record<string, number> {

@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
-import { Check, CheckCircle2, Download, Image, Monitor, Palette, Plus, RefreshCw, Save, Sparkles, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
+import { Check, CheckCircle2, Download, Image, LayoutGrid, Monitor, Plus, RefreshCw, Save, QrCode, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { api, isTauriEnv } from "../api/tauri";
 import { clearPosterCache } from "./MediaPoster";
 import { MobilePairing } from "./MobilePairing";
+import { useSecondaryNav } from "../hooks/useSecondaryNav";
 import type { useAppUpdate } from "../hooks/useAppUpdate";
 import type {
   AppConfig,
@@ -12,7 +13,7 @@ import type {
   DownloadProgress,
   MediaServerKind,
   NetworkShareKind,
-  ThemeId,
+  HomeLayoutId,
   ToolStatus,
 } from "../types";
 
@@ -194,25 +195,110 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleSelectTheme = async (nextTheme: ThemeId) => {
-    if ((config.theme ?? "default") === nextTheme) return;
-    if (await saveConfig({ ...config, theme: nextTheme })) {
-      onNotify(nextTheme === "liquid-glass" ? "已切换为液态玻璃主题" : "已切换为默认主题");
+  const handleSelectHomeLayout = async (nextLayout: HomeLayoutId) => {
+    if ((config.home_layout ?? "ps5") === nextLayout) return;
+    if (await saveConfig({ ...config, home_layout: nextLayout })) {
+      onNotify(nextLayout === "shelves" ? "已切换为原横向排列布局" : "已切换为 PS5 沉浸布局");
     }
   };
 
-  let idx = 0;
-  const pairingIndex = mobileDevices ? -1 : idx++;
-  const updateIndex = appUpdate?.enabled ? idx++ : -1;
-  const themeDefaultIndex = idx++;
-  const themeLiquidIndex = idx++;
-  const refreshIndex = idx++;
-  const switchIndex = idx++;
+  const sections = [
+    { id: "pairing", label: "常规与配对", icon: <QrCode size={17} /> },
+    { id: "display", label: "显示与音频", icon: <Monitor size={17} /> },
+    { id: "streaming", label: "串流画质", icon: <Wifi size={17} /> },
+    { id: "tools", label: "集成工具", icon: <Wrench size={17} /> },
+    { id: "media", label: "媒体库与刮削", icon: <Image size={17} /> },
+  ] as const;
+  const [sectionIdx, setSectionIdx] = useState(0);
+  const selectSection = (next: number) => {
+    setSectionIdx(next);
+    onFocus(next);
+  };
+  useSecondaryNav(mobileDevices ? 0 : sections.length, sectionIdx, selectSection);
+  const showAll = Boolean(mobileDevices);
+  const activeId = sections[sectionIdx]?.id ?? "pairing";
+
+  let idx = showAll ? 0 : sections.length;
+  const pairingIndex = mobileDevices ? -1 : (showAll || activeId === "pairing") ? idx++ : -1;
+  const layoutPs5Index = (showAll || activeId === "pairing") ? idx++ : -1;
+  const layoutShelvesIndex = (showAll || activeId === "pairing") ? idx++ : -1;
+  const updateIndex = appUpdate?.enabled && (showAll || activeId === "pairing") ? idx++ : -1;
+  const refreshIndex = (showAll || activeId === "display") ? idx++ : -1;
+  const switchIndex = (showAll || activeId === "display") ? idx++ : -1;
 
   return (
     <div className="settings-view">
-      <h2>系统设置</h2>
+      <div className={showAll ? "settings-grid" : "settings-layout"}>
+        {!showAll && (
+          <aside className="settings-sidebar" aria-label="设置目录">
+            {sections.map((sec, i) => (
+              <button
+                key={sec.id}
+                type="button"
+                data-tv-idx={i}
+                aria-current={sectionIdx === i ? "true" : undefined}
+                className={`settings-nav-item ${sectionIdx === i ? "active" : ""} ${focusIndex === i ? "focused" : ""}`}
+                onMouseEnter={() => onFocus(i)}
+                onClick={() => selectSection(i)}
+              >
+                {sec.icon}
+                <span>{sec.label}</span>
+              </button>
+            ))}
+          </aside>
+        )}
+        <div className="settings-content">
+      {(showAll || activeId === "pairing") && <>
       {!mobileDevices && <MobilePairing index={pairingIndex} focused={focusIndex === pairingIndex} onFocus={onFocus} />}
+      <div className="tv-panel">
+        <div className="settings-panel-heading">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
+            <LayoutGrid size={22} color="#60a5fa" /> 首页布局
+          </div>
+        </div>
+        <div className="layout-options-grid" role="radiogroup" aria-label="首页布局">
+          {(
+            [
+              {
+                id: "ps5" as HomeLayoutId,
+                idx: layoutPs5Index,
+                title: "PS5 沉浸布局",
+                desc: "顶部单排卡带 + 左下巨幅焦点预览，突出全屏动态背景",
+              },
+              {
+                id: "shelves" as HomeLayoutId,
+                idx: layoutShelvesIndex,
+                title: "原横向排列布局",
+                desc: "多行横向滚动货架，一屏平铺浏览全部最近、关注与片库栏目",
+              },
+            ] as const
+          ).map((opt) => {
+            const selected = (config.home_layout ?? "ps5") === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                data-tv-idx={opt.idx}
+                className={`layout-option-card ${selected ? "selected" : ""} ${focusIndex === opt.idx ? "focused" : ""}`}
+                onMouseEnter={() => onFocus(opt.idx)}
+                onClick={() => handleSelectHomeLayout(opt.id)}
+              >
+                <div className="layout-option-head">
+                  <span className="layout-option-title">{opt.title}</span>
+                  {selected && (
+                    <span className="layout-option-badge">
+                      <Check size={13} /> 当前使用
+                    </span>
+                  )}
+                </div>
+                <div className="layout-option-desc">{opt.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
       {appUpdate?.enabled && (
         <div className="tv-panel">
           <button
@@ -226,68 +312,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       )}
-
-      {/* Theme */}
-      <div className="tv-panel">
-        <div className="settings-panel-heading">
-          <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
-            <Palette size={22} color="#60a5fa" /> 外观主题
-          </div>
-        </div>
-        <div className="theme-options-grid" role="radiogroup" aria-label="外观主题">
-          {(
-            [
-              {
-                id: "default" as ThemeId,
-                idx: themeDefaultIndex,
-                title: "默认主题",
-                desc: "经典深邃暗色大屏界面",
-                swatchClass: "theme-swatch-default",
-                icon: <Monitor size={18} />,
-              },
-              {
-                id: "liquid-glass" as ThemeId,
-                idx: themeLiquidIndex,
-                title: "液态玻璃",
-                desc: "Apple Liquid Glass WebGL2 光学折射、色散与高光材质",
-                swatchClass: "theme-swatch-liquid",
-                icon: <Sparkles size={18} />,
-              },
-            ] as const
-          ).map((opt) => {
-            const selected = (config.theme ?? "default") === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                data-tv-idx={opt.idx}
-                className={`theme-option-card ${selected ? "selected" : ""} ${focusIndex === opt.idx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(opt.idx)}
-                onClick={() => handleSelectTheme(opt.id)}
-              >
-                <div className={`theme-swatch ${opt.swatchClass}`} aria-hidden="true">
-                  {opt.icon}
-                </div>
-                <div className="theme-option-copy">
-                  <div className="theme-option-title">
-                    <span>{opt.title}</span>
-                    {selected && (
-                      <span className="theme-option-badge">
-                        <Check size={13} /> 当前使用
-                      </span>
-                    )}
-                  </div>
-                  <div className="theme-option-desc">{opt.desc}</div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      </>}
 
       {/* Display & Audio */}
+      {(showAll || activeId === "display") && (
       <div className="tv-panel">
         <div className="settings-panel-heading">
           <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
@@ -424,8 +452,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </label>
         </div>
       </div>
+      )}
 
       {/* Streaming Quality */}
+      {(showAll || activeId === "streaming") && (
       <div className="tv-panel">
         <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700, marginBottom: 14 }}>
           <Wifi size={22} color="#60a5fa" /> Moonlight 串流画质预设
@@ -490,8 +520,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
       </div>
+      )}
 
       {/* External Tools */}
+      {(showAll || activeId === "tools") && (
       <div className="tv-panel">
         <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700, marginBottom: 16 }}>
           <Wrench size={22} color="#34d399" /> 集成开源工具
@@ -566,8 +598,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           })}
         </div>
       </div>
+      )}
 
       {/* NAS Media Servers */}
+      {(showAll || activeId === "media") && <>
       <div className="tv-panel">
         <div style={{ fontSize: 19, fontWeight: 700, marginBottom: 14 }}>NAS 媒体服务器 (Jellyfin / Emby / Plex)</div>
         <form onSubmit={handleAddServer} className="tv-form-grid">
@@ -650,6 +684,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
       </section>
+      </>}
+        </div>
+      </div>
     </div>
   );
 };
