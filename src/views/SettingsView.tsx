@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Check, CheckCircle2, Download, Image, LayoutGrid, Monitor, Plus, RefreshCw, Save, QrCode, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
+import { version } from "../../package.json";
 import { api, isTauriEnv } from "../api/tauri";
 import { clearPosterCache } from "./MediaPoster";
 import { MobilePairing } from "./MobilePairing";
@@ -219,10 +220,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const activeId = sections[sectionIdx]?.id ?? "pairing";
 
   let idx = showAll ? 0 : sections.length;
+  const updateIndex = !showAll && appUpdate?.enabled && activeId === "pairing" ? idx++ : -1;
   const pairingIndex = mobileDevices ? -1 : (showAll || activeId === "pairing") ? idx++ : -1;
   const layoutPs5Index = (showAll || activeId === "pairing") ? idx++ : -1;
   const layoutShelvesIndex = (showAll || activeId === "pairing") ? idx++ : -1;
-  const updateIndex = appUpdate?.enabled && (showAll || activeId === "pairing") ? idx++ : -1;
   const refreshIndex = (showAll || activeId === "display") ? idx++ : -1;
   const switchIndex = (showAll || activeId === "display") ? idx++ : -1;
 
@@ -249,6 +250,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
         <div className="settings-content">
       {(showAll || activeId === "pairing") && <>
+      {appUpdate && updateIndex >= 0 && (
+        <div className="tv-panel">
+          <div className="settings-panel-heading">
+            <div>
+              <div style={{ fontSize: 19, fontWeight: 700 }}>软件更新</div>
+              <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>当前版本 {version} · GitHub Releases</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-tv-idx={updateIndex}
+            className={`tv-btn ${focusIndex === updateIndex ? "focused" : ""}`}
+            onMouseEnter={() => onFocus(updateIndex)}
+            disabled={appUpdate.busy}
+            onClick={appUpdate.run}
+          >
+            <Download size={16} /> {appUpdate.label}
+          </button>
+        </div>
+      )}
       {!mobileDevices && <MobilePairing index={pairingIndex} focused={focusIndex === pairingIndex} onFocus={onFocus} />}
       <div className="tv-panel">
         <div className="settings-panel-heading">
@@ -299,19 +320,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           })}
         </div>
       </div>
-      {appUpdate?.enabled && (
-        <div className="tv-panel">
-          <button
-            data-tv-idx={updateIndex}
-            className={`tv-btn ${focusIndex === updateIndex ? "focused" : ""}`}
-            onMouseEnter={() => onFocus(updateIndex)}
-            disabled={appUpdate.busy}
-            onClick={appUpdate.run}
-          >
-            <Download size={16} /> {appUpdate.label}
-          </button>
-        </div>
-      )}
       </>}
 
       {/* Display & Audio */}

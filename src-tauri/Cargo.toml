@@ -1,6 +1,6 @@
 [package]
 name = "bigscreen-tv"
-version = "0.1.7"
+version = "0.1.8"
 description = "PS5 / Apple TV style 10-foot launcher & gamepad control hub for Windows"
 authors = ["BigScreen"]
 edition = "2021"

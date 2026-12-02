@@ -4,7 +4,7 @@
   <p><strong>面向 Windows 客厅大屏的 PS5 / Apple TV 风格 10-foot 启动器与手柄控制中心</strong></p>
 
   <p>
-    <a href="https://github.com/TomNick777/bigscreen-tv/releases"><img src="https://img.shields.io/badge/version-v0.1.7-blue.svg" alt="Version" /></a>
+    <a href="https://github.com/TomNick777/bigscreen-tv/releases"><img src="https://img.shields.io/badge/version-v0.1.8-blue.svg" alt="Version" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Tauri-2.x-24C8DB.svg" alt="Tauri 2" />
     <img src="https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB.svg" alt="React 18 + TypeScript" />

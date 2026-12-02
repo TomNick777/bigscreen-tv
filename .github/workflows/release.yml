@@ -23,10 +23,8 @@ jobs:
       - name: Configure signed GitHub updates
         shell: pwsh
         env:
-          UPDATER_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
-          if (-not $env:UPDATER_PUBLIC_KEY) { throw 'Set the TAURI_SIGNING_PUBLIC_KEY repository variable.' }
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Set the TAURI_SIGNING_PRIVATE_KEY repository secret.' }
           $path = 'src-tauri/tauri.conf.json'
           $config = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
@@ -35,12 +33,6 @@ jobs:
           }
           $config.bundle.createUpdaterArtifacts = $true
           $config.bundle.targets = @('nsis')
-          $config.plugins = @{
-            updater = @{
-              pubkey = $env:UPDATER_PUBLIC_KEY.Trim()
-              endpoints = @("https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json")
-            }
-          }
           ConvertTo-Json -InputObject $config -Depth 20 | Set-Content $path -Encoding utf8
       - uses: tauri-apps/tauri-action@v0
         env:
