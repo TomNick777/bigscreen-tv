@@ -68,6 +68,7 @@ fn lan_address() -> Result<Ipv4Addr, String> {
 
 #[tauri::command]
 pub async fn start_mobile_settings(app: AppHandle) -> Result<Pairing, String> {
+    crate::peer::require_secure_transport()?;
     let listener = TcpListener::bind((lan_address()?, 0))
         .await
         .map_err(|error| error.to_string())?;
@@ -296,13 +297,29 @@ async fn update_settings(
                 item.password.clone_from(&existing.password);
             }
         }
+        let shared_changed = stored.shared_profile() != config.shared_profile();
+        if shared_changed {
+            config.bump_shared_revision(stored.shared_config_rev);
+        }
         save_config_to_disk(&config).map_err(server_error)?;
         if stored.network_shares != config.network_shares || stored.tmdb_api_key != config.tmdb_api_key {
             server.app.state::<crate::media_scrape::MediaScraper>().rescan();
         }
         *stored = config.clone();
-        config
+        (config, shared_changed)
     };
+    let (saved, shared_changed) = saved;
+    if shared_changed {
+        let peer_state = server.app.state::<crate::peer::PeerState>();
+        peer_state.refresh_mdns_registration(
+            saved.host_enabled,
+            saved.shared_config_rev,
+            saved.shared_config_updated_at,
+        );
+        if saved.auto_sync_config {
+            peer_state.push_shared_config_to_peers(server.app.clone());
+        }
+    }
     let _ = server.app.emit_to("main", "settings:changed", ());
     Ok(Json(visible_config(&saved)))
 }

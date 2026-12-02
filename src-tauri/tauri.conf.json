@@ -19,6 +19,7 @@
         "fullscreen": true,
         "decorations": false,
         "resizable": true,
+        "visible": false,
         "backgroundColor": "#090b10"
       },
       {

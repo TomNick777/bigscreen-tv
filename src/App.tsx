@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, clearMediaLibraryCache, isTauriEnv } from "./api/tauri";
 import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
-import type { AppConfig, GameEntry, MediaItem, PlaybackSelection, TabId, TvAction, WatchProgress } from "./types";
+import type { AppConfig, ConfigSyncedEvent, GameEntry, MediaItem, PendingTrustRequest, PlaybackSelection, TabId, TrustResultEvent, TvAction, WatchProgress } from "./types";
 import { findNextFocusable } from "./utils/spatialNav";
 import { mediaSources } from "./utils/mediaLibrary";
 import { tvSound } from "./utils/sound";
@@ -40,6 +40,7 @@ export const App: React.FC = () => {
   const [clock, setClock] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [trustRequests, setTrustRequests] = useState<PendingTrustRequest[]>([]);
   const [playback, setPlayback] = useState<(PlaybackSelection & { alreadyOpen?: boolean }) | null>(null);
   const [watchProgress, setWatchProgress] = useState<WatchProgress>({});
   const content = useRef<HTMLElement>(null);
@@ -116,6 +117,38 @@ export const App: React.FC = () => {
     });
     return () => { void subscription.then(unlisten => unlisten()); };
   }, [loadConfig]);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    void api.getPendingTrustRequests().then(setTrustRequests).catch(() => {});
+    const subReq = listen<PendingTrustRequest>("peer:trust-request", (event) => {
+      setTrustRequests((prev) => [
+        ...prev.filter((item) => item.request_id !== event.payload.request_id),
+        event.payload,
+      ]);
+    });
+    const subRes = listen<TrustResultEvent>("peer:trust-result", (event) => {
+      notify(event.payload.message);
+    });
+    const subSync = listen<ConfigSyncedEvent>("peer:config-synced", (event) => {
+      notify(`已从 ${event.payload.from_device_name} 自动同步共享配置`);
+    });
+    return () => {
+      void subReq.then((unlisten) => unlisten());
+      void subRes.then((unlisten) => unlisten());
+      void subSync.then((unlisten) => unlisten());
+    };
+  }, [notify]);
+
+  const handleRespondTrust = useCallback(async (requestId: string, accept: boolean) => {
+    try {
+      await api.respondPeerTrust(requestId, accept);
+      setTrustRequests((prev) => prev.filter((item) => item.request_id !== requestId));
+      notify(accept ? "已信任该设备" : "已拒绝设备信任请求");
+    } catch (error) {
+      notify(`处理信任请求失败：${String(error)}`);
+    }
+  }, [notify]);
 
   useEffect(() => {
     const el = document.querySelector(`[data-tv-idx="${bodyFocusIdx}"]`);
@@ -388,6 +421,53 @@ export const App: React.FC = () => {
       {toast && (
         <div role="status" className="tv-toast">
           {toast}
+        </div>
+      )}
+
+      {trustRequests[0] && (
+        <div
+          className="shortcuts-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="设备互信请求"
+        >
+          <div className="shortcuts-modal" style={{ maxWidth: 480 }}>
+            <h2 style={{ margin: "0 0 10px", fontSize: 22 }}>收到设备互信请求</h2>
+            <p style={{ margin: "0 0 16px", color: "var(--text-secondary)", lineHeight: 1.6 }}>
+              局域网设备 <strong>{trustRequests[0].from_device_name}</strong> ({trustRequests[0].from_ip}) 请求与本机建立互信。请核对对方屏幕上的 6 位验证码：
+            </p>
+            <div
+              style={{
+                fontSize: 34,
+                fontWeight: 800,
+                letterSpacing: "0.22em",
+                textAlign: "center",
+                padding: "14px 20px",
+                borderRadius: 14,
+                background: "rgba(96, 165, 250, 0.14)",
+                border: "1px solid rgba(96, 165, 250, 0.35)",
+                marginBottom: 20,
+              }}
+            >
+              {trustRequests[0].code}
+            </div>
+            <div className="tv-page-actions" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="tv-btn"
+                onClick={() => handleRespondTrust(trustRequests[0].request_id, false)}
+              >
+                拒绝
+              </button>
+              <button
+                type="button"
+                className="tv-btn primary"
+                onClick={() => handleRespondTrust(trustRequests[0].request_id, true)}
+              >
+                信任此设备
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

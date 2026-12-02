@@ -4,7 +4,8 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::State;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +31,7 @@ impl Default for DisplaySettings {
 #[serde(default)]
 pub struct ToolPaths {
     pub moonlight_path: Option<String>,
+    pub apollo_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +54,7 @@ pub struct StreamingHost {
     pub apps: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaServerKind {
     Jellyfin,
@@ -60,7 +62,7 @@ pub enum MediaServerKind {
     Plex,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaServer {
     pub id: String,
     pub kind: MediaServerKind,
@@ -87,7 +89,7 @@ pub struct NetworkShare {
     pub password: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamingQuality {
     pub resolution: String,
@@ -101,6 +103,29 @@ impl Default for StreamingQuality {
             resolution: "1920x1080".to_string(),
             fps: 60,
             bitrate_kbps: 40000,
+        }
+    }
+}
+
+/// Subset of AppConfig synchronized across mutually trusted BigScreen peers.
+/// Hardware/machine-specific fields (display_settings, tools, custom_games,
+/// launch_mode, host_enabled, auto_sync_config) remain strictly local.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedConfig {
+    pub ui_sounds: bool,
+    pub theme: String,
+    pub home_layout: String,
+    pub streaming_quality: StreamingQuality,
+}
+
+impl Default for SharedConfig {
+    fn default() -> Self {
+        Self {
+            ui_sounds: true,
+            theme: "default".to_string(),
+            home_layout: "ps5".to_string(),
+            streaming_quality: StreamingQuality::default(),
         }
     }
 }
@@ -121,6 +146,12 @@ pub struct AppConfig {
     /// "ps5" | "shelves"
     pub home_layout: String,
     pub streaming_quality: StreamingQuality,
+    /// "tv" | "tray"
+    pub launch_mode: String,
+    pub host_enabled: bool,
+    pub auto_sync_config: bool,
+    pub shared_config_rev: u64,
+    pub shared_config_updated_at: i64,
 }
 
 impl Default for AppConfig {
@@ -137,7 +168,50 @@ impl Default for AppConfig {
             theme: "default".to_string(),
             home_layout: "ps5".to_string(),
             streaming_quality: StreamingQuality::default(),
+            launch_mode: "tv".to_string(),
+            host_enabled: false,
+            auto_sync_config: false,
+            shared_config_rev: 0,
+            shared_config_updated_at: 0,
         }
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl AppConfig {
+    pub fn shared_profile(&self) -> SharedConfig {
+        SharedConfig {
+            ui_sounds: self.ui_sounds,
+            theme: self.theme.clone(),
+            home_layout: self.home_layout.clone(),
+            streaming_quality: self.streaming_quality.clone(),
+        }
+    }
+
+    pub fn has_meaningful_shared_config(&self) -> bool {
+        self.shared_profile() != SharedConfig::default()
+    }
+
+    pub fn bump_shared_revision(&mut self, baseline_rev: u64) {
+        self.shared_config_rev = self.shared_config_rev.max(baseline_rev).saturating_add(1);
+        self.shared_config_updated_at = now_unix_ms();
+    }
+
+    pub fn apply_shared_profile(&mut self, shared: &SharedConfig, rev: u64, updated_at: i64) -> bool {
+        let changed = self.shared_profile() != *shared;
+        self.ui_sounds = shared.ui_sounds;
+        self.theme = shared.theme.clone();
+        self.home_layout = shared.home_layout.clone();
+        self.streaming_quality = shared.streaming_quality.clone();
+        self.shared_config_rev = rev;
+        self.shared_config_updated_at = updated_at;
+        changed
     }
 }
 
@@ -155,7 +229,13 @@ pub fn config_file_path() -> PathBuf {
 }
 
 pub fn load_config_from_disk() -> Result<AppConfig, String> {
-    read_config(&config_file_path())
+    let mut cfg = read_config(&config_file_path())?;
+    if cfg.shared_config_rev == 0 && cfg.has_meaningful_shared_config() {
+        cfg.shared_config_rev = 1;
+        cfg.shared_config_updated_at = now_unix_ms();
+        let _ = save_config_to_disk(&cfg);
+    }
+    Ok(cfg)
 }
 
 fn read_config(path: &Path) -> Result<AppConfig, String> {
@@ -193,13 +273,15 @@ pub fn get_config(state: State<'_, ConfigState>) -> Result<AppConfig, String> {
 
 #[tauri::command]
 pub fn save_config(
+    app: AppHandle,
     config: AppConfig,
     previous: Option<AppConfig>,
     state: State<'_, ConfigState>,
     scraper: State<'_, crate::media_scrape::MediaScraper>,
+    peer_state: State<'_, crate::peer::PeerState>,
 ) -> Result<AppConfig, String> {
     let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    let config = match previous {
+    let mut config = match previous {
         Some(previous) => {
             let mut current = serde_json::to_value(&*guard).map_err(|e| e.to_string())?;
             let previous = serde_json::to_value(previous).map_err(|e| e.to_string())?;
@@ -209,11 +291,43 @@ pub fn save_config(
         }
         None => config,
     };
+    let shared_changed = guard.shared_profile() != config.shared_profile();
+    if shared_changed {
+        config.bump_shared_revision(guard.shared_config_rev);
+    } else {
+        // Keep current backend revision metadata intact
+        config.shared_config_rev = guard.shared_config_rev;
+        config.shared_config_updated_at = guard.shared_config_updated_at;
+    }
     save_config_to_disk(&config)?;
     let rescan = guard.network_shares != config.network_shares || guard.tmdb_api_key != config.tmdb_api_key;
+    let host_changed = guard.host_enabled != config.host_enabled;
     *guard = config.clone();
+    drop(guard);
     if rescan {
         scraper.rescan();
+    }
+    if host_changed || shared_changed {
+        peer_state.refresh_mdns_registration(
+            config.host_enabled,
+            config.shared_config_rev,
+            config.shared_config_updated_at,
+        );
+    }
+    if host_changed {
+        let host_enabled = config.host_enabled;
+        let engine_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let engine = engine_app.state::<crate::host_engine::HostEngineState>();
+            if host_enabled {
+                let _ = engine.ensure_running(&engine_app).await;
+            } else {
+                engine.stop().await;
+            }
+        });
+    }
+    if shared_changed && config.auto_sync_config {
+        peer_state.push_shared_config_to_peers(app);
     }
     Ok(config)
 }
@@ -255,5 +369,42 @@ mod tests {
         config.ui_sounds = false;
         write_config(&path, &config).unwrap();
         assert!(!read_config(&path).unwrap().ui_sounds);
+    }
+
+    #[test]
+    fn applying_shared_profile_preserves_local_only_settings() {
+        let mut local = AppConfig::default();
+        local.launch_mode = "tray".into();
+        local.host_enabled = true;
+        local.display_settings.tv_monitor_name = Some("DISPLAY2".into());
+        local.tools.moonlight_path = Some("C:\\Moonlight.exe".into());
+
+        let mut remote_shared: SharedConfig = serde_json::from_value(serde_json::json!({
+            "tmdb_api_key": "ignored", "network_shares": [], "media_servers": [], "tools": {}
+        })).unwrap();
+        local.tmdb_api_key = Some("secret-key".into());
+        remote_shared.home_layout = "shelves".into();
+        remote_shared.streaming_quality.fps = 120;
+
+        local.network_shares.push(NetworkShare {
+            id: "share".into(), kind: NetworkShareKind::Smb, name: "Media".into(),
+            path: "local-path".into(), username: None, password: Some("local-only".into()),
+        });
+        let fields = serde_json::to_value(local.shared_profile()).unwrap();
+        for key in ["media_servers", "network_shares", "tmdb_api_key", "tools", "custom_games"] {
+            assert!(fields.get(key).is_none());
+        }
+        let changed = local.apply_shared_profile(&remote_shared, 5, 1_700_000_000_000);
+        assert!(changed);
+        assert_eq!(local.tmdb_api_key.as_deref(), Some("secret-key"));
+        assert_eq!(local.network_shares[0].password.as_deref(), Some("local-only"));
+        assert_eq!(local.home_layout, "shelves");
+        assert_eq!(local.streaming_quality.fps, 120);
+        assert_eq!(local.shared_config_rev, 5);
+        // Local-only fields untouched
+        assert_eq!(local.launch_mode, "tray");
+        assert!(local.host_enabled);
+        assert_eq!(local.display_settings.tv_monitor_name.as_deref(), Some("DISPLAY2"));
+        assert_eq!(local.tools.moonlight_path.as_deref(), Some("C:\\Moonlight.exe"));
     }
 }

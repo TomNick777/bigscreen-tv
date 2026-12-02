@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 #[derive(Default)]
-pub struct StreamSession(tokio::sync::Mutex<()>);
+pub struct StreamSession(pub(crate) tokio::sync::Mutex<()>);
 
 #[derive(Serialize)]
 pub struct DiscoveredHost {
@@ -115,7 +115,7 @@ pub async fn fetch_moonlight_apps(
     list_apps(&moonlight_path(&cfg_state)?, &host).await
 }
 
-async fn list_apps(moonlight: &str, host: &str) -> Result<Vec<String>, String> {
+pub(crate) async fn list_apps(moonlight: &str, host: &str) -> Result<Vec<String>, String> {
     let mut command = Command::new(moonlight);
     command.args(["list", "--", host]).kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(15), command.output())
@@ -181,7 +181,17 @@ pub async fn launch_moonlight_stream(
     tracker: State<'_, ProcessTracker>,
     session: State<'_, StreamSession>,
 ) -> Result<bool, String> {
-    let moonlight = moonlight_path(&cfg_state)?;
+    launch_stream_session(&host, app_name, &cfg_state, &tracker, &session).await
+}
+
+pub(crate) async fn launch_stream_session(
+    host: &str,
+    app_name: Option<String>,
+    cfg_state: &ConfigState,
+    tracker: &ProcessTracker,
+    session: &StreamSession,
+) -> Result<bool, String> {
+    let moonlight = moonlight_path(cfg_state)?;
     let quality = {
         let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
         cfg.streaming_quality.clone()
@@ -202,7 +212,7 @@ pub async fn launch_moonlight_stream(
             "--bitrate",
             &quality.bitrate_kbps.to_string(),
             "--",
-            &host,
+            host,
             app,
         ]);
         format!("Moonlight: {app} ({host})")

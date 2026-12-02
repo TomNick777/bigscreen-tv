@@ -1,6 +1,7 @@
 mod config;
 mod gamepad;
 mod games;
+mod host_engine;
 mod libvlc_engine;
 mod media_artwork;
 mod media_details;
@@ -9,6 +10,7 @@ mod media_scrape;
 mod media_server;
 mod mobile_settings;
 mod nas_media;
+mod peer;
 mod smb_library;
 mod streaming;
 mod tools_manager;
@@ -19,8 +21,10 @@ use config::{load_config_from_disk, ConfigState};
 use gamepad::{start_gamepad_loop, GamepadState};
 use games::ProcessTracker;
 use std::sync::Mutex;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
-use windows_sys::{apply_tv_environment_on_startup, restore_environment_on_exit, SystemBackupState};
+use windows_sys::{restore_environment_on_exit, SystemBackupState};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -43,30 +47,92 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
 
+    let start_in_tray = std::env::args().any(|arg| arg == "--tray" || arg == "--minimized")
+        || initial_config.launch_mode == "tray";
+    let start_host_engine = initial_config.host_enabled;
+
     builder
         .manage(ConfigState(Mutex::new(initial_config)))
         .manage(SystemBackupState::default())
         .manage(GamepadState::default())
         .manage(ProcessTracker::default())
         .manage(streaming::StreamSession::default())
+        .manage(host_engine::HostEngineState::default())
         .manage(web_viewer::WebViewerState::default())
         .manage(mobile_settings::MobileSettings::default())
+        .manage(peer::PeerState::new())
         .manage(media_player::MediaPlayerState::new(&config::app_data_dir()))
         .manage(media_scrape::MediaScraper::new(&config::app_data_dir()))
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
-            apply_tv_environment_on_startup(&handle);
+
+            let show_item = MenuItem::with_id(app, "tray_show", "打开 BigScreen TV", true, None::<&str>)?;
+            let hide_item = MenuItem::with_id(app, "tray_hide", "隐藏到托盘", true, None::<&str>)?;
+            let separator = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "退出 BigScreen TV", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &hide_item, &separator, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&menu)
+                .tooltip("BigScreen TV")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "tray_show" => windows_sys::show_main_window(app),
+                    "tray_hide" => windows_sys::hide_to_tray(app.clone()),
+                    "tray_quit" => windows_sys::exit_to_desktop(app.clone()),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        windows_sys::show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app)?;
+
+            if !start_in_tray {
+                windows_sys::show_main_window(&handle);
+            }
+
             let gamepad_state = app.state::<GamepadState>();
             start_gamepad_loop(handle.clone(), &gamepad_state);
             media_scrape::start(handle.clone());
-            games::start_process_watcher(handle);
+            games::start_process_watcher(handle.clone());
+            peer::start(handle.clone());
+            if start_host_engine {
+                let engine_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let engine = engine_handle.state::<host_engine::HostEngineState>();
+                    let _ = engine.ensure_running(&engine_handle).await;
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
-                    media_player::remember_before_exit(window.app_handle());
-                    restore_environment_on_exit(window.app_handle());
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let close_to_tray = window
+                        .app_handle()
+                        .state::<ConfigState>()
+                        .0
+                        .lock()
+                        .map(|c| c.launch_mode == "tray")
+                        .unwrap_or(false);
+                    if close_to_tray {
+                        api.prevent_close();
+                        windows_sys::hide_to_tray(window.app_handle().clone());
+                    } else {
+                        host_engine::stop_managed_blocking(window.app_handle());
+                        media_player::remember_before_exit(window.app_handle());
+                        restore_environment_on_exit(window.app_handle());
+                    }
                 }
             }
         })
@@ -84,6 +150,7 @@ pub fn run() {
             windows_sys::set_master_volume,
             windows_sys::adjust_master_volume,
             windows_sys::exit_to_desktop,
+            windows_sys::hide_to_tray,
             windows_sys::system_sleep,
             windows_sys::system_shutdown,
             windows_sys::toggle_overlay,
@@ -131,6 +198,23 @@ pub fn run() {
             media_server::fetch_media_segments,
             tools_manager::detect_tools,
             tools_manager::download_tool,
+            peer::get_local_peer_info,
+            peer::update_local_device_name,
+            peer::list_peers,
+            peer::get_pending_trust_requests,
+            peer::request_peer_trust,
+            peer::respond_peer_trust,
+            peer::remove_trusted_peer,
+            peer::sync_peer_config,
+            peer::fetch_peer_stream_apps,
+            peer::connect_peer_stream,
+            host_engine::get_host_engine_status,
+            host_engine::start_host_engine,
+            host_engine::stop_host_engine,
+            host_engine::get_host_environment,
+            host_engine::set_windows_auto_start,
+            host_engine::install_vigembus_driver,
+            host_engine::install_apollo_service_and_vdd,
         ])
         .run(context)
         .expect("error while running BigScreen TV");

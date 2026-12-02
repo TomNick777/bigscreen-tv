@@ -6,6 +6,9 @@ import type {
   DisplayInfo,
   FileEpisodeDetails,
   GameEntry,
+  HostEngineStatus,
+  HostEnvironmentStatus,
+  LocalPeerInfo,
   MediaItem,
   MediaMetadata,
   MediaPlayerAction,
@@ -14,6 +17,9 @@ import type {
   MediaScrapeProgress,
   MediaSegment,
   MediaTrackKind,
+  PeerSyncResult,
+  PeerView,
+  PendingTrustRequest,
   PlaybackSelection,
   ShareEntry,
   TmdbSearchResult,
@@ -34,6 +40,7 @@ const defaultConfig: AppConfig = {
   },
   tools: {
     moonlight_path: null,
+    apollo_path: null,
   },
   custom_games: [],
   streaming_hosts: [],
@@ -48,6 +55,9 @@ const defaultConfig: AppConfig = {
     fps: 60,
     bitrate_kbps: 40000,
   },
+  launch_mode: "tv",
+  host_enabled: false,
+  auto_sync_config: true,
 };
 
 async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>, fallback?: T): Promise<T> {
@@ -123,6 +133,7 @@ export const api = {
   setMasterVolume: (level: number) => safeInvoke<void>("set_master_volume", { level }),
   adjustMasterVolume: (delta: number) => safeInvoke<void>("adjust_master_volume", { delta }),
   exitToDesktop: () => safeInvoke<void>("exit_to_desktop"),
+  hideToTray: () => safeInvoke<void>("hide_to_tray"),
   systemSleep: () => safeInvoke<void>("system_sleep"),
   systemShutdown: () => safeInvoke<void>("system_shutdown"),
   toggleOverlay: (show?: boolean) => safeInvoke<boolean>("toggle_overlay", { show }),
@@ -231,4 +242,43 @@ export const api = {
 
   detectTools: () => safeInvoke<ToolStatus[]>("detect_tools", undefined, []),
   downloadTool: (tool: string) => safeInvoke<string>("download_tool", { tool }),
+
+  getLocalPeerInfo: () =>
+    safeInvoke<LocalPeerInfo | null>("get_local_peer_info", undefined, null),
+  updateLocalDeviceName: (name: string) =>
+    safeInvoke<LocalPeerInfo>("update_local_device_name", { name }),
+  listPeers: () => safeInvoke<PeerView[]>("list_peers", undefined, []),
+  getPendingTrustRequests: () =>
+    safeInvoke<PendingTrustRequest[]>("get_pending_trust_requests", undefined, []),
+  requestPeerTrust: (peer: Pick<PeerView, "node_id" | "device_name" | "ip" | "port" | "mac">) =>
+    safeInvoke<string>("request_peer_trust", {
+      nodeId: peer.node_id,
+      deviceName: peer.device_name,
+      ip: peer.ip,
+      port: peer.port,
+      mac: peer.mac,
+    }),
+  respondPeerTrust: (requestId: string, accept: boolean) =>
+    safeInvoke<void>("respond_peer_trust", { requestId, accept }),
+  removeTrustedPeer: (nodeId: string) =>
+    safeInvoke<void>("remove_trusted_peer", { nodeId }),
+  syncPeerConfig: (nodeId: string) =>
+    safeInvoke<PeerSyncResult>("sync_peer_config", { nodeId }),
+  fetchPeerStreamApps: (nodeId: string) =>
+    safeInvoke<string[]>("fetch_peer_stream_apps", { nodeId }, []),
+  connectPeerStream: (nodeId: string, appName?: string) =>
+    safeInvoke<boolean>("connect_peer_stream", {
+      nodeId,
+      appName: appName || null,
+    }),
+  getHostEngineStatus: () =>
+    safeInvoke<HostEngineStatus | null>("get_host_engine_status", undefined, null),
+  startHostEngine: () => safeInvoke<HostEngineStatus>("start_host_engine"),
+  stopHostEngine: () => safeInvoke<HostEngineStatus>("stop_host_engine"),
+  getHostEnvironment: () =>
+    safeInvoke<HostEnvironmentStatus | null>("get_host_environment", undefined, null),
+  setWindowsAutoStart: (enabled: boolean, trayMode: boolean) =>
+    safeInvoke<HostEnvironmentStatus>("set_windows_auto_start", { enabled, trayMode }),
+  installVigembusDriver: () => safeInvoke<string>("install_vigembus_driver"),
+  installApolloServiceAndVdd: () => safeInvoke<string>("install_apollo_service_and_vdd"),
 };

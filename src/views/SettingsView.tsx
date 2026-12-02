@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from "react";
-import { Check, CheckCircle2, Download, Image, LayoutGrid, Monitor, Plus, RefreshCw, Save, QrCode, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
+import { Check, CheckCircle2, Download, Image, LayoutGrid, Minimize2, Monitor, Plus, RefreshCw, Save, QrCode, Trash2, Volume2, Wifi, Wrench } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { version } from "../../package.json";
 import { api, isTauriEnv } from "../api/tauri";
 import { clearPosterCache } from "./MediaPoster";
-import { MobilePairing } from "./MobilePairing";
+
 import { useSecondaryNav } from "../hooks/useSecondaryNav";
 import type { useAppUpdate } from "../hooks/useAppUpdate";
 import type {
@@ -12,9 +12,13 @@ import type {
   AudioDeviceInfo,
   DisplayInfo,
   DownloadProgress,
+  HomeLayoutId,
+  HostEngineStatus,
+  HostEnvironmentStatus,
+  LaunchMode,
+  LocalPeerInfo,
   MediaServerKind,
   NetworkShareKind,
-  HomeLayoutId,
   ToolStatus,
 } from "../types";
 
@@ -49,6 +53,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [downloading, setDownloading] = useState<Record<string, DownloadProgress>>({});
   const [manualPaths, setManualPaths] = useState<Record<string, string>>({});
   const [tmdbKey, setTmdbKey] = useState(config.tmdb_api_key ?? "");
+  const [localPeer, setLocalPeer] = useState<LocalPeerInfo | null>(null);
+  const [deviceNameInput, setDeviceNameInput] = useState("");
+  const [hostStatus, setHostStatus] = useState<HostEngineStatus | null>(null);
+  const [hostEnv, setHostEnv] = useState<HostEnvironmentStatus | null>(null);
+  const [togglingHost, setTogglingHost] = useState(false);
+  const [installingDriver, setInstallingDriver] = useState<string | null>(null);
 
   // Media server form
   const [srvKind, setSrvKind] = useState<MediaServerKind>("jellyfin");
@@ -84,6 +94,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     void refreshSystem().catch(error => onNotify(String(error)));
+    if (!mobileDevices) {
+      void api.getLocalPeerInfo().then((info) => {
+        if (info) {
+          setLocalPeer(info);
+          setDeviceNameInput(info.device_name);
+        }
+      }).catch(() => {});
+      void api.getHostEngineStatus().then(setHostStatus).catch(() => {});
+      void api.getHostEnvironment().then(setHostEnv).catch(() => {});
+    }
     let unlisten: (() => void) | undefined;
     if (isTauriEnv()) {
       listen<DownloadProgress>("tool:download-progress", (e) => {
@@ -117,6 +137,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const path = await api.downloadTool(toolId);
       setTools(previous => previous.map(tool => tool.id === toolId ? { ...tool, installed: true, path } : tool));
       setManualPaths(previous => ({ ...previous, [toolId]: path }));
+      if (toolId === "apollo") {
+        void api.getHostEngineStatus().then(setHostStatus).catch(() => {});
+      }
       onNotify(`${toolId} 下载并配置完成`);
     } catch (e) {
       onNotify(`下载失败: ${String(e)}`);
@@ -133,9 +156,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const pathVal = manualPaths[toolId]?.trim() || null;
     const nextTools = { ...config.tools };
     if (toolId === "moonlight") nextTools.moonlight_path = pathVal;
+    if (toolId === "apollo") nextTools.apollo_path = pathVal;
     if (!await saveConfig({ ...config, tools: nextTools })) return;
-    if (!mobileDevices) await refreshSystem();
+    if (!mobileDevices) {
+      await refreshSystem();
+      void api.getHostEngineStatus().then(setHostStatus).catch(() => {});
+      void api.getHostEnvironment().then(setHostEnv).catch(() => {});
+    }
     onNotify(`已保存 ${toolId} 路径`);
+  };
+
+  const handleToggleHostEnabled = async (enabled: boolean) => {
+    setTogglingHost(true);
+    try {
+      if (!await saveConfig({ ...config, host_enabled: enabled })) return;
+      if (enabled) {
+        try {
+          const st = await api.startHostEngine();
+          setHostStatus(st);
+          onNotify("已开启被控并启动托管 Apollo 主机引擎");
+        } catch (err) {
+          onNotify(`已开启被控开关，但启动 Apollo 失败：${String(err)}`);
+          void api.getHostEngineStatus().then(setHostStatus).catch(() => {});
+        }
+      } else {
+        const st = await api.stopHostEngine();
+        setHostStatus(st);
+        onNotify("已关闭被控并停止托管 Apollo 主机引擎");
+      }
+    } finally {
+      setTogglingHost(false);
+    }
   };
 
   const handleAddServer = async (e: React.FormEvent) => {
@@ -203,6 +254,76 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleSelectLaunchMode = async (nextMode: LaunchMode) => {
+    if ((config.launch_mode ?? "tv") === nextMode) return;
+    if (await saveConfig({ ...config, launch_mode: nextMode })) {
+      if (!mobileDevices && hostEnv?.auto_start_enabled) {
+        void api.setWindowsAutoStart(true, nextMode === "tray").then(setHostEnv).catch(() => {});
+      }
+      onNotify(nextMode === "tray" ? "已设为托盘后台模式（关闭窗口将最小化到托盘）" : "已设为 TV 全屏模式");
+    }
+  };
+
+  const handleToggleAutoStart = async (enabled: boolean) => {
+    try {
+      const trayMode = (config.launch_mode ?? "tv") === "tray";
+      const updated = await api.setWindowsAutoStart(enabled, trayMode);
+      setHostEnv(updated);
+      onNotify(
+        enabled
+          ? trayMode
+            ? "已开启开机自动启动（托盘静默后台）"
+            : "已开启开机自动启动（TV 全屏模式）"
+          : "已关闭开机自动启动"
+      );
+    } catch (error) {
+      onNotify(`设置开机自启失败：${String(error)}`);
+    }
+  };
+
+  const handleInstallDriver = async (kind: "vigembus" | "apollo-vdd") => {
+    setInstallingDriver(kind);
+    try {
+      const msg =
+        kind === "vigembus"
+          ? await api.installVigembusDriver()
+          : await api.installApolloServiceAndVdd();
+      onNotify(`${msg}，安装完成后点击「重新检测」刷新状态`);
+    } catch (error) {
+      onNotify(`引导安装失败：${String(error)}`);
+    } finally {
+      setInstallingDriver(null);
+    }
+  };
+
+  const refreshHostEnvironment = async () => {
+    try {
+      const [status, env] = await Promise.all([
+        api.getHostEngineStatus(),
+        api.getHostEnvironment(),
+      ]);
+      setHostStatus(status);
+      setHostEnv(env);
+      onNotify("已刷新主机驱动与服务状态");
+    } catch (error) {
+      onNotify(`检测失败：${String(error)}`);
+    }
+  };
+
+  const handleSaveDeviceName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = deviceNameInput.trim();
+    if (!trimmed) return;
+    try {
+      const updated = await api.updateLocalDeviceName(trimmed);
+      setLocalPeer(updated);
+      setDeviceNameInput(updated.device_name);
+      onNotify(`本机设备名称已更新为「${updated.device_name}」`);
+    } catch (error) {
+      onNotify(`更新设备名称失败：${String(error)}`);
+    }
+  };
+
   const sections = [
     { id: "pairing", label: "常规与配对", icon: <QrCode size={17} /> },
     { id: "display", label: "显示与音频", icon: <Monitor size={17} /> },
@@ -221,9 +342,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   let idx = showAll ? 0 : sections.length;
   const updateIndex = !showAll && appUpdate?.enabled && activeId === "pairing" ? idx++ : -1;
-  const pairingIndex = mobileDevices ? -1 : (showAll || activeId === "pairing") ? idx++ : -1;
   const layoutPs5Index = (showAll || activeId === "pairing") ? idx++ : -1;
   const layoutShelvesIndex = (showAll || activeId === "pairing") ? idx++ : -1;
+  const launchTvIndex = (showAll || activeId === "pairing") ? idx++ : -1;
+  const launchTrayIndex = (showAll || activeId === "pairing") ? idx++ : -1;
+  const hideTrayIndex = !mobileDevices && (showAll || activeId === "pairing") ? idx++ : -1;
   const refreshIndex = (showAll || activeId === "display") ? idx++ : -1;
   const switchIndex = (showAll || activeId === "display") ? idx++ : -1;
 
@@ -270,7 +393,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       )}
-      {!mobileDevices && <MobilePairing index={pairingIndex} focused={focusIndex === pairingIndex} onFocus={onFocus} />}
+      {!mobileDevices && <p>手机扫码设置已停用，请在本机编辑设置。</p>}
       <div className="tv-panel">
         <div className="settings-panel-heading">
           <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
@@ -319,6 +442,252 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             );
           })}
         </div>
+      </div>
+
+      <div className="tv-panel">
+        <div className="settings-panel-heading">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700 }}>
+            <Minimize2 size={22} color="#60a5fa" /> 运行模式与设备互联
+          </div>
+          {!mobileDevices && (
+            <button
+              type="button"
+              data-tv-idx={hideTrayIndex}
+              className={`tv-btn ${focusIndex === hideTrayIndex ? "focused" : ""}`}
+              onMouseEnter={() => onFocus(hideTrayIndex)}
+              onClick={() => void api.hideToTray()}
+            >
+              <Minimize2 size={16} /> 立即隐藏到托盘
+            </button>
+          )}
+        </div>
+        <div className="layout-options-grid" role="radiogroup" aria-label="启动模式">
+          {(
+            [
+              {
+                id: "tv" as LaunchMode,
+                idx: launchTvIndex,
+                title: "TV 全屏模式",
+                desc: "适合客厅主机：启动直接全屏并按设置切换电视显示与音频",
+              },
+              {
+                id: "tray" as LaunchMode,
+                idx: launchTrayIndex,
+                title: "托盘后台模式",
+                desc: "适合书房/主力机：启动静默驻留托盘，不抢占桌面，保持局域网互联在线",
+              },
+            ] as const
+          ).map((opt) => {
+            const selected = (config.launch_mode ?? "tv") === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                data-tv-idx={opt.idx}
+                className={`layout-option-card ${selected ? "selected" : ""} ${focusIndex === opt.idx ? "focused" : ""}`}
+                onMouseEnter={() => onFocus(opt.idx)}
+                onClick={() => handleSelectLaunchMode(opt.id)}
+              >
+                <div className="layout-option-head">
+                  <span className="layout-option-title">{opt.title}</span>
+                  {selected && (
+                    <span className="layout-option-badge">
+                      <Check size={13} /> 当前使用
+                    </span>
+                  )}
+                </div>
+                <div className="layout-option-desc">{opt.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        <label style={{ display: "flex", alignItems: "flex-start", gap: 10, marginTop: 16, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={config.host_enabled ?? false}
+            disabled={togglingHost}
+            onChange={(e) => void handleToggleHostEnabled(e.target.checked)}
+            style={{ marginTop: 3 }}
+          />
+          <div style={{ flex: 1 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 15, fontWeight: 600 }}>允许其他设备串流此电脑（托管 Apollo 主机）</span>
+              {!mobileDevices && hostStatus && (
+                <span
+                  style={{
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    background: hostStatus.running
+                      ? "rgba(52, 211, 153, 0.2)"
+                      : hostStatus.installed
+                        ? "rgba(148, 163, 184, 0.2)"
+                        : "rgba(251, 191, 36, 0.2)",
+                    color: hostStatus.running
+                      ? "#34d399"
+                      : hostStatus.installed
+                        ? "#94a3b8"
+                        : "#fbbf24",
+                  }}
+                >
+                  {hostStatus.running ? "运行中" : hostStatus.installed ? "已安装 · 未运行" : "未安装 Apollo"}
+                </span>
+              )}
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+              开启后可通过 Moonlight 手动连接本机（独立隔离配置目录，不覆盖系统已有 Sunshine）。
+            </div>
+            {!mobileDevices && hostStatus && !hostStatus.installed && (
+              <div style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="tv-btn primary"
+                  disabled={Boolean(downloading.apollo)}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void handleDownloadTool("apollo");
+                  }}
+                >
+                  <Download size={15} /> {downloading.apollo ? "正在下载 Apollo…" : "Apollo 手动安装说明"}
+                </button>
+              </div>
+            )}
+          </div>
+        </label>
+
+        <label style={{ display: "flex", alignItems: "flex-start", gap: 10, marginTop: 14, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            disabled checked={false}
+            onChange={(e) =>
+              void saveConfig({ ...config, auto_sync_config: e.target.checked }).then((ok) => {
+                if (ok) {
+                  onNotify(e.target.checked ? "已开启互信设备自动静默同步配置" : "已关闭自动同步配置");
+                }
+              })
+            }
+            style={{ marginTop: 3 }}
+          />
+          <div>
+            <div style={{ fontSize: 15, fontWeight: 600 }}>互信设备间自动静默同步共享配置</div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+              设备间安全连接尚不可用，自动同步已停用。
+            </div>
+          </div>
+        </label>
+
+        {!mobileDevices && hostEnv && (
+          <>
+            <label style={{ display: "flex", alignItems: "flex-start", gap: 10, marginTop: 14, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={hostEnv.auto_start_enabled}
+                onChange={(e) => void handleToggleAutoStart(e.target.checked)}
+                style={{ marginTop: 3 }}
+              />
+              <div>
+                <div style={{ fontSize: 15, fontWeight: 600 }}>开机自动启动 BigScreen TV</div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                  自动跟随上方运行模式：{config.launch_mode === "tray" ? "开机静默最小化到系统托盘（--tray）" : "开机进入 TV 全屏界面"}。
+                </div>
+              </div>
+            </label>
+
+            <div
+              style={{
+                marginTop: 16,
+                padding: 14,
+                borderRadius: 12,
+                background: "rgba(15, 23, 42, 0.45)",
+                border: "1px solid rgba(148, 163, 184, 0.16)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 14, fontWeight: 700 }}>主机驱动与系统服务就绪检查</div>
+                <button type="button" className="tv-btn" style={{ padding: "6px 12px", fontSize: 13 }} onClick={() => void refreshHostEnvironment()}>
+                  <RefreshCw size={14} /> 重新检测
+                </button>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 13 }}>
+                  <strong>ViGEmBus 虚拟手柄驱动</strong>
+                  <span style={{ marginLeft: 8, color: hostEnv.vigembus_installed ? "#34d399" : "#fbbf24" }}>
+                    {hostEnv.vigembus_installed ? "已就绪" : "未安装（串流手柄输入必需）"}
+                  </span>
+                </div>
+                {!hostEnv.vigembus_installed && (
+                  <button
+                    type="button"
+                    className="tv-btn"
+                    style={{ padding: "6px 12px", fontSize: 13 }}
+                    disabled={installingDriver !== null}
+                    onClick={() => void handleInstallDriver("vigembus")}
+                  >
+                    <Download size={14} /> {installingDriver === "vigembus" ? "下载中…" : "ViGEmBus 手动安装说明"}
+                  </button>
+                )}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 13 }}>
+                  <strong>虚拟显示器驱动</strong>
+                  <span style={{ marginLeft: 8, color: hostEnv.vdd_installed ? "#34d399" : "#94a3b8" }}>
+                    {hostEnv.vdd_installed ? `已就绪 (${hostEnv.vdd_name ?? "VDD"})` : "未检测到（可选，用于自动匹配电视分辨率与 HDR）"}
+                  </span>
+                </div>
+                {(!hostEnv.vdd_installed || !hostEnv.service_registered) && (
+                  <button
+                    type="button"
+                    className="tv-btn"
+                    style={{ padding: "6px 12px", fontSize: 13 }}
+                    disabled={installingDriver !== null}
+                    onClick={() => void handleInstallDriver("apollo-vdd")}
+                  >
+                    <Download size={14} /> {installingDriver === "apollo-vdd" ? "下载中…" : "虚拟屏 / 系统服务安装说明"}
+                  </button>
+                )}
+              </div>
+
+              <div style={{ fontSize: 13 }}>
+                <strong>Windows 后台系统服务</strong>
+                <span style={{ marginLeft: 8, color: hostEnv.service_registered ? "#34d399" : "#94a3b8" }}>
+                  {hostEnv.service_registered
+                    ? "已注册（支持 UAC 弹窗与锁屏界面远程操控）"
+                    : "当前为便携托管模式（系统服务需手动安装）"}
+                </span>
+              </div>
+            </div>
+          </>
+        )}
+
+        {!mobileDevices && localPeer && (
+          <form onSubmit={handleSaveDeviceName} style={{ marginTop: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+              本机互联标识：{localPeer.ip ?? "未连入局域网"}:{localPeer.port || "--"}
+              {localPeer.mac ? ` · MAC ${localPeer.mac}` : ""}
+            </div>
+            <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+              <input
+                className="tv-input"
+                style={{ flex: "1 1 240px" }}
+                placeholder="输入本机在局域网中显示的设备名称"
+                value={deviceNameInput}
+                onChange={(e) => setDeviceNameInput(e.target.value)}
+              />
+              <button type="submit" className="tv-btn primary">
+                <Save size={16} /> 保存设备名
+              </button>
+            </div>
+          </form>
+        )}
       </div>
       </>}
 

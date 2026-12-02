@@ -120,6 +120,42 @@ impl MediaScraper {
         self.manual_matches.lock().unwrap().get(&target.key()).cloned()
     }
 
+    pub(crate) fn export_manual_matches(&self) -> HashMap<String, MediaMetadata> {
+        self.manual_matches.lock().unwrap().clone()
+    }
+
+    pub(crate) fn merge_manual_matches(
+        &self,
+        incoming: &HashMap<String, MediaMetadata>,
+        prefer_incoming: bool,
+    ) -> Result<bool, String> {
+        if incoming.is_empty() {
+            return Ok(false);
+        }
+        let mut matches = self.manual_matches.lock().map_err(|e| e.to_string())?;
+        let mut changed = false;
+        for (key, value) in incoming {
+            let should_update = match matches.get(key) {
+                None => true,
+                Some(existing) if prefer_incoming => {
+                    serde_json::to_value(existing).ok() != serde_json::to_value(value).ok()
+                }
+                Some(_) => false,
+            };
+            if should_update {
+                matches.insert(key.clone(), value.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            write_json_atomic(&self.manual_path, &*matches)
+                .map_err(|e| format!("无法保存同步的手动刮削结果：{e}"))?;
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            self.rescan();
+        }
+        Ok(changed)
+    }
+
     pub(crate) fn save_manual_match(&self, target: &FileMediaTarget, info: MediaMetadata) -> Result<(), String> {
         let mut matches = self.manual_matches.lock().map_err(|e| e.to_string())?;
         let key = target.key();

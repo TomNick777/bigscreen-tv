@@ -88,7 +88,12 @@ fn detect_single_tool(configured: Option<&String>, exe_names: &[&str], extra_dir
 pub fn detect_tools(cfg_state: State<'_, ConfigState>) -> Result<Vec<ToolStatus>, String> {
     let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
     let tools = inspect_tools(&cfg.tools);
-    cfg.tools.moonlight_path = tools[0].path.clone();
+    if let Some(moonlight) = tools.iter().find(|t| t.id == "moonlight") {
+        cfg.tools.moonlight_path = moonlight.path.clone();
+    }
+    if let Some(apollo) = tools.iter().find(|t| t.id == "apollo") {
+        cfg.tools.apollo_path = apollo.path.clone();
+    }
     let _ = save_config_to_disk(&cfg);
     Ok(tools)
 }
@@ -122,12 +127,29 @@ pub fn inspect_tools(paths: &crate::config::ToolPaths) -> Vec<ToolStatus> {
         &["Moonlight.exe", "moonlight.exe"],
         &moonlight_dirs,
     );
-    vec![ToolStatus {
-        id: "moonlight".to_string(),
-        name: "Moonlight (局域网串流)".to_string(),
-        installed: moonlight.is_some(),
-        path: moonlight,
-    }]
+    let apollo_dirs = vec![
+        PathBuf::from(r"C:\Program Files\Apollo"),
+        PathBuf::from(r"C:\Program Files\Sunshine"),
+    ];
+    let apollo = detect_single_tool(
+        paths.apollo_path.as_ref(),
+        &["sunshine.exe", "Sunshine.exe"],
+        &apollo_dirs,
+    );
+    vec![
+        ToolStatus {
+            id: "moonlight".to_string(),
+            name: "Moonlight (串流客户端)".to_string(),
+            installed: moonlight.is_some(),
+            path: moonlight,
+        },
+        ToolStatus {
+            id: "apollo".to_string(),
+            name: "Apollo (串流主机引擎 / Sunshine)".to_string(),
+            installed: apollo.is_some(),
+            path: apollo,
+        },
+    ]
 }
 
 fn download_client(direct: bool) -> Result<reqwest::Client, String> {
@@ -155,37 +177,136 @@ async fn github_download(url: &str, limit: Duration) -> Result<reqwest::Response
     Err(errors.join(" / "))
 }
 
+fn extract_release_assets_from_html(html: &str, repo: &str) -> Vec<(String, String)> {
+    let prefix = format!("/{repo}/releases/download/");
+    let mut results = Vec::new();
+    let mut search = html;
+    while let Some(pos) = search.find(&prefix) {
+        let rest = &search[pos..];
+        let end = rest
+            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\n' | '\r'))
+            .unwrap_or(rest.len());
+        let rel = &rest[..end];
+        if let Some(name) = rel.rsplit('/').next().filter(|n| !n.is_empty()) {
+            let url = format!("https://github.com{rel}");
+            if !results.iter().any(|(_, existing)| existing == &url) {
+                results.push((name.to_string(), url));
+            }
+        }
+        search = &rest[end..];
+    }
+    results
+}
+
+async fn list_github_release_assets(repo: &str) -> Result<Vec<(String, String)>, String> {
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    if let Ok(resp) = github_download(&api_url, Duration::from_secs(12)).await {
+        if let Ok(release) = resp.json::<serde_json::Value>().await {
+            if let Some(assets) = release["assets"].as_array() {
+                let list: Vec<(String, String)> = assets
+                    .iter()
+                    .filter_map(|a| {
+                        Some((
+                            a["name"].as_str()?.to_string(),
+                            a["browser_download_url"].as_str()?.to_string(),
+                        ))
+                    })
+                    .collect();
+                if !list.is_empty() {
+                    return Ok(list);
+                }
+            }
+        }
+    }
+
+    // Fallback to GitHub web release page (avoids anonymous API 60 req/hr rate limit)
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let latest_resp = github_download(&latest_url, Duration::from_secs(15))
+        .await
+        .map_err(|e| format!("无法查询 GitHub 发布版本（{repo}）：{e}"))?;
+    let final_url = latest_resp.url().to_string();
+    let tag = final_url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && *s != "latest")
+        .ok_or_else(|| format!("无法解析 {repo} 最新版本标签"))?
+        .to_string();
+    let expanded_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
+    let html = github_download(&expanded_url, Duration::from_secs(15))
+        .await
+        .map_err(|e| format!("无法读取 {repo} 附件列表：{e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("读取 {repo} 附件页面失败：{e}"))?;
+    let assets = extract_release_assets_from_html(&html, repo);
+    if assets.is_empty() {
+        return Err(format!("未在 {repo} ({tag}) 中找到任何发布附件"));
+    }
+    Ok(assets)
+}
+
+fn match_portable_zip_asset(tool: &str, assets: &[(String, String)]) -> Option<String> {
+    if tool == "apollo" {
+        let is_win_x64_zip = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".zip")
+                && !lower.contains("arm64")
+                && !lower.contains("aarch64")
+                && (lower.contains("windows") || lower.contains("win"))
+                && (lower.contains("amd64") || lower.contains("x64") || lower.contains("x86_64"))
+        };
+        assets
+            .iter()
+            .find(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                is_win_x64_zip(name) && (lower.contains("portable") || lower.contains("lite"))
+            })
+            .or_else(|| assets.iter().find(|(name, _)| is_win_x64_zip(name)))
+            .map(|(_, url)| url.clone())
+    } else {
+        assets
+            .iter()
+            .find(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower.ends_with(".zip")
+                    && lower.contains("portable")
+                    && lower.contains("x64")
+                    && !lower.contains("arm64")
+            })
+            .map(|(_, url)| url.clone())
+    }
+}
+
 #[tauri::command]
 pub async fn download_tool(
     app: AppHandle,
     tool: String,
     cfg_state: State<'_, ConfigState>,
 ) -> Result<String, String> {
-    if tool != "moonlight" {
-        return Err(format!("Unsupported tool: {tool}"));
-    }
-    let api_url = "https://api.github.com/repos/moonlight-stream/moonlight-qt/releases/latest";
-    let release: serde_json::Value = github_download(api_url, Duration::from_secs(12))
-        .await
-        .map_err(|e| format!("无法查询 GitHub 发布版本：{e}"))?
-        .json()
-        .await
-        .map_err(|_| "无法读取 GitHub 发布信息")?;
+    let (repos, target_exe): (&[&str], &str) = match tool.as_str() {
+        "moonlight" => (&["moonlight-stream/moonlight-qt"], "Moonlight.exe"),
+        "apollo" => return Err("请从 github.com/ClassicOldSong/Apollo/releases 手动安装。".into()),
+        _ => return Err(format!("Unsupported tool: {tool}")),
+    };
 
-    let assets = release["assets"]
-        .as_array()
-        .ok_or_else(|| "GitHub release assets not found".to_string())?;
-    let download_url = assets
-        .iter()
-        .find_map(|a| {
-            let name = a["name"].as_str()?.to_ascii_lowercase();
-            if name.contains("portable") && name.contains("x64") && name.ends_with(".zip") {
-                a["browser_download_url"].as_str().map(|s| s.to_string())
-            } else {
-                None
+    let mut download_url = None;
+    let mut last_error = None;
+    for repo in repos {
+        match list_github_release_assets(repo).await {
+            Ok(assets) => {
+                if let Some(url) = match_portable_zip_asset(&tool, &assets) {
+                    download_url = Some(url);
+                    break;
+                }
             }
-        })
-        .ok_or_else(|| format!("未找到适用于 Windows x64 的 {tool} 便携压缩包"))?;
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
+    }
+    let download_url = download_url.ok_or_else(|| {
+        last_error.unwrap_or_else(|| format!("未找到适用于 Windows x64 的 {tool} 便携压缩包"))
+    })?;
 
     let data_dir = app_data_dir();
     let staging = tempfile::tempdir_in(&data_dir).map_err(|e| e.to_string())?;
@@ -226,14 +347,15 @@ pub async fn download_tool(
     );
 
     let tools_dir = data_dir.join("tools").join(&tool);
+    let target_exe_owned = target_exe.to_string();
     let exe_path = tauri::async_runtime::spawn_blocking(move || {
         let payload = staging.path().join("payload");
         fs::create_dir(&payload).map_err(|e| e.to_string())?;
         let zip_file = fs::File::open(&archive_path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
         archive.extract(&payload).map_err(|e| e.to_string())?;
-        let exe = find_exe_recursive(&payload, "Moonlight.exe", 0)
-            .ok_or("解压成功但未找到 Moonlight.exe")?;
+        let exe = find_exe_recursive(&payload, &target_exe_owned, 0)
+            .ok_or_else(|| format!("解压成功但未找到 {target_exe_owned}"))?;
         let relative = exe.strip_prefix(&payload).map_err(|e| e.to_string())?;
         fs::create_dir_all(&tools_dir).map_err(|e| e.to_string())?;
         let installed = tools_dir.join(uuid::Uuid::new_v4().to_string());
@@ -243,7 +365,11 @@ pub async fn download_tool(
 
     {
         let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-        cfg.tools.moonlight_path = Some(exe_path.clone());
+        if tool == "apollo" {
+            cfg.tools.apollo_path = Some(exe_path.clone());
+        } else {
+            cfg.tools.moonlight_path = Some(exe_path.clone());
+        }
         save_config_to_disk(&cfg)?;
     }
 
@@ -258,4 +384,60 @@ pub async fn download_tool(
     );
 
     Ok(exe_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_sunshine_windows_amd64_lite_and_moonlight_portable_zips() {
+        let sunshine_assets = vec![
+            (
+                "Sunshine-Windows-ARM64-lite.zip".into(),
+                "https://github.com/LizardByte/Sunshine/releases/download/v1/Sunshine-Windows-ARM64-lite.zip".into(),
+            ),
+            (
+                "Sunshine-Windows-AMD64-lite.zip".into(),
+                "https://github.com/LizardByte/Sunshine/releases/download/v1/Sunshine-Windows-AMD64-lite.zip".into(),
+            ),
+        ];
+        assert_eq!(
+            match_portable_zip_asset("apollo", &sunshine_assets).as_deref(),
+            Some("https://github.com/LizardByte/Sunshine/releases/download/v1/Sunshine-Windows-AMD64-lite.zip")
+        );
+
+        let apollo_only_exe = vec![(
+            "Apollo-0.4.6.exe".into(),
+            "https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe".into(),
+        )];
+        assert_eq!(match_portable_zip_asset("apollo", &apollo_only_exe), None);
+
+        let moonlight_assets = vec![
+            (
+                "MoonlightPortable-arm64-6.2.0.zip".into(),
+                "https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-arm64-6.2.0.zip".into(),
+            ),
+            (
+                "MoonlightPortable-x64-6.2.0.zip".into(),
+                "https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip".into(),
+            ),
+        ];
+        assert_eq!(
+            match_portable_zip_asset("moonlight", &moonlight_assets).as_deref(),
+            Some("https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip")
+        );
+    }
+
+    #[test]
+    fn extracts_release_assets_from_github_expanded_html() {
+        let html = r#"<a href="/LizardByte/Sunshine/releases/download/v2026/Sunshine-Windows-AMD64-lite.zip">zip</a>"#;
+        let assets = extract_release_assets_from_html(html, "LizardByte/Sunshine");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].0, "Sunshine-Windows-AMD64-lite.zip");
+        assert_eq!(
+            assets[0].1,
+            "https://github.com/LizardByte/Sunshine/releases/download/v2026/Sunshine-Windows-AMD64-lite.zip"
+        );
+    }
 }

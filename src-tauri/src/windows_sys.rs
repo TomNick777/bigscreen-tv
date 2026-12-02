@@ -458,9 +458,30 @@ pub fn adjust_master_volume(delta: f32) -> Result<(), String> {
 
 #[tauri::command]
 pub fn exit_to_desktop(app: AppHandle) {
+    crate::host_engine::stop_managed_blocking(&app);
     crate::media_player::remember_before_exit(&app);
     restore_environment_on_exit(&app);
     app.exit(0);
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    apply_tv_environment_on_startup(app);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+}
+
+#[tauri::command]
+pub fn hide_to_tray(app: AppHandle) {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.hide();
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.hide();
+    }
+    restore_environment_on_exit(&app);
 }
 
 #[tauri::command]

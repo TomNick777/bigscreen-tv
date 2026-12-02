@@ -4,6 +4,8 @@ export type ThemeId = "default" | "liquid-glass";
 
 export type HomeLayoutId = "ps5" | "shelves";
 
+export type LaunchMode = "tv" | "tray";
+
 export type TvAction =
   | "up"
   | "down"
@@ -34,6 +36,7 @@ export interface DisplaySettings {
 
 export interface ToolPaths {
   moonlight_path: string | null;
+  apollo_path?: string | null;
 }
 
 export interface CustomGame {
@@ -93,6 +96,9 @@ export interface AppConfig {
   theme: ThemeId;
   home_layout?: HomeLayoutId;
   streaming_quality: StreamingQuality;
+  launch_mode?: LaunchMode;
+  host_enabled?: boolean;
+  auto_sync_config?: boolean;
 }
 
 export interface DisplayInfo {
@@ -272,4 +278,78 @@ export interface DownloadProgress {
   downloaded: number;
   total: number | null;
   stage: string;
+}
+
+export interface LocalPeerInfo {
+  node_id: string;
+  device_name: string;
+  ip: string | null;
+  port: number;
+  mac: string | null;
+  host_enabled: boolean;
+  version: string;
+}
+
+export interface PeerView {
+  node_id: string;
+  device_name: string;
+  ip: string;
+  port: number;
+  mac: string | null;
+  host_enabled: boolean;
+  online: boolean;
+  trusted: boolean;
+  version: string | null;
+  shared_rev?: number | null;
+  last_synced_at?: number | null;
+}
+
+export interface ConfigSyncedEvent {
+  from_node_id: string;
+  from_device_name: string;
+  rev: number;
+  direction: string;
+}
+
+export interface PeerSyncResult {
+  node_id: string;
+  device_name: string;
+  status: string;
+  message: string;
+}
+
+export interface HostEngineStatus {
+  enabled: boolean;
+  installed: boolean;
+  running: boolean;
+  managed_by_us: boolean;
+  apollo_path: string | null;
+  web_port: number;
+}
+
+export interface HostEnvironmentStatus {
+  vigembus_installed: boolean;
+  vdd_installed: boolean;
+  vdd_name: string | null;
+  service_registered: boolean;
+  auto_start_enabled: boolean;
+  auto_start_tray: boolean;
+}
+
+export interface PendingTrustRequest {
+  request_id: string;
+  from_node_id: string;
+  from_device_name: string;
+  from_ip: string;
+  from_port: number;
+  from_mac: string | null;
+  code: string;
+  created_at: number;
+}
+
+export interface TrustResultEvent {
+  node_id: string;
+  device_name: string;
+  accepted: boolean;
+  message: string;
 }

@@ -202,7 +202,7 @@ fn vlc_path(path: &Path) -> String {
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct WatchProgress {
     seconds: f64,
     updated_at: u64,
@@ -274,6 +274,46 @@ impl WatchHistory {
             return Err(format!("无法保存播放进度：{error}"));
         }
         Ok(())
+    }
+
+    fn export(&self) -> HashMap<String, WatchProgress> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn merge(&self, incoming: &HashMap<String, WatchProgress>) -> Result<bool, String> {
+        if incoming.is_empty() {
+            return Ok(false);
+        }
+        let mut entries = self.entries.lock().map_err(|e| e.to_string())?;
+        let mut changed = false;
+        for (key, remote) in incoming {
+            match entries.get_mut(key) {
+                None => {
+                    entries.insert(key.clone(), *remote);
+                    changed = true;
+                }
+                Some(local) => {
+                    let merged_played = local.played || remote.played;
+                    let merged_episode = local.is_episode.or(remote.is_episode);
+                    if remote.updated_at > local.updated_at {
+                        local.seconds = remote.seconds;
+                        local.updated_at = remote.updated_at;
+                        local.played = merged_played;
+                        local.is_episode = merged_episode;
+                        changed = true;
+                    } else if local.played != merged_played || local.is_episode != merged_episode {
+                        local.played = merged_played;
+                        local.is_episode = merged_episode;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            write_json_atomic(&self.path, &*entries)
+                .map_err(|e| format!("无法保存同步的播放进度：{e}"))?;
+        }
+        Ok(changed)
     }
 }
 
@@ -434,6 +474,17 @@ impl MediaPlayerState {
             tracks_path,
             tracks: Mutex::new(tracks),
         }
+    }
+
+    pub(crate) fn export_watch_progress(&self) -> HashMap<String, WatchProgress> {
+        self.history.export()
+    }
+
+    pub(crate) fn merge_watch_progress(
+        &self,
+        incoming: &HashMap<String, WatchProgress>,
+    ) -> Result<bool, String> {
+        self.history.merge(incoming)
     }
 
     fn remember_track(
