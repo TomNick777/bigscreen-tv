@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::State;
 
@@ -155,22 +156,31 @@ pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.json")
 }
 
-pub fn load_config_from_disk() -> AppConfig {
-    let path = config_file_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            return cfg;
-        }
+pub fn load_config_from_disk() -> Result<AppConfig, String> {
+    read_config(&config_file_path())
+}
+
+fn read_config(path: &Path) -> Result<AppConfig, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            format!("配置文件格式错误：{}\n{e}\n请修复该文件，或将它改名后重新启动。", path.display())
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(AppConfig::default()),
+        Err(e) => Err(format!("无法读取配置文件 {}：{e}", path.display())),
     }
-    let cfg = AppConfig::default();
-    let _ = save_config_to_disk(&cfg);
-    cfg
 }
 
 pub fn save_config_to_disk(cfg: &AppConfig) -> Result<(), String> {
-    let path = config_file_path();
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    write_config(&config_file_path(), cfg).map_err(|e| e.to_string())
+}
+
+fn write_config(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer_pretty(&mut temporary, cfg)?;
+    temporary.flush()?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -225,4 +235,23 @@ pub fn merge_changes(current: &mut Value, previous: &Value, next: &Value) -> Res
     }
     *current = next.clone();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_invalid_config_and_replaces_existing_valid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = read_config(&path).unwrap();
+        fs::write(&path, b"{").unwrap();
+        assert!(read_config(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        write_config(&path, &config).unwrap();
+        config.ui_sounds = false;
+        write_config(&path, &config).unwrap();
+        assert!(!read_config(&path).unwrap().ui_sounds);
+    }
 }

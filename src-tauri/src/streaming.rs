@@ -141,6 +141,7 @@ pub fn launch_moonlight_stream(
         name: label,
         kind: "moonlight".to_string(),
         pid: Some(child.id()),
+        steam: None,
     });
 
     Ok(())

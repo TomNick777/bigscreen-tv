@@ -31,6 +31,7 @@ axum = "0.8"
 if-addrs = "0.15"
 uuid = { version = "1", features = ["v4"] }
 roxmltree = "0.21"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"

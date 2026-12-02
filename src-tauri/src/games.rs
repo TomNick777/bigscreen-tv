@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +15,65 @@ pub struct ActiveAppInfo {
     /// "web-viewer" | "external" | "mpv" | "moonlight" | "steam"
     pub kind: String,
     pub pid: Option<u32>,
+    #[serde(skip)]
+    pub(crate) steam: Option<SteamSession>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SteamSession {
+    app_id: u32,
+    launched_at: Instant,
+    seen_running: bool,
+}
+
+impl SteamSession {
+    fn has_exited(&mut self, running: Option<bool>, now: Instant) -> bool {
+        if running == Some(true) {
+            self.seen_running = true;
+            return false;
+        }
+        if self.seen_running {
+            return running == Some(false);
+        }
+        // Steam may still be starting, asking for sign-in, or preparing the game.
+        now.duration_since(self.launched_at) >= Duration::from_secs(120)
+    }
+}
+
+#[cfg(windows)]
+fn steam_running(app_id: u32) -> Option<bool> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let subkey: Vec<u16> = format!("Software\\Valve\\Steam\\Apps\\{app_id}\0")
+        .encode_utf16()
+        .collect();
+    let mut running = 0_u32;
+    let mut size = std::mem::size_of_val(&running) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            w!("Running"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut running as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() {
+        Some(running != 0)
+    } else if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn steam_running(_app_id: u32) -> Option<bool> {
+    None
 }
 
 #[derive(Default)]
@@ -66,20 +125,17 @@ pub fn start_process_watcher(app: AppHandle) {
                 Ok(g) => g,
                 Err(_) => continue,
             };
-            if let Some(ref info) = *guard {
-                if let Some(pid) = info.pid {
-                    if !is_pid_alive(pid) {
-                        *guard = None;
-                        true
-                    } else {
-                        false
-                    }
+            let exited = guard.as_mut().is_some_and(|info| {
+                if let Some(session) = info.steam.as_mut() {
+                    session.has_exited(steam_running(session.app_id), Instant::now())
                 } else {
-                    false
+                    info.pid.is_some_and(|pid| !is_pid_alive(pid))
                 }
-            } else {
-                false
+            });
+            if exited {
+                *guard = None;
             }
+            exited
         };
 
         if exited {
@@ -294,6 +350,17 @@ pub fn remove_custom_game(id: String, cfg_state: State<'_, ConfigState>) -> Resu
     Ok(())
 }
 
+fn custom_game_command(executable: &str, args: Option<&str>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(executable);
+    if let Some(args) = args {
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(&mut cmd, args);
+        #[cfg(not(windows))]
+        cmd.args(args.split_whitespace());
+    }
+    cmd
+}
+
 #[tauri::command]
 pub fn launch_game(
     name: String,
@@ -303,28 +370,30 @@ pub fn launch_game(
     tracker: State<'_, ProcessTracker>,
 ) -> Result<(), String> {
     if source == "steam" || launch_target.starts_with("steam://") {
-        #[cfg(windows)]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", &launch_target])
-                .spawn()
-                .map_err(|e| format!("Failed to launch Steam game: {e}"))?;
-        }
+        let app_id = launch_target
+            .strip_prefix("steam://rungameid/")
+            .and_then(|id| id.parse::<u32>().ok())
+            .ok_or("无效的 Steam 游戏编号")?;
+        let steam = get_steam_path().ok_or("找不到 Steam 安装目录")?;
+        std::process::Command::new(steam.join("steam.exe"))
+            .args(["-applaunch", &app_id.to_string()])
+            .spawn()
+            .map_err(|e| format!("无法启动 Steam 游戏：{e}"))?;
         let mut g = tracker.active.lock().map_err(|e| e.to_string())?;
         *g = Some(ActiveAppInfo {
             name,
             kind: "steam".to_string(),
             pid: None,
+            steam: Some(SteamSession {
+                app_id,
+                launched_at: Instant::now(),
+                seen_running: false,
+            }),
         });
         return Ok(());
     }
 
-    let mut cmd = std::process::Command::new(&launch_target);
-    if let Some(ref a) = args {
-        let parts: Vec<&str> = a.split_whitespace().collect();
-        cmd.args(parts);
-    }
-    let child = cmd
+    let child = custom_game_command(&launch_target, args.as_deref())
         .spawn()
         .map_err(|e| format!("Failed to launch {launch_target}: {e}"))?;
 
@@ -333,22 +402,14 @@ pub fn launch_game(
         name,
         kind: "external".to_string(),
         pid: Some(child.id()),
+        steam: None,
     });
     Ok(())
 }
 
 #[tauri::command]
 pub fn get_active_app(tracker: State<'_, ProcessTracker>) -> Option<ActiveAppInfo> {
-    let mut guard = tracker.active.lock().ok()?;
-    if let Some(ref info) = *guard {
-        if let Some(pid) = info.pid {
-            if !is_pid_alive(pid) {
-                *guard = None;
-                return None;
-            }
-        }
-    }
-    guard.clone()
+    tracker.active.lock().ok()?.clone()
 }
 
 #[tauri::command]
@@ -356,24 +417,32 @@ pub fn terminate_active_app(
     app: AppHandle,
     tracker: State<'_, ProcessTracker>,
 ) -> Result<(), String> {
-    if let Some(win) = app.get_webview("web-viewer") {
-        let _ = win.close();
-    }
-
-    let active_opt = {
-        let mut g = tracker.active.lock().map_err(|e| e.to_string())?;
-        g.take()
-    };
-
-    if let Some(info) = active_opt {
-        if let Some(pid) = info.pid {
+    {
+        let mut active = tracker.active.lock().map_err(|e| e.to_string())?;
+        if let Some(info) = active.as_ref() {
+            if info.steam.is_some() {
+                return Err("请在 Steam 游戏内退出".into());
+            }
+            if info.kind == "web-viewer" {
+                if let Some(view) = app.get_webview("web-viewer") {
+                    view.close().map_err(|e| e.to_string())?;
+                }
+            }
             #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .output();
+            if let Some(pid) = info.pid {
+                if is_pid_alive(pid) {
+                    let status = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .output()
+                        .map_err(|e| e.to_string())?
+                        .status;
+                    if !status.success() && is_pid_alive(pid) {
+                        return Err(format!("无法结束{}（{}）", info.name, status));
+                    }
+                }
             }
         }
+        *active = None;
     }
 
     if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
@@ -389,4 +458,47 @@ pub fn terminate_active_app(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn quoted_profile_path_reaches_child_as_one_argument() {
+        let script = std::env::temp_dir().join(format!("{}.ps1", uuid::Uuid::new_v4()));
+        fs::write(&script, "$args | ConvertTo-Json -Compress").unwrap();
+        let args = format!(
+            r#"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}" --profile "D:\TV Profiles\Living Room""#,
+            script.display()
+        );
+        let result = custom_game_command("powershell.exe", Some(&args)).output();
+        fs::remove_file(&script).unwrap();
+        let result = result.unwrap();
+        assert!(result.status.success());
+        let argv: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(argv, ["--profile", r"D:\TV Profiles\Living Room"]);
+    }
+
+    #[test]
+    fn steam_waits_for_start_and_detects_exit() {
+        let now = Instant::now();
+        let mut session = SteamSession {
+            app_id: 1,
+            launched_at: now,
+            seen_running: false,
+        };
+        assert!(!session.has_exited(Some(false), now));
+        assert!(!session.has_exited(Some(true), now));
+        let later = now + Duration::from_secs(121);
+        assert!(!session.has_exited(None, later));
+        assert!(session.has_exited(Some(false), later));
+        let mut cancelled = SteamSession {
+            app_id: 2,
+            launched_at: now,
+            seen_running: false,
+        };
+        assert!(cancelled.has_exited(Some(false), later));
+    }
 }

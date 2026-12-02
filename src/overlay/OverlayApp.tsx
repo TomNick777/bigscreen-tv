@@ -161,7 +161,7 @@ export const OverlayApp: React.FC = () => {
           <div style={{ fontSize: 17, fontWeight: 700, marginBottom: activeApp ? 12 : 0 }}>
             {activeApp ? activeApp.name : "BigScreen TV 主界面"}
           </div>
-          {activeApp && (() => {
+          {activeApp && (activeApp.pid != null || activeApp.kind === "web-viewer") && (() => {
             const itemIdx = idx++;
             return (
               <button

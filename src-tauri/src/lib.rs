@@ -22,7 +22,19 @@ use windows_sys::{apply_tv_environment_on_startup, restore_environment_on_exit, 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let initial_config = load_config_from_disk();
+    let initial_config = match load_config_from_disk() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error}");
+            #[cfg(windows)]
+            unsafe {
+                use windows::core::{w, HSTRING};
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+                let _ = MessageBoxW(None, &HSTRING::from(error), w!("BigScreen TV"), MB_ICONERROR | MB_OK);
+            }
+            return;
+        }
+    };
     let context = tauri::generate_context!();
     let mut builder = tauri::Builder::default();
     if context.config().plugins.0.contains_key("updater") {

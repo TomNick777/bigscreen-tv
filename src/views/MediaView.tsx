@@ -132,7 +132,7 @@ export const MediaView: React.FC<MediaViewProps> = ({ focusIndex, config, onFocu
 
   const play = async (item: MediaItem) => {
     try {
-      await api.playWithMpv(item.stream_url, item.title, item.resume_seconds);
+      await api.playWithMpv(item.stream_url, item.title, item.resume_seconds, source.kind === "webdav" ? source.id : undefined);
       recordActivity(mediaKey(source.id, item.id));
     } catch (e) { onNotify(`启动 mpv 失败：${String(e)}`); }
   };

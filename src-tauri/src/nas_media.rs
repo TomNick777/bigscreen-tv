@@ -1,12 +1,20 @@
-use crate::config::{ConfigState, NetworkShareKind};
+use crate::config::{ConfigState, NetworkShare, NetworkShareKind};
 use crate::gamepad::{GamepadState, InputMode};
 use crate::games::{ActiveAppInfo, ProcessTracker};
+use axum::{
+    body::Body,
+    http::{header, HeaderMap, Method, StatusCode},
+    response::Response,
+    routing::get,
+    Router,
+};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
 use tauri::{AppHandle, Manager, State};
+use tokio::process::Command;
 
 const MPV_PIPE_PATH: &str = r"\\.\pipe\bigscreen-mpv";
 
@@ -43,80 +51,129 @@ pub struct ShareEntry {
 
 pub(crate) fn is_video_file(name: &str) -> bool {
     let lower = name.to_lowercase();
-    [".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".flv", ".wmv"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    [
+        ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".flv", ".wmv",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
-fn parse_webdav_xml(xml: &str, base_url: &str, current_path: &str) -> Vec<ShareEntry> {
+fn webdav_target(share: &NetworkShare, target: &str) -> Result<Url, String> {
+    let root = Url::parse(&share.path).map_err(|e| e.to_string())?;
+    let url = Url::parse(target).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || url.origin() != root.origin() {
+        return Err("WebDAV 目标与共享地址不同源".into());
+    }
+    Ok(url)
+}
+
+fn parse_webdav_xml(xml: &str, directory: &Url) -> Result<Vec<ShareEntry>, String> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+    let mut base = directory.clone();
+    if !base.path().ends_with('/') {
+        base.path_segments_mut()
+            .map_err(|_| "无效的 WebDAV 目录")?
+            .push("");
+    }
     let mut entries = Vec::new();
-    let mut cursor = xml;
-    let normalized_current = current_path.trim_end_matches('/');
-
-    while let Some(start) = cursor.find("<d:response>").or_else(|| cursor.find("<D:response>")).or_else(|| cursor.find("<response>")) {
-        let rest = &cursor[start..];
-        let end = rest
-            .find("</d:response>")
-            .or_else(|| rest.find("</D:response>"))
-            .or_else(|| rest.find("</response>"))
-            .unwrap_or(rest.len());
-        let block = &rest[..end];
-        cursor = &rest[end..];
-
-        let href = extract_xml_tag(block, "href").unwrap_or_default();
-        if href.is_empty() {
+    for response in doc.descendants().filter(|n| n.has_tag_name("response")) {
+        let Some(href) = response
+            .children()
+            .find(|n| n.has_tag_name("href"))
+            .and_then(|n| n.text())
+        else {
             continue;
-        }
-        let decoded = urlencoding::decode(&href)
-            .map(|c| c.into_owned())
-            .unwrap_or_else(|_| href.clone());
-        let trimmed_href = decoded.trim_end_matches('/');
-        if trimmed_href.is_empty() || trimmed_href == normalized_current {
-            continue;
-        }
-
-        let is_dir = block.contains("collection") || href.ends_with('/');
-        let name = trimmed_href
-            .rsplit('/')
-            .next()
-            .unwrap_or(trimmed_href)
-            .to_string();
-
-        if !is_dir && !is_video_file(&name) {
-            continue;
-        }
-
-        let full = if href.starts_with("http://") || href.starts_with("https://") {
-            href
-        } else {
-            let root = base_url.trim_end_matches('/');
-            format!("{root}/{}", href.trim_start_matches('/'))
         };
-
-        entries.push(ShareEntry {
-            name,
-            full_path: full.clone(),
-            is_dir,
-            size_bytes: None,
-            stream_url: if is_dir { None } else { Some(full) },
-        });
+        let Ok(url) = base.join(href.trim()) else {
+            continue;
+        };
+        let path = url.path().trim_end_matches('/');
+        if url.origin() != base.origin() || path == base.path().trim_end_matches('/') {
+            continue;
+        }
+        let segment = path.rsplit('/').next().unwrap_or("");
+        let name = urlencoding::decode(segment)
+            .unwrap_or_else(|_| segment.into())
+            .into_owned();
+        let is_dir = url.path().ends_with('/')
+            || response.descendants().any(|n| n.has_tag_name("collection"));
+        if is_dir || is_video_file(&name) {
+            entries.push(ShareEntry {
+                name,
+                full_path: url.to_string(),
+                is_dir,
+                size_bytes: None,
+                stream_url: (!is_dir).then(|| url.to_string()),
+            });
+        }
     }
-
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
-    entries
+    Ok(entries)
 }
 
-fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
-    for prefix in [format!("<d:{tag}>"), format!("<D:{tag}>"), format!("<{tag}>")] {
-        if let Some(s) = block.find(&prefix) {
-            let after = &block[s + prefix.len()..];
-            let close = format!("</{}", &prefix[1..]);
-            if let Some(e) = after.find(&close) {
-                return Some(after[..e].trim().to_string());
+fn webdav_client(origin: &Url) -> Result<reqwest::Client, String> {
+    let origin = origin.origin();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.url().origin() != origin || attempt.previous().len() >= 10 {
+                attempt.error("WebDAV 重定向超出允许范围")
+            } else {
+                attempt.follow()
             }
-        }
-    }
-    None
+        }))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+// Keep credentials in the backend and let mpv seek with HTTP range requests.
+async fn webdav_playback(
+    url: Url,
+    username: String,
+    password: Option<String>,
+) -> Result<(String, tokio::task::JoinHandle<()>), String> {
+    let client = webdav_client(&url)?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    let path = format!("/{}", uuid::Uuid::new_v4());
+    let router = Router::new().route(
+        &path,
+        get(move |method: Method, headers: HeaderMap| {
+            let mut request = client
+                .request(method, url.clone())
+                .basic_auth(&username, password.as_deref());
+            for key in [header::RANGE, header::IF_RANGE] {
+                if let Some(value) = headers.get(&key) {
+                    request = request.header(key, value);
+                }
+            }
+            async move {
+                let upstream = request.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let mut response = Response::builder().status(upstream.status());
+                for key in [
+                    header::CONTENT_TYPE,
+                    header::CONTENT_LENGTH,
+                    header::CONTENT_RANGE,
+                    header::ACCEPT_RANGES,
+                    header::ETAG,
+                    header::LAST_MODIFIED,
+                    header::CONTENT_ENCODING,
+                ] {
+                    if let Some(value) = upstream.headers().get(&key) {
+                        response = response.header(key, value);
+                    }
+                }
+                response
+                    .body(Body::from_stream(upstream.bytes_stream()))
+                    .map_err(|_| StatusCode::BAD_GATEWAY)
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((format!("http://{address}{path}"), server))
 }
 
 #[tauri::command]
@@ -166,39 +223,63 @@ pub async fn browse_network_share(
             let target_url = subpath
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| share.path.clone());
-            let client = reqwest::Client::new();
+            let target_url = webdav_target(&share, &target_url)?;
+            let client = webdav_client(&target_url)?;
             let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
-            let mut req = client
-                .request(method, &target_url)
-                .header("Depth", "1");
+            let mut req = client.request(method, target_url).header("Depth", "1");
             if let Some(ref user) = share.username {
                 req = req.basic_auth(user, share.password.as_deref());
             }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let resp = req
+                .send()
+                .await
+                .and_then(|resp| resp.error_for_status())
+                .map_err(|e| e.to_string())?;
+            let directory = resp.url().clone();
             let xml = resp.text().await.map_err(|e| e.to_string())?;
-            Ok(parse_webdav_xml(&xml, &share.path, &target_url))
+            parse_webdav_xml(&xml, &directory)
         }
     }
 }
 
 #[tauri::command]
-pub fn play_with_mpv(
+pub async fn play_with_mpv(
     app: AppHandle,
     url_or_path: String,
     title: String,
     start_seconds: Option<f64>,
+    share_id: Option<String>,
     cfg_state: State<'_, ConfigState>,
     tracker: State<'_, ProcessTracker>,
 ) -> Result<(), String> {
-    let mpv = cfg_state
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .tools
-        .mpv_path
-        .clone()
-        .ok_or_else(|| "未配置 mpv 播放器路径，请先在设置中检测或下载便携版".to_string())?;
-
+    let (mpv, share) = {
+        let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
+        let mpv = cfg
+            .tools
+            .mpv_path
+            .clone()
+            .ok_or("未配置 mpv 播放器路径，请先在设置中检测或下载便携版")?;
+        let share = share_id
+            .map(|id| {
+                cfg.network_shares
+                    .iter()
+                    .find(|s| s.id == id && s.kind == NetworkShareKind::WebDav)
+                    .cloned()
+                    .ok_or("找不到 WebDAV 共享")
+            })
+            .transpose()?;
+        (mpv, share)
+    };
+    let mut target = url_or_path;
+    let mut server = None;
+    if let Some(share) = share {
+        let url = webdav_target(&share, &target)?;
+        if let Some(username) = share.username {
+            let (local_url, task) = webdav_playback(url, username, share.password).await?;
+            target = local_url;
+            server = Some(task);
+        }
+    }
     let mut cmd = Command::new(&mpv);
     cmd.args([
         "--fs",
@@ -211,17 +292,28 @@ pub fn play_with_mpv(
             cmd.arg(format!("--start={sec:.1}"));
         }
     }
-    cmd.arg(&url_or_path);
+    cmd.arg("--").arg(target);
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch mpv: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if let Some(task) = &server {
+            task.abort();
+        }
+        format!("Failed to launch mpv: {e}")
+    })?;
+    let pid = child.id();
+    if let Some(task) = server {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            task.abort();
+        });
+    }
 
     if let Ok(mut g) = tracker.active.lock() {
         *g = Some(ActiveAppInfo {
             name: format!("mpv: {title}"),
             kind: "mpv".to_string(),
-            pid: Some(child.id()),
+            pid,
+            steam: None,
         });
     }
     if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
@@ -263,4 +355,71 @@ pub fn mpv_command(app: AppHandle, command: serde_json::Value) -> Result<(), Str
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webdav_resolves_directory_entries_and_excludes_self() {
+        let directory = Url::parse("https://nas.example/dav/Movies").unwrap();
+        let xml = r#"<v:multistatus xmlns:v="DAV:">
+            <v:response><v:href>/dav/Movies/</v:href></v:response>
+            <v:response><v:href>/dav/Movies/Drama/</v:href></v:response>
+            <v:response><v:href>A%20B.mp4?x=1&amp;y=2</v:href></v:response>
+            <v:response><v:href>https://nas.example/dav/Movies/C.mkv</v:href></v:response>
+        </v:multistatus>"#;
+        let entries = parse_webdav_xml(xml, &directory).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_dir);
+        assert_eq!(
+            entries[0].full_path,
+            "https://nas.example/dav/Movies/Drama/"
+        );
+        assert_eq!(entries[1].name, "A B.mp4");
+        assert_eq!(
+            entries[1].stream_url.as_deref(),
+            Some("https://nas.example/dav/Movies/A%20B.mp4?x=1&y=2")
+        );
+        assert_eq!(entries[2].name, "C.mkv");
+    }
+
+    #[tokio::test]
+    async fn webdav_playback_authenticates_range_requests() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/movie.mp4",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Basic dTpw");
+                assert_eq!(headers[header::RANGE], "bytes=2-4");
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(header::CONTENT_RANGE, "bytes 2-4/6")],
+                    "cde",
+                )
+            }),
+        );
+        let upstream = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let url = Url::parse(&format!("http://{address}/movie.mp4")).unwrap();
+        let (local_url, relay) = webdav_playback(url, "u".into(), Some("p".into()))
+            .await
+            .unwrap();
+        let response = reqwest::Client::new()
+            .get(local_url)
+            .header(header::RANGE, "bytes=2-4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-4/6");
+        assert_eq!(response.text().await.unwrap(), "cde");
+        relay.abort();
+        upstream.abort();
+    }
 }

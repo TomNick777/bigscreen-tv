@@ -67,6 +67,7 @@ async fn open(app: AppHandle, url: &str, title: &str, mode: InputMode) -> Result
         name: title.into(),
         kind: "web-viewer".into(),
         pid: None,
+        steam: None,
     });
     Ok(())
 }

@@ -170,11 +170,12 @@ export const api = {
   },
   browseNetworkShare: (shareId: string, subpath?: string) =>
     safeInvoke<ShareEntry[]>("browse_network_share", { shareId, subpath: subpath || null }, []),
-  playWithMpv: (urlOrPath: string, title: string, startSeconds?: number) =>
+  playWithMpv: (urlOrPath: string, title: string, startSeconds?: number, shareId?: string) =>
     safeInvoke<void>("play_with_mpv", {
       urlOrPath,
       title,
       startSeconds: startSeconds ?? null,
+      shareId: shareId ?? null,
     }),
   mpvCommand: (command: unknown[]) => safeInvoke<void>("mpv_command", { command }),
 
