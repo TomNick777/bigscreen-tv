@@ -4,6 +4,7 @@
   "version": "0.1.8",
   "type": "module",
   "scripts": {
+    "acceptance:desktop": "pwsh -NoProfile -File scripts/acceptance-desktop.ps1",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "prepare:player": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-player.ps1",

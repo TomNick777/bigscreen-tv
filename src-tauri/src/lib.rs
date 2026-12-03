@@ -1,3 +1,4 @@
+mod acceptance;
 mod config;
 mod gamepad;
 mod games;
@@ -101,6 +102,9 @@ pub fn run() {
                 windows_sys::show_main_window(&handle);
             }
 
+            if acceptance::directory().is_some() {
+                return Ok(());
+            }
             let gamepad_state = app.state::<GamepadState>();
             start_gamepad_loop(handle.clone(), &gamepad_state);
             media_scrape::start(handle.clone());
@@ -118,6 +122,10 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if acceptance::directory().is_some() {
+                        windows_sys::exit_to_desktop(window.app_handle().clone());
+                        return;
+                    }
                     let close_to_tray = window
                         .app_handle()
                         .state::<ConfigState>()
@@ -137,6 +145,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            acceptance::main_ui_ready,
             update_channel_configured,
             config::get_config,
             config::save_config,
@@ -222,5 +231,5 @@ pub fn run() {
 
 #[tauri::command]
 fn update_channel_configured(app: tauri::AppHandle) -> bool {
-    app.config().plugins.0.contains_key("updater")
+    acceptance::directory().is_none() && app.config().plugins.0.contains_key("updater")
 }

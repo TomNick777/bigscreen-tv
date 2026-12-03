@@ -218,6 +218,9 @@ impl AppConfig {
 pub struct ConfigState(pub Mutex<AppConfig>);
 
 pub fn app_data_dir() -> PathBuf {
+    if let Some(dir) = crate::acceptance::directory() {
+        return dir;
+    }
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("BigScreen");
     let _ = fs::create_dir_all(&dir);

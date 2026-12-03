@@ -177,3 +177,24 @@ pnpm install:desktop
 应用配置与托管工具默认保存在 Windows 漫游配置目录下：
 - **配置文件**：`%APPDATA%\BigScreen\config.json`
 - **托管工具目录**：`%APPDATA%\BigScreen\tools\`
+
+## Windows 桌面验收（Otto / Ramas）
+
+在已登录且解锁的 Windows 桌面，用 PowerShell 7 和仓库的 pnpm 运行。先正常退出正在使用的 BigScreen TV。默认命令解析当前用户及公共桌面的 BigScreen TV 快捷方式，也可以明确指定要验证的常规程序文件。
+
+```powershell
+pnpm acceptance:desktop
+pnpm acceptance:desktop -Exe .\src-tauri\target\release\bigscreen-tv.exe -ExpectedVersion 0.1.8
+```
+
+验收正式交付物时，加上 `-ExpectedSha256 <发布时记录的程序文件SHA256>`。安装器的哈希与程序文件不同。若构建时显式设置了 `BIGSCREEN_BUILD_COMMIT`，还可用 `-ExpectedCommit <提交号>` 核对。缺少该信息时报告为 null。
+
+命令输出 JSON，退出码 0 表示主窗口已完成渲染、位于前台且程序正常退出，1 表示失败，2 表示未运行。使用 pnpm 时可能附带包管理器日志。只需 JSON 的调用方可直接运行 `pwsh -NoProfile -File scripts/acceptance-desktop.ps1` 并读取标准输出。每次运行使用临时配置和 WebView2 目录，跳过设备切换、后台设备发现及更新。缺少隔离能力的旧程序会在启动前报告未运行。
+
+Ramas 关机时没有本机验收结果。待其开机、用户登录并解锁后，在仓库目录运行上述命令。如果快捷方式还指向旧版，可以用 `-Exe` 指定已交付的兼容程序。服务会话、锁屏和已存在的 BigScreen 实例都会阻止验收。此命令只验收本机首页及退出。
+
+同一正常程序的回归命令（包含版本不符及成功两条路径）：
+
+```powershell
+pwsh -NoProfile -File scripts/test-acceptance-desktop.ps1 -Exe .\src-tauri\target\release\bigscreen-tv.exe
+```

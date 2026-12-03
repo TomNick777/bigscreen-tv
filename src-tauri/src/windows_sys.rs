@@ -353,6 +353,7 @@ pub fn move_window_to_monitor(
 }
 
 pub fn apply_tv_environment_on_startup(app: &AppHandle) {
+    if crate::acceptance::directory().is_some() { return; }
     let cfg_state = app.state::<crate::config::ConfigState>();
     let backup = app.state::<SystemBackupState>();
     let cfg = cfg_state.0.lock().map(|g| g.clone()).unwrap_or_default();
@@ -383,6 +384,7 @@ pub fn apply_tv_environment_on_startup(app: &AppHandle) {
 }
 
 pub fn restore_environment_on_exit(app: &AppHandle) {
+    if crate::acceptance::directory().is_some() { return; }
     let cfg_state = app.state::<crate::config::ConfigState>();
     let backup = app.state::<SystemBackupState>();
     let should_restore = cfg_state

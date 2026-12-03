@@ -1,6 +1,7 @@
 import { gameKey, mediaKey, recordActivity } from "./utils/activity";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Film, Gamepad2, Home, Monitor, Settings, Tv, Wifi } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api, clearMediaLibraryCache, isTauriEnv } from "./api/tauri";
 import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
@@ -72,6 +73,19 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.documentElement.dataset.theme = "default";
   }, []);
+
+  useEffect(() => {
+    if (!config || !isTauriEnv()) return;
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        const tab = document.querySelector<HTMLElement>('nav button[aria-current="page"]');
+        if (document.visibilityState === "visible" && tab?.getBoundingClientRect().width && content.current?.childElementCount) {
+          void invoke("main_ui_ready").catch(console.warn);
+        }
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [config]);
 
   const loadConfig = useCallback(async () => {
     setConfigError("");
