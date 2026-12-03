@@ -1,16 +1,16 @@
 import { recordActivity, streamKey } from "../utils/activity";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Download, Link2, Monitor, Play, Power, RefreshCw, ShieldCheck, Trash2, Wifi } from "lucide-react";
+import { Link2, Monitor, Play, RefreshCw, Trash2, Wifi } from "lucide-react";
 import { api, isTauriEnv } from "../api/tauri";
 import { useBackHandler } from "../hooks/useSecondaryNav";
-import type { AppConfig, HostEngineStatus, PeerView, StreamStatusEvent, StreamingHost, ToolStatus, TrustResultEvent } from "../types";
+import type { AppConfig, HostEngineStatus, PeerView, StreamStatusEvent, StreamingHost, ToolStatus } from "../types";
 import { FeaturePage } from "./FeaturePage";
 
 const sections = [
-  { id: "hosts", label: "串流主机" },
-  { id: "peers", label: "互联设备" },
-  { id: "add", label: "添加主机" },
+  { id: "devices", label: "设备与权限" },
+  { id: "compatible", label: "已配对主机" },
+  { id: "add", label: "手动兼容" },
 ];
 
 interface StreamingViewProps {
@@ -31,7 +31,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const [sectionIndex, setSectionIndex] = useState(0);
   const [name, setName] = useState("");
   const [ip, setIp] = useState("");
-  const [mac, setMac] = useState("");
   const [moonlightHost, setMoonlightHost] = useState("");
   const [onlineMap, setOnlineMap] = useState<Record<string, boolean>>({});
   const [pairedHosts, setPairedHosts] = useState<Record<string, boolean>>({});
@@ -41,19 +40,14 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const [discovered, setDiscovered] = useState<{ name: string; ip: string }[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [peers, setPeers] = useState<PeerView[]>([]);
-  const [trustingPeer, setTrustingPeer] = useState<{ nodeId: string; deviceName: string; code: string } | null>(null);
-  const [syncingPeerId, setSyncingPeerId] = useState<string | null>(null);
-  const [peerAppsMap, setPeerAppsMap] = useState<Record<string, string[]>>({});
-  const [loadingPeerAppsId, setLoadingPeerAppsId] = useState<string | null>(null);
   const [hostStatus, setHostStatus] = useState<HostEngineStatus | null>(null);
   const [tools, setTools] = useState<ToolStatus[]>([]);
   const [togglingHost, setTogglingHost] = useState(false);
-  const [downloadingTool, setDownloadingTool] = useState<string | null>(null);
   const savingApps = useRef(false);
   const returnFocus = useRef<number | null>(null);
 
   const showAdd = sectionIndex === 2;
-  const showPeers = sectionIndex === 1;
+  const showPeers = sectionIndex === 0;
 
   useBackHandler(() => {
     if (sectionIndex !== 0) {
@@ -85,15 +79,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
     const subUpdated = listen("peer:updated", () => {
       void refreshPeers();
     });
-    const subResult = listen<TrustResultEvent>("peer:trust-result", (event) => {
-      setTrustingPeer((current) =>
-        current && current.nodeId === event.payload.node_id ? null : current
-      );
-      void refreshPeers();
-    });
     return () => {
       void subUpdated.then((unlisten) => unlisten());
-      void subResult.then((unlisten) => unlisten());
     };
   }, [refreshPeers]);
 
@@ -147,7 +134,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
       id: `host_${Date.now()}`,
       name: name.trim(),
       ip: ip.trim(),
-      mac: mac.trim(),
+      mac: "",
       moonlight_host: moonlightHost.trim() || ip.trim(),
       apps: [],
     };
@@ -157,24 +144,10 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
     });
     setName("");
     setIp("");
-    setMac("");
     setMoonlightHost("");
-    setSectionIndex(0);
+    setSectionIndex(1);
     onFocus(0);
-    onNotify(`已添加 ${host.name}。首次连接请选择「配对」。`);
-  };
-
-  const handleWake = async (host: StreamingHost) => {
-    if (!host.mac) {
-      onNotify("该主机未配置 MAC 地址");
-      return;
-    }
-    try {
-      await api.wakeOnLan(host.mac);
-      onNotify(`已向 ${host.name} (${host.mac}) 发送 WOL 唤醒包`);
-    } catch (e) {
-      onNotify(`唤醒失败: ${String(e)}`);
-    }
+    onNotify(`已添加 ${host.name}。仅会复用 Moonlight 官方客户端中已完成的配对。`);
   };
 
   const refreshApps = async (hosts: StreamingHost[], quiet = false) => {
@@ -237,65 +210,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
     });
   };
 
-  const handleRequestTrust = async (peer: PeerView) => {
-    try {
-      const code = await api.requestPeerTrust(peer);
-      setTrustingPeer({ nodeId: peer.node_id, deviceName: peer.device_name, code });
-      onNotify(`已向 ${peer.device_name} 发送互信请求，验证码 ${code}`);
-    } catch (e) {
-      onNotify(`发起互信失败：${String(e)}`);
-    }
-  };
-
-  const handleRemoveTrust = async (peer: PeerView) => {
-    try {
-      await api.removeTrustedPeer(peer.node_id);
-      await refreshPeers();
-      onNotify(`已取消与 ${peer.device_name} 的互信`);
-    } catch (e) {
-      onNotify(`取消互信失败：${String(e)}`);
-    }
-  };
-
-  const handleWakePeer = async (peer: PeerView) => {
-    if (!peer.mac) {
-      onNotify("暂未获取到该设备的 MAC 地址");
-      return;
-    }
-    try {
-      await api.wakeOnLan(peer.mac);
-      onNotify(`已向 ${peer.device_name} (${peer.mac}) 发送 WOL 唤醒包`);
-    } catch (e) {
-      onNotify(`唤醒失败: ${String(e)}`);
-    }
-  };
-
-  const handleSyncPeer = async (peer: PeerView) => {
-    setSyncingPeerId(peer.node_id);
-    try {
-      const result = await api.syncPeerConfig(peer.node_id);
-      onNotify(result.message);
-      await refreshPeers();
-    } catch (e) {
-      onNotify(`同步失败：${String(e)}`);
-    } finally {
-      setSyncingPeerId(null);
-    }
-  };
-
-  const handleFetchPeerApps = async (peer: PeerView) => {
-    setLoadingPeerAppsId(peer.node_id);
-    try {
-      const apps = await api.fetchPeerStreamApps(peer.node_id);
-      setPeerAppsMap((prev) => ({ ...prev, [peer.node_id]: apps }));
-      onNotify(`已从 ${peer.device_name} 获取 ${apps.length} 个可串流应用`);
-    } catch (e) {
-      onNotify(`获取应用失败：${String(e)}`);
-    } finally {
-      setLoadingPeerAppsId(null);
-    }
-  };
-
   const handleToggleLocalHost = async (enabled: boolean) => {
     setTogglingHost(true);
     try {
@@ -319,20 +233,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
       onNotify(`切换本机被控状态失败：${String(err)}`);
     } finally {
       setTogglingHost(false);
-    }
-  };
-
-  const handleQuickDownloadTool = async (toolId: "moonlight" | "apollo") => {
-    setDownloadingTool(toolId);
-    try {
-      onNotify(`正在从 GitHub 下载 ${toolId === "moonlight" ? "Moonlight 客户端" : "Apollo 主机引擎"}…`);
-      await api.downloadTool(toolId);
-      await refreshPeers();
-      onNotify(`${toolId === "moonlight" ? "Moonlight" : "Apollo"} 下载完成`);
-    } catch (err) {
-      onNotify(`下载失败：${String(err)}`);
-    } finally {
-      setDownloadingTool(null);
     }
   };
 
@@ -366,7 +266,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
       selected={sectionIndex}
       onSelect={index => {
         setSectionIndex(index);
-        if (index === 1) void refreshPeers();
+        if (index === 0) void refreshPeers();
         if (index === 2 && !discovering) void discover();
       }}
       focusIndex={focusIndex}
@@ -388,7 +288,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
             <div className="tv-page-heading">
               <div>
                 <div style={{ fontSize: 16, fontWeight: 700, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <span>本机串流就绪状态</span>
+                  <span>本机可随时切换角色</span>
                   <span
                     style={{
                       padding: "2px 9px",
@@ -403,9 +303,9 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                   >
                     {config.host_enabled
                       ? hostStatus?.running
-                        ? "本机可被串流（引擎运行中）"
-                        : "已开启被控 · 引擎未运行"
-                      : "本机未开启被控"}
+                        ? "允许接收串流请求 · 主机组件运行中"
+                        : "允许接收串流请求 · 主机组件未运行"
+                      : "默认拒绝接收串流请求"}
                   </span>
                   <span
                     style={{
@@ -417,34 +317,16 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                       color: moonlightInstalled ? "#34d399" : "#fbbf24",
                     }}
                   >
-                    {moonlightInstalled ? "Moonlight 已就绪" : "缺少 Moonlight（无法发起串流）"}
+                    {moonlightInstalled ? "可作为接收端观看另一台设备" : "缺少 Moonlight · 不能作为接收端"}
                   </span>
                 </div>
                 <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
-                  被串流端需开启「允许被串流」并运行 Apollo/Sunshine；发起串流端需安装 Moonlight 客户端。
+                  同一个 BigScreen 安装同时管理两种角色。允许别人串流本机与本机观看别人是两个独立方向，不共享长期秘密。
                 </div>
               </div>
               <div className="tv-page-actions">
-                {!apolloInstalled && (
-                  <button
-                    type="button"
-                    className="tv-btn"
-                    disabled={downloadingTool !== null}
-                    onClick={() => void handleQuickDownloadTool("apollo")}
-                  >
-                    <Download size={15} /> {downloadingTool === "apollo" ? "下载 Apollo 中…" : "Apollo 手动安装说明"}
-                  </button>
-                )}
-                {!moonlightInstalled && (
-                  <button
-                    type="button"
-                    className="tv-btn primary"
-                    disabled={downloadingTool !== null}
-                    onClick={() => void handleQuickDownloadTool("moonlight")}
-                  >
-                    <Download size={15} /> {downloadingTool === "moonlight" ? "下载 Moonlight 中…" : "下载 Moonlight 客户端"}
-                  </button>
-                )}
+                {!apolloInstalled && <span role="status">缺少 Apollo/Sunshine 主机组件</span>}
+                {!moonlightInstalled && <span role="status">缺少 Moonlight 接收组件</span>}
                 <button
                   type="button"
                   className={`tv-btn ${config.host_enabled ? "" : "primary"}`}
@@ -454,13 +336,13 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                   {togglingHost
                     ? "处理中…"
                     : config.host_enabled
-                      ? "关闭本机被控"
-                      : "开启本机被控"}
+                      ? "停止允许别人串流本机"
+                      : "允许别人串流本机"}
                 </button>
               </div>
             </div>
           </div>
-        <p>目前仅支持发现 BigScreen 设备。设备互信、配置同步和免 PIN 串流已停用，请通过 Moonlight 手动配对。</p>
+        <p>发现只列出设备候选和“是否允许被串流”。首次安全授权仍须使用 Moonlight 官方配对；设备名、IP、MAC 和同一 Wi-Fi 都不会授予权限。</p>
         {peers.length === 0 ? (
           <div className="tv-panel" style={{ textAlign: "center", padding: 48 }}>
             <Link2 size={48} color="#60a5fa" style={{ marginBottom: 12 }} />
@@ -472,18 +354,11 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
         ) : (
           peers.map((peer) => {
             const streamIdx = idxCounter++;
-            const appsIdx = idxCounter++;
-            const syncIdx = idxCounter++;
-            const wakeIdx = idxCounter++;
-            const actionIdx = idxCounter++;
-            const peerApps = (peerAppsMap[peer.node_id] ?? []).filter(
-              (name) => name.toLowerCase() !== "desktop"
-            );
             return (
               <div key={peer.node_id} className="tv-panel">
                 <div className="tv-page-heading">
                   <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                    <Monitor size={28} color={peer.trusted ? "#34d399" : "#60a5fa"} />
+                    <Monitor size={28} color={peer.stream_authorized ? "#34d399" : "#60a5fa"} />
                     <div>
                       <div className="tv-page-actions">
                         <span style={{ fontSize: 20, fontWeight: 700 }}>{peer.device_name}</span>
@@ -499,23 +374,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                         >
                           {peer.online ? "在线" : "离线"}
                         </span>
-                        {peer.trusted && (
-                          <span
-                            style={{
-                              padding: "3px 10px",
-                              borderRadius: 999,
-                              fontSize: 12,
-                              fontWeight: 700,
-                              background: "rgba(96, 165, 250, 0.2)",
-                              color: "#60a5fa",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 4,
-                            }}
-                          >
-                            <ShieldCheck size={13} /> 已互信
-                          </span>
-                        )}
                         {peer.online && (
                           <span
                             style={{
@@ -529,118 +387,30 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                               color: peer.host_enabled ? "#c4b5fd" : "#94a3b8",
                             }}
                           >
-                            {peer.host_enabled ? "可串流主机" : "未开启被控"}
+                            {peer.host_enabled ? "对方允许被串流" : "对方未允许被串流"}
                           </span>
                         )}
+                        <span style={{ fontSize: 12, color: peer.stream_authorized ? "#34d399" : "#fbbf24" }}>
+                          {peer.stream_authorized ? "该方向已授权" : "该方向未授权"}
+                        </span>
                       </div>
                       <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 2 }}>
-                        IP: {peer.ip}:{peer.port}
-                        {peer.mac ? ` · MAC: ${peer.mac}` : ""}
-                        {peer.version ? ` · v${peer.version}` : ""}
-                        {peer.last_synced_at
-                          ? ` · 上次同步 ${new Date(peer.last_synced_at * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })}`
-                          : ""}
+                        BigScreen {peer.version ? `v${peer.version}` : "版本未知"} · {peer.stream_block_reason}
                       </div>
                     </div>
                   </div>
                   <div className="tv-page-actions">
-                    {peer.trusted && peer.online && peer.host_enabled && (
-                      <>
-                        <button
-                          data-tv-idx={streamIdx}
-                          className={`tv-btn primary ${focusIndex === streamIdx ? "focused" : ""}`}
-                          onMouseEnter={() => onFocus(streamIdx)}
-                          disabled
-                          onClick={() => handleConnectPeerStream(peer, "Desktop")}
-                        >
-                          <Play size={16} /> 一键串流桌面
-                        </button>
-                        <button
-                          data-tv-idx={appsIdx}
-                          className={`tv-btn ${focusIndex === appsIdx ? "focused" : ""}`}
-                          onMouseEnter={() => onFocus(appsIdx)}
-                          disabled
-                          onClick={() => handleFetchPeerApps(peer)}
-                        >
-                          <RefreshCw size={16} /> {loadingPeerAppsId === peer.node_id ? "读取中…" : "应用列表"}
-                        </button>
-                      </>
-                    )}
-                    {peer.trusted && (
-                      <button
-                        data-tv-idx={syncIdx}
-                        className={`tv-btn ${focusIndex === syncIdx ? "focused" : ""}`}
-                        onMouseEnter={() => onFocus(syncIdx)}
-                        disabled
-                        onClick={() => handleSyncPeer(peer)}
-                      >
-                        <RefreshCw size={16} /> {syncingPeerId === peer.node_id ? "同步中…" : "同步影视与配置"}
-                      </button>
-                    )}
-                    {peer.mac && (
-                      <button
-                        data-tv-idx={wakeIdx}
-                        className={`tv-btn ${focusIndex === wakeIdx ? "focused" : ""}`}
-                        onMouseEnter={() => onFocus(wakeIdx)}
-                        onClick={() => handleWakePeer(peer)}
-                      >
-                        <Power size={16} /> WOL 唤醒
-                      </button>
-                    )}
-                    {peer.trusted ? (
-                      <button
-                        data-tv-idx={actionIdx}
-                        className={`tv-btn danger ${focusIndex === actionIdx ? "focused" : ""}`}
-                        onMouseEnter={() => onFocus(actionIdx)}
-                        onClick={() => handleRemoveTrust(peer)}
-                      >
-                        <Trash2 size={16} /> 取消互信
-                      </button>
-                    ) : (
-                      <button
-                        data-tv-idx={actionIdx}
-                        className={`tv-btn primary ${focusIndex === actionIdx ? "focused" : ""}`}
-                        onMouseEnter={() => onFocus(actionIdx)}
-                        disabled
-                        onClick={() => handleRequestTrust(peer)}
-                      >
-                        <ShieldCheck size={16} /> {trustingPeer?.nodeId === peer.node_id ? "等待对方确认…" : "建立互信"}
-                      </button>
-                    )}
+                    <button
+                      data-tv-idx={streamIdx}
+                      className={`tv-btn primary ${focusIndex === streamIdx ? "focused" : ""}`}
+                      onMouseEnter={() => onFocus(streamIdx)}
+                      disabled={!peer.stream_authorized || !peer.online || !peer.host_enabled || launching}
+                      onClick={() => handleConnectPeerStream(peer, "Desktop")}
+                    >
+                      <Play size={16} /> {peer.stream_authorized ? "串流这台设备" : "等待安全授权"}
+                    </button>
                   </div>
                 </div>
-                {peer.trusted && peer.online && !peer.host_enabled && (
-                  <p role="status" style={{ marginTop: 10, fontSize: 13, color: "#fbbf24" }}>
-                    <strong>{peer.device_name}</strong> 尚未开启「允许被其他设备串流」，请在对方的「串流 → 互联设备」顶部点击「开启本机被控」。
-                  </p>
-                )}
-                {trustingPeer?.nodeId === peer.node_id && (
-                  <p role="status" style={{ marginTop: 12 }}>
-                    请在 <strong>{peer.device_name}</strong> 上确认互信请求，验证码：<strong>{trustingPeer.code}</strong>
-                  </p>
-                )}
-                {peerApps.length > 0 && (
-                  <div className="ps5-stream-apps">
-                    {peerApps.map((appName) => {
-                      const appIdx = idxCounter++;
-                      return (
-                        <button
-                          key={appName}
-                          data-tv-idx={appIdx}
-                          className={`ps5-stream-app ${focusIndex === appIdx ? "focused" : ""}`}
-                          onMouseEnter={() => onFocus(appIdx)}
-                          onClick={() => handleConnectPeerStream(peer, appName)}
-                          disabled={launching}
-                        >
-                          <div className="ps5-stream-app-title">{appName}</div>
-                          <div className="ps5-stream-app-meta">
-                            {config.streaming_quality.resolution} · {config.streaming_quality.fps} FPS
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
             );
           })
@@ -670,10 +440,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
               <input className="tv-input" placeholder="192.168.1.100" value={ip} onChange={(e) => setIp(e.target.value)} />
             </label>
             <label>
-              <span className="tv-field-label">MAC 地址（可选）</span>
-              <input className="tv-input" placeholder="AA:BB:CC:DD:EE:FF" value={mac} onChange={(e) => setMac(e.target.value)} />
-            </label>
-            <label>
               <span className="tv-field-label">Moonlight 主机名（可选）</span>
               <input className="tv-input" placeholder="默认同 IP" value={moonlightHost} onChange={(e) => setMoonlightHost(e.target.value)} />
             </label>
@@ -690,7 +456,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
         </div>
       ) : (
         config.streaming_hosts.map((host) => {
-          const wakeIdx = idxCounter++;
           const pairIdx = idxCounter++;
           const refreshIdx = idxCounter++;
           const desktopIdx = idxCounter++;
@@ -719,19 +484,11 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                       </span>
                     </div>
                     <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 2 }}>
-                      IP: {host.ip} {host.mac ? `· MAC: ${host.mac}` : ""}
+                      兼容模式地址：{host.ip}
                     </div>
                   </div>
                 </div>
                 <div className="tv-page-actions">
-                  <button
-                    data-tv-idx={wakeIdx}
-                    className={`tv-btn ${focusIndex === wakeIdx ? "focused" : ""}`}
-                    onMouseEnter={() => onFocus(wakeIdx)}
-                    onClick={() => handleWake(host)}
-                  >
-                    <Power size={16} /> WOL 唤醒
-                  </button>
                   {!pairedHosts[host.id] && <button
                     data-tv-idx={pairIdx}
                     className={`tv-btn ${focusIndex === pairIdx ? "focused" : ""}`}

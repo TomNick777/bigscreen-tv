@@ -83,9 +83,24 @@ pub struct PeerView {
     pub host_enabled: bool,
     pub online: bool,
     pub trusted: bool,
+    /// Directional streaming authorization is independent from legacy peer
+    /// metadata. Discovery, names, IPs, and old peer tokens never grant it.
+    pub stream_authorized: bool,
+    pub stream_block_reason: String,
     pub version: Option<String>,
     pub shared_rev: Option<u64>,
     pub last_synced_at: Option<i64>,
+}
+
+fn stream_access(online: bool, host_enabled: bool) -> (bool, String) {
+    let reason = if !online {
+        "设备当前离线"
+    } else if !host_enabled {
+        "对方尚未开启“允许被串流”"
+    } else {
+        "尚未完成该方向的安全设备授权；发现信息不能用于授权"
+    };
+    (false, reason.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +340,8 @@ impl PeerState {
 
         for peer in &store.trusted_peers {
             let live = discovered.get(&peer.node_id);
+            let host_enabled = live.map(|d| d.host_enabled).unwrap_or(false);
+            let (stream_authorized, stream_block_reason) = stream_access(live.is_some(), host_enabled);
             by_id.insert(
                 peer.node_id.clone(),
                 PeerView {
@@ -337,9 +354,11 @@ impl PeerState {
                         .unwrap_or_else(|| peer.last_ip.clone()),
                     port: live.map(|d| d.port).unwrap_or(peer.last_port),
                     mac: live.and_then(|d| d.mac.clone()).or_else(|| peer.mac.clone()),
-                    host_enabled: live.map(|d| d.host_enabled).unwrap_or(false),
+                    host_enabled,
                     online: live.is_some(),
                     trusted: true,
+                    stream_authorized,
+                    stream_block_reason,
                     version: live.map(|d| d.version.clone()),
                     shared_rev: live.map(|d| d.shared_rev),
                     last_synced_at: peer.last_synced_at,
@@ -349,6 +368,7 @@ impl PeerState {
 
         for (node_id, live) in discovered.iter() {
             if !by_id.contains_key(node_id) {
+                let (stream_authorized, stream_block_reason) = stream_access(true, live.host_enabled);
                 by_id.insert(
                     node_id.clone(),
                     PeerView {
@@ -360,6 +380,8 @@ impl PeerState {
                         host_enabled: live.host_enabled,
                         online: true,
                         trusted: false,
+                        stream_authorized,
+                        stream_block_reason,
                         version: Some(live.version.clone()),
                         shared_rev: Some(live.shared_rev),
                         last_synced_at: None,
@@ -394,21 +416,14 @@ impl PeerState {
     pub fn refresh_mdns_registration(
         &self,
         host_enabled: bool,
-        shared_rev: u64,
-        shared_updated_at: i64,
+        _shared_rev: u64,
+        _shared_updated_at: i64,
     ) {
         let daemon = self.inner.mdns.lock().unwrap().clone();
         if let Some(daemon) = daemon {
             let port = *self.inner.control_port.lock().unwrap();
             if port > 0 {
-                let _ = register_mdns_service(
-                    &daemon,
-                    &self.inner,
-                    port,
-                    host_enabled,
-                    shared_rev,
-                    shared_updated_at,
-                );
+                let _ = register_mdns_service(&daemon, &self.inner, port, host_enabled);
             }
         }
     }
@@ -540,7 +555,7 @@ fn apply_remote_envelope(
     envelope: &SharedConfigEnvelope,
     direction: &str,
 ) -> Result<bool, String> {
-    let (rescan, host_enabled, rev, updated_at, changed) = {
+    let (rescan, host_enabled, rev, _updated_at, changed) = {
         let cfg_state = app.state::<ConfigState>();
         let mut guard = cfg_state.0.lock().map_err(|e| e.to_string())?;
         let mut next = guard.clone();
@@ -573,7 +588,7 @@ fn apply_remote_envelope(
     if let Some(daemon) = daemon {
         let port = *inner.control_port.lock().unwrap();
         if port > 0 {
-            let _ = register_mdns_service(&daemon, inner, port, host_enabled, rev, updated_at);
+            let _ = register_mdns_service(&daemon, inner, port, host_enabled);
         }
     }
 
@@ -709,8 +724,6 @@ fn register_mdns_service(
     inner: &PeerInner,
     port: u16,
     host_enabled: bool,
-    shared_rev: u64,
-    shared_updated_at: i64,
 ) -> Result<(), String> {
     let ip = detect_lan_ipv4().or_else(|| *inner.lan_ip.lock().unwrap());
     let Some(ip) = ip else {
@@ -725,13 +738,6 @@ fn register_mdns_service(
         let store = inner.store.lock().unwrap();
         (store.node_id.clone(), store.device_name.clone())
     };
-    let mac = inner
-        .mac_address
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_default();
-
     let host_label: String = node_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -739,16 +745,13 @@ fn register_mdns_service(
         .collect();
     let host_fqdn = format!("bigscreen-{host_label}.local.");
     let host_flag = if host_enabled { "1" } else { "0" };
-    let rev_str = shared_rev.to_string();
-    let ts_str = shared_updated_at.to_string();
+    // Discovery only supplies candidates and a minimum capability summary.
+    // MAC addresses, config revisions, local paths, and secrets remain local.
     let props = [
         ("v", "1"),
         ("id", node_id.as_str()),
         ("name", device_name.as_str()),
-        ("mac", mac.as_str()),
         ("host", host_flag),
-        ("rev", rev_str.as_str()),
-        ("ts", ts_str.as_str()),
         ("ver", env!("CARGO_PKG_VERSION")),
     ];
 
@@ -1066,22 +1069,15 @@ pub fn start(app: AppHandle) {
         };
         *inner.control_port.lock().unwrap() = port;
 
-        let (host_enabled, shared_rev, shared_updated_at) = app
+        let host_enabled = app
             .state::<ConfigState>()
             .0
             .lock()
-            .map(|c| (c.host_enabled, c.shared_config_rev, c.shared_config_updated_at))
-            .unwrap_or((false, 0, 0));
+            .map(|c| c.host_enabled)
+            .unwrap_or(false);
 
         if let Ok(daemon) = ServiceDaemon::new() {
-            let _ = register_mdns_service(
-                &daemon,
-                &inner,
-                port,
-                host_enabled,
-                shared_rev,
-                shared_updated_at,
-            );
+            let _ = register_mdns_service(&daemon, &inner, port, host_enabled);
             *inner.mdns.lock().unwrap() = Some(daemon.clone());
 
             if let Ok(receiver) = daemon.browse(PEER_SERVICE_TYPE) {
@@ -1592,6 +1588,19 @@ mod tests {
                      "/peer/v1/trust/status/example", "/peer/v1/stream/submit-pin"] {
             assert!(!discovery_request(&Method::GET, path));
             assert!(!discovery_request(&Method::POST, path));
+        }
+    }
+
+    #[test]
+    fn discovery_never_grants_directional_stream_access() {
+        for (online, enabled, expected) in [
+            (false, false, "离线"),
+            (true, false, "尚未开启"),
+            (true, true, "安全设备授权"),
+        ] {
+            let (authorized, reason) = stream_access(online, enabled);
+            assert!(!authorized);
+            assert!(reason.contains(expected));
         }
     }
 

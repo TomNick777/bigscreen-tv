@@ -299,6 +299,8 @@ export interface PeerView {
   host_enabled: boolean;
   online: boolean;
   trusted: boolean;
+  stream_authorized: boolean;
+  stream_block_reason: string;
   version: string | null;
   shared_rev?: number | null;
   last_synced_at?: number | null;
