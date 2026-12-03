@@ -1,6 +1,5 @@
 use crate::config::{app_data_dir, save_config_to_disk, write_json_atomic, ConfigState, SharedConfig};
 use crate::games::ProcessTracker;
-use crate::host_engine::HostEngineState;
 use crate::streaming::{self, StreamSession};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Request, State as AxumState};
 use axum::http::{header, StatusCode};
@@ -1037,81 +1036,6 @@ async fn handle_sync_shared_config(
     }
 }
 
-async fn handle_stream_prepare(
-    AxumState(state): AxumState<HttpServerState>,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    if authenticate_trusted_peer(&state.inner, &headers).is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let host_enabled = state
-        .app
-        .state::<ConfigState>()
-        .0
-        .lock()
-        .map(|c| c.host_enabled)
-        .unwrap_or(false);
-    if !host_enabled {
-        return (
-            StatusCode::CONFLICT,
-            "目标设备尚未开启「允许被其他设备串流」",
-        )
-            .into_response();
-    }
-    let engine = state.app.state::<HostEngineState>();
-    if let Err(err) = engine.ensure_running(&state.app).await {
-        return (StatusCode::SERVICE_UNAVAILABLE, err).into_response();
-    }
-    let apps = HostEngineState::list_configured_app_names(&state.app);
-    let device_name = state.inner.store.lock().unwrap().device_name.clone();
-    Json(serde_json::json!({
-        "ready": true,
-        "device_name": device_name,
-        "apps": apps,
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize)]
-struct SubmitPinPayload {
-    pin: String,
-    client_name: String,
-}
-
-async fn handle_stream_submit_pin(
-    AxumState(state): AxumState<HttpServerState>,
-    headers: axum::http::HeaderMap,
-    Json(payload): Json<SubmitPinPayload>,
-) -> Response {
-    let Some(caller) = authenticate_trusted_peer(&state.inner, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let host_enabled = state
-        .app
-        .state::<ConfigState>()
-        .0
-        .lock()
-        .map(|c| c.host_enabled)
-        .unwrap_or(false);
-    if !host_enabled {
-        return (
-            StatusCode::CONFLICT,
-            "目标设备尚未开启「允许被其他设备串流」",
-        )
-            .into_response();
-    }
-    let client_name = if payload.client_name.trim().is_empty() {
-        caller.device_name
-    } else {
-        payload.client_name
-    };
-    let engine = state.app.state::<HostEngineState>();
-    match engine.approve_pin(&payload.pin, &client_name).await {
-        Ok(()) => Json(serde_json::json!({ "paired": true })).into_response(),
-        Err(err) => (StatusCode::BAD_GATEWAY, err).into_response(),
-    }
-}
-
 // Discovery is public. Device control requires authenticated encryption.
 pub(crate) fn require_secure_transport() -> Result<(), String> {
     Err("安全连接尚不可用，请使用 Moonlight 手动配对。".into())
@@ -1260,8 +1184,6 @@ pub fn start(app: AppHandle) {
             .route("/peer/v1/ping", get(handle_ping))
             .route("/peer/v1/config/shared", get(handle_get_shared_config))
             .route("/peer/v1/config/sync", post(handle_sync_shared_config))
-            .route("/peer/v1/stream/prepare", post(handle_stream_prepare))
-            .route("/peer/v1/stream/submit-pin", post(handle_stream_submit_pin))
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .layer(middleware::from_fn(lan_only_guard))
             .with_state(server_state);
@@ -1576,12 +1498,6 @@ pub async fn sync_peer_config(
     sync_with_peer_once(&app, &peer_state.inner, &peer, true).await
 }
 
-fn generate_four_digit_pin() -> String {
-    let bytes = *Uuid::new_v4().as_bytes();
-    let num = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 10_000;
-    format!("{num:04}")
-}
-
 fn resolve_trusted_peer_endpoint(
     inner: &PeerInner,
     node_id: &str,
@@ -1611,132 +1527,12 @@ async fn ensure_peer_ready_and_paired(
     node_id: &str,
     moonlight: &str,
 ) -> Result<(String, Vec<String>), String> {
-    let (peer, ip, port) = resolve_trusted_peer_endpoint(inner, node_id)?;
-    let local_name = inner
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .device_name
-        .clone();
-
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    // 1. Ensure target peer's managed Apollo host is running
-    let prepare_url = format!("http://{ip}:{port}/peer/v1/stream/prepare");
-    let prepare_resp = client
-        .post(&prepare_url)
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {}", peer.outbound_token),
-        )
-        .send()
-        .await
-        .map_err(|e| format!("无法连接 {}：{e}", peer.device_name))?;
-    if !prepare_resp.status().is_success() {
-        let text = prepare_resp.text().await.unwrap_or_default();
-        return Err(if text.trim().is_empty() {
-            format!("{} 无法启动串流主机引擎", peer.device_name)
-        } else {
-            text.trim().to_string()
-        });
-    }
-
-    // 2. If Moonlight is already paired with this IP, return app list directly
-    if let Ok(apps) = streaming::list_apps(moonlight, &ip).await {
-        return Ok((ip, apps));
-    }
-
-    // 3. Otherwise perform PIN-free automatic pairing
-    let pin = generate_four_digit_pin();
-    let mut pair_cmd = tokio::process::Command::new(moonlight);
-    pair_cmd
-        .args(["pair", "--pin", &pin, "--", &ip])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = pair_cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 Moonlight 自动配对：{e}"))?;
-
-    let submit_url = format!("http://{ip}:{port}/peer/v1/stream/submit-pin");
-    let mut submitted = false;
-    let mut last_err = String::new();
-    for _ in 0..12 {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        if let Ok(Some(exit_status)) = child.try_wait() {
-            if !exit_status.success() {
-                let mut err_buf = String::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    use tokio::io::AsyncReadExt;
-                    let _ = stderr.read_to_string(&mut err_buf).await;
-                }
-                let detail = err_buf.trim();
-                return Err(if detail.is_empty() {
-                    format!(
-                        "Moonlight 无法连接到 {} ({ip}:47989)，请检查目标主机防火墙是否放行 Sunshine/Apollo",
-                        peer.device_name
-                    )
-                } else {
-                    format!("Moonlight 自动配对退出：{detail}")
-                });
-            }
-            submitted = true;
-            break;
-        }
-        match client
-            .post(&submit_url)
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer {}", peer.outbound_token),
-            )
-            .json(&serde_json::json!({
-                "pin": pin,
-                "client_name": local_name,
-            }))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                submitted = true;
-                break;
-            }
-            Ok(resp) => {
-                last_err = resp.text().await.unwrap_or_default();
-            }
-            Err(err) => {
-                last_err = err.to_string();
-            }
-        }
-    }
-
-    if !submitted {
-        let _ = child.kill().await;
-        return Err(format!(
-            "免 PIN 自动配对未能提交到 {}：{}",
-            peer.device_name,
-            if last_err.trim().is_empty() {
-                "Apollo 未响应配对请求"
-            } else {
-                last_err.trim()
-            }
-        ));
-    }
-
-    let status = tokio::time::timeout(Duration::from_secs(25), child.wait())
-        .await
-        .map_err(|_| "自动配对等待超时".to_string())?
-        .map_err(|e| format!("无法等待 Moonlight 配对结果：{e}"))?;
-    if !status.success() {
-        return Err(format!("Moonlight 与 {} 自动配对未完成，请重试", peer.device_name));
-    }
-
-    let apps = streaming::list_apps(moonlight, &ip)
-        .await
-        .map_err(|e| format!("自动配对完成但读取应用列表失败：{e}"))?;
+    let (_peer, ip, _port) = resolve_trusted_peer_endpoint(inner, node_id)?;
+    // Never send a Moonlight PIN or reusable peer credential over plaintext.
+    // Only reuse a pairing already authenticated by Moonlight's pinned host certificate.
+    let apps = streaming::list_apps(moonlight, &ip).await.map_err(|_| {
+        "该设备尚未由 Moonlight 的已固定主机证书验证。自动配对保持停用；请使用 Moonlight 官方配对流程。".to_string()
+    })?;
     Ok((ip, apps))
 }
 
@@ -1759,6 +1555,7 @@ pub async fn fetch_peer_stream_apps(
 
 #[tauri::command]
 pub async fn connect_peer_stream(
+    app: AppHandle,
     node_id: String,
     app_name: Option<String>,
     peer_state: State<'_, PeerState>,
@@ -1779,7 +1576,7 @@ pub async fn connect_peer_stream(
     };
 
     let target_app = app_name.or_else(|| Some("Desktop".to_string()));
-    streaming::launch_stream_session(&ip, target_app, &cfg_state, &tracker, &session).await
+    streaming::launch_stream_session(&ip, target_app, &cfg_state, &tracker, &session, Some(&app)).await
 }
 
 #[cfg(test)]

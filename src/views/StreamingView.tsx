@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Download, Link2, Monitor, Play, Power, RefreshCw, ShieldCheck, Trash2, Wifi } from "lucide-react";
 import { api, isTauriEnv } from "../api/tauri";
 import { useBackHandler } from "../hooks/useSecondaryNav";
-import type { AppConfig, HostEngineStatus, PeerView, StreamingHost, ToolStatus, TrustResultEvent } from "../types";
+import type { AppConfig, HostEngineStatus, PeerView, StreamStatusEvent, StreamingHost, ToolStatus, TrustResultEvent } from "../types";
 import { FeaturePage } from "./FeaturePage";
 
 const sections = [
@@ -35,8 +35,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const [moonlightHost, setMoonlightHost] = useState("");
   const [onlineMap, setOnlineMap] = useState<Record<string, boolean>>({});
   const [pairedHosts, setPairedHosts] = useState<Record<string, boolean>>({});
-  const [pairing, setPairing] = useState<{ host: StreamingHost; pin: string } | null>(null);
   const [launching, setLaunching] = useState(false);
+  const [streamStatus, setStreamStatus] = useState<StreamStatusEvent | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [discovered, setDiscovered] = useState<{ name: string; ip: string }[]>([]);
   const [discovering, setDiscovering] = useState(false);
@@ -50,6 +50,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const [togglingHost, setTogglingHost] = useState(false);
   const [downloadingTool, setDownloadingTool] = useState<string | null>(null);
   const savingApps = useRef(false);
+  const returnFocus = useRef<number | null>(null);
 
   const showAdd = sectionIndex === 2;
   const showPeers = sectionIndex === 1;
@@ -95,6 +96,23 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
       void subResult.then((unlisten) => unlisten());
     };
   }, [refreshPeers]);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    const subStatus = listen<StreamStatusEvent>("stream:status", (event) => {
+      setStreamStatus(event.payload);
+      if (event.payload.stage === "exited" || event.payload.stage === "failed") {
+        const idx = returnFocus.current;
+        if (idx !== null) {
+          onFocus(idx);
+          requestAnimationFrame(() => {
+            document.querySelector<HTMLElement>(`[data-tv-idx="${idx}"]`)?.focus({ preventScroll: true });
+          });
+        }
+      }
+    });
+    return () => { void subStatus.then((unlisten) => unlisten()); };
+  }, [onFocus]);
 
   const refreshOnline = useCallback(async () => {
     const entries = await Promise.all(
@@ -198,22 +216,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
     // Refresh the saved hosts once when the streaming view opens.
   }, []);
 
-  const handlePair = async (host: StreamingHost) => {
-    const random = crypto.getRandomValues(new Uint32Array(1))[0];
-    const pin = String(random % 10000).padStart(4, "0");
-    setPairing({ host, pin });
-    try {
-      await api.pairMoonlightHost(host.moonlight_host || host.ip, pin);
-      onNotify(`已与 ${host.name} 配对`);
-      await refreshApps([host]);
-    } catch (e) {
-      onNotify(`配对失败：${String(e)}`);
-    } finally {
-      setPairing(null);
-    }
-  };
-
-  const handleLaunch = async (host: StreamingHost, appName?: string) => {
+  const handleLaunch = async (host: StreamingHost, appName: string | undefined, focusIdx: number) => {
+    returnFocus.current = focusIdx;
     setLaunching(true);
     onNotify(`正在打开 Moonlight：${appName ?? host.name}`);
     try {
@@ -334,7 +338,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
 
   const handleConnectPeerStream = async (peer: PeerView, appName?: string) => {
     setLaunching(true);
-    onNotify(`正在连接 ${peer.device_name}（如首次连接将自动免 PIN 配对）…`);
+    onNotify(`正在连接 ${peer.device_name}；仅允许复用 Moonlight 已验证的配对…`);
     try {
       const connected = await api.connectPeerStream(peer.node_id, appName);
       if (connected && appName && appName.toLowerCase() !== "desktop") {
@@ -731,10 +735,10 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                   {!pairedHosts[host.id] && <button
                     data-tv-idx={pairIdx}
                     className={`tv-btn ${focusIndex === pairIdx ? "focused" : ""}`}
-                    disabled={!!pairing || launching || refreshing}
+                    disabled
                     onMouseEnter={() => onFocus(pairIdx)}
-                    onClick={() => handlePair(host)}
-                  >配对</button>}
+                    title="请先在 Moonlight 官方客户端完成配对"
+                  >需先在 Moonlight 配对</button>}
                   <button
                     data-tv-idx={refreshIdx}
                     className={`tv-btn ${focusIndex === refreshIdx ? "focused" : ""}`}
@@ -748,8 +752,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                     data-tv-idx={desktopIdx}
                     className={`tv-btn primary ${focusIndex === desktopIdx ? "focused" : ""}`}
                     onMouseEnter={() => onFocus(desktopIdx)}
-                    onClick={() => handleLaunch(host, "Desktop")}
-                    disabled={launching || !!pairing}
+                    onClick={() => handleLaunch(host, "Desktop", desktopIdx)}
+                    disabled={launching || !pairedHosts[host.id]}
                   >
                     <Play size={16} /> 串流桌面
                   </button>
@@ -759,8 +763,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                 </div>
               </div>
 
-              {pairing?.host.id === host.id && (
-                <p role="status">在 {host.name} 的 Sunshine PIN 页面输入 <strong>{pairing.pin}</strong>。</p>
+              {streamStatus?.host === (host.moonlight_host || host.ip) && (
+                <p role="status">{streamStatus.message}</p>
               )}
 
               {apps.length > 0 && (
@@ -773,8 +777,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                         data-tv-idx={appIdx}
                         className={`ps5-stream-app ${focusIndex === appIdx ? "focused" : ""}`}
                         onMouseEnter={() => onFocus(appIdx)}
-                        onClick={() => handleLaunch(host, appName)}
-                        disabled={launching || !!pairing}
+                        onClick={() => handleLaunch(host, appName, appIdx)}
+                        disabled={launching || !pairedHosts[host.id]}
                       >
                         <div className="ps5-stream-app-title">{appName}</div>
                         <div className="ps5-stream-app-meta">{config.streaming_quality.resolution} · {config.streaming_quality.fps} FPS</div>

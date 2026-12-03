@@ -353,3 +353,11 @@ export interface TrustResultEvent {
   accepted: boolean;
   message: string;
 }
+
+export interface StreamStatusEvent {
+  host: string;
+  app_name: string | null;
+  stage: "launching" | "window_ready" | "exited" | "failed";
+  message: string;
+  window_ready: boolean;
+}

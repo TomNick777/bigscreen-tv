@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::UdpSocket;
 use std::process::Stdio;
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
@@ -17,6 +17,26 @@ pub struct StreamSession(pub(crate) tokio::sync::Mutex<()>);
 pub struct DiscoveredHost {
     name: String,
     ip: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct StreamStatusEvent {
+    pub host: String,
+    pub app_name: Option<String>,
+    pub stage: String,
+    pub message: String,
+    /// Moonlight created its stream window. This is not a first-frame signal.
+    pub window_ready: bool,
+}
+
+fn emit_stream_status(app: Option<&AppHandle>, host: &str, app_name: &Option<String>,
+    stage: &str, message: impl Into<String>, window_ready: bool) {
+    if let Some(app) = app {
+        let _ = app.emit("stream:status", StreamStatusEvent {
+            host: host.to_string(), app_name: app_name.clone(), stage: stage.to_string(),
+            message: message.into(), window_ready,
+        });
+    }
 }
 
 #[tauri::command]
@@ -143,45 +163,24 @@ pub(crate) async fn list_apps(moonlight: &str, host: &str) -> Result<Vec<String>
 
 #[tauri::command]
 pub async fn pair_moonlight_host(
-    host: String,
-    pin: String,
-    cfg_state: State<'_, ConfigState>,
-    session: State<'_, StreamSession>,
+    _host: String,
+    _pin: String,
+    _cfg_state: State<'_, ConfigState>,
+    _session: State<'_, StreamSession>,
 ) -> Result<(), String> {
-    if pin.len() != 4 || !pin.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("请输入 4 位配对码".into());
-    }
-    let _guard = session
-        .0
-        .try_lock()
-        .map_err(|_| "请先结束当前串流或配对".to_string())?;
-    let moonlight = moonlight_path(&cfg_state)?;
-    let mut command = Command::new(&moonlight);
-    command
-        .args(["pair", "--pin", &pin, "--", &host])
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(120), command.status())
-        .await
-        .map_err(|_| "配对超时，请在主机确认 PIN 后重试".to_string())?
-        .map_err(|e| format!("无法启动 Moonlight 配对：{e}"))?;
-    if !status.success() || list_apps(&moonlight, &host).await.is_err() {
-        return Err(
-            "配对未完成。如果主机已有待处理请求，请在 Sunshine 的 PIN 页面完成或取消该请求。"
-                .into(),
-        );
-    }
-    Ok(())
+    Err("BigScreen 内配对保持停用：当前上游没有可供本应用核验并持久绑定主机证书的免 PIN 授权接口。请先在 Moonlight 官方客户端完成配对。".into())
 }
 
 #[tauri::command]
 pub async fn launch_moonlight_stream(
+    app: AppHandle,
     host: String,
     app_name: Option<String>,
     cfg_state: State<'_, ConfigState>,
     tracker: State<'_, ProcessTracker>,
     session: State<'_, StreamSession>,
 ) -> Result<bool, String> {
-    launch_stream_session(&host, app_name, &cfg_state, &tracker, &session).await
+    launch_stream_session(&host, app_name, &cfg_state, &tracker, &session, Some(&app)).await
 }
 
 pub(crate) async fn launch_stream_session(
@@ -190,6 +189,7 @@ pub(crate) async fn launch_stream_session(
     cfg_state: &ConfigState,
     tracker: &ProcessTracker,
     session: &StreamSession,
+    app: Option<&AppHandle>,
 ) -> Result<bool, String> {
     let moonlight = moonlight_path(cfg_state)?;
     let quality = {
@@ -198,6 +198,8 @@ pub(crate) async fn launch_stream_session(
     };
 
     let mut cmd = Command::new(&moonlight);
+    emit_stream_status(app, host, &app_name, "launching",
+        "正在启动 Moonlight；尚未确认串流窗口或首帧", false);
     let label = if let Some(ref app) = app_name {
         let res_flag = match quality.resolution.as_str() {
             "3840x2160" | "4k" => "--4K",
@@ -230,7 +232,11 @@ pub(crate) async fn launch_stream_session(
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("无法启动 Moonlight：{e}"))?;
+            .map_err(|e| {
+                let message = format!("无法启动 Moonlight：{e}");
+                emit_stream_status(app, host, &app_name, "failed", &message, false);
+                message
+            })?;
         *active = Some(ActiveAppInfo {
             name: label,
             kind: "moonlight".to_string(),
@@ -246,7 +252,11 @@ pub(crate) async fn launch_stream_session(
     while let Ok(1..) = log.read_until(b'\n', &mut line).await {
         let message = String::from_utf8_lossy(&line);
         // Moonlight creates the SDL stream window after LiStartConnection succeeds.
-        connected |= message.contains("Initial window dimensions:");
+        if !connected && message.contains("Initial window dimensions:") {
+            connected = true;
+            emit_stream_status(app, host, &app_name, "window_ready",
+                "Moonlight 串流窗口已就绪；尚未核实首帧", true);
+        }
         if message.contains("Qt Critical:") || message.contains("Qt Fatal:") {
             error = message.trim().splitn(2, "Qt ").last().map(str::to_owned);
         }
@@ -257,9 +267,22 @@ pub(crate) async fn launch_stream_session(
         .await
         .map_err(|e| format!("无法读取 Moonlight 的退出状态：{e}"))?;
     if !status.success() || (app_name.is_some() && !connected) {
-        return Err(error.unwrap_or_else(|| {
+        let message = error.unwrap_or_else(|| {
             "Moonlight 已退出，未能确认串流。请检查主机连接和 Moonlight 的提示。".into()
-        }));
+        });
+        emit_stream_status(app, host, &app_name, "failed", &message, connected);
+        return Err(message);
     }
+    emit_stream_status(app, host, &app_name, "exited", "Moonlight 已正常退出", connected);
     Ok(connected)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn moonlight_window_marker_is_not_named_first_frame() {
+        let line = "Initial window dimensions: 1920x1080";
+        assert!(line.contains("Initial window dimensions:"));
+        assert!(!line.to_ascii_lowercase().contains("first frame"));
+    }
 }

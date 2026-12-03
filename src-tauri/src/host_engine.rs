@@ -307,60 +307,6 @@ impl HostEngineState {
         }
     }
 
-    pub async fn approve_pin(&self, pin: &str, client_name: &str) -> Result<(), String> {
-        if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("无效的 4 位配对 PIN".into());
-        }
-        let dir = engine_dir();
-        let creds = load_or_create_creds(&dir)?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .danger_accept_invalid_certs(true)
-            .timeout(Duration::from_secs(6))
-            .build()
-            .map_err(|e| e.to_string())?;
-
-        let url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/pin");
-        let resp = client
-            .post(&url)
-            .basic_auth(&creds.username, Some(&creds.password))
-            .json(&serde_json::json!({
-                "pin": pin,
-                "name": client_name,
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("无法联系本机 Apollo PIN 接口：{e}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(
-                    "目标主机 47990 端口正由系统已有的 Sunshine/Apollo 占用，无法自动提交配对 PIN。请先停止系统 Sunshine 服务后由 BigScreen 托管，或在「串流主机」页手动输入 PIN 配对。"
-                        .into(),
-                );
-            }
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("Apollo PIN 确认失败 ({status}): {}", text.trim()));
-        }
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        if body.get("status").and_then(|v| v.as_bool()) == Some(false) {
-            return Err("Apollo 尚未收到对应的配对请求或 PIN 不匹配".into());
-        }
-        Ok(())
-    }
-
-    pub fn list_configured_app_names(app: &AppHandle) -> Vec<String> {
-        let mut names = vec!["Desktop".to_string()];
-        if let Ok(cfg) = app.state::<ConfigState>().0.lock() {
-            for game in &cfg.custom_games {
-                if !names.iter().any(|n| n.eq_ignore_ascii_case(&game.name)) {
-                    names.push(game.name.clone());
-                }
-            }
-        }
-        names
-    }
 }
 
 pub fn stop_managed_blocking(app: &AppHandle) {
