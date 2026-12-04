@@ -175,6 +175,7 @@ export const api = {
   fetchMoonlightApps: (host: string) => safeInvoke<string[]>("fetch_moonlight_apps", { host }, []),
   pairMoonlightHost: (host: string, pin: string) =>
     safeInvoke<void>("pair_moonlight_host", { host, pin }),
+  openMoonlightPairing: (host: string) => safeInvoke<string[]>("open_moonlight_pairing", { host }, []),
   launchMoonlightStream: (host: string, appName?: string) =>
     safeInvoke<boolean>("launch_moonlight_stream", {
       host,
@@ -250,13 +251,14 @@ export const api = {
   listPeers: () => safeInvoke<PeerView[]>("list_peers", undefined, []),
   getPendingTrustRequests: () =>
     safeInvoke<PendingTrustRequest[]>("get_pending_trust_requests", undefined, []),
-  requestPeerTrust: (peer: Pick<PeerView, "node_id" | "device_name" | "ip" | "port" | "mac">) =>
+  requestPeerTrust: (peer: Pick<PeerView, "node_id" | "device_name" | "ip" | "port" | "mac">, streamOnly = false) =>
     safeInvoke<string>("request_peer_trust", {
       nodeId: peer.node_id,
       deviceName: peer.device_name,
       ip: peer.ip,
       port: peer.port,
       mac: peer.mac,
+      streamOnly,
     }),
   respondPeerTrust: (requestId: string, accept: boolean) =>
     safeInvoke<void>("respond_peer_trust", { requestId, accept }),

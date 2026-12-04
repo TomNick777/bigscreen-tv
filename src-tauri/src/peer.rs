@@ -47,6 +47,8 @@ pub struct TrustedPeer {
     pub trusted_at: i64,
     #[serde(default)]
     pub last_synced_at: Option<i64>,
+    #[serde(default)]
+    pub stream_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +94,7 @@ pub struct PeerView {
     pub host_enabled: bool,
     pub online: bool,
     pub trusted: bool,
+    pub stream_only: bool,
     /// Directional streaming authorization is independent from legacy peer
     /// metadata. Discovery, names, IPs, and old peer tokens never grant it.
     pub stream_authorized: bool,
@@ -103,7 +106,7 @@ pub struct PeerView {
 
 fn stream_access(trusted: bool, online: bool, host_enabled: bool) -> (bool, String) {
     if !trusted {
-        return (false, "尚未互信，点击「发送邀请」并由对方确认即可自动连接".to_string());
+        return (false, "尚未互信，点击「连接」并由对方确认即可开始串流".to_string());
     }
     if !online {
         return (false, "设备当前离线".to_string());
@@ -125,10 +128,13 @@ pub struct PendingTrustRequest {
     #[serde(default)]
     pub code: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub stream_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TrustResultEvent {
+    pub request_id: String,
     pub node_id: String,
     pub device_name: String,
     pub accepted: bool,
@@ -144,6 +150,8 @@ pub struct SharedConfigEnvelope {
     pub shared: SharedConfig,
     #[serde(default)]
     pub media_manual_matches: HashMap<String, crate::media_details::MediaMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_scrape_results: Option<String>,
     #[serde(default)]
     pub media_watch_progress: HashMap<String, crate::media_player::WatchProgress>,
 }
@@ -380,6 +388,7 @@ impl PeerState {
                     host_enabled,
                     online: live.is_some(),
                     trusted: pinned_trust,
+                    stream_only: peer.stream_only,
                     stream_authorized,
                     stream_block_reason,
                     version: live.map(|d| d.version.clone()),
@@ -404,6 +413,7 @@ impl PeerState {
                         host_enabled: live.host_enabled,
                         online: true,
                         trusted: false,
+                        stream_only: false,
                         stream_authorized,
                         stream_block_reason,
                         version: Some(live.version.clone()),
@@ -461,7 +471,7 @@ impl PeerState {
                 .trusted_peers
                 .iter()
                 .filter(|p| {
-                    !p.cert_fingerprint.trim().is_empty() && discovered.contains_key(&p.node_id)
+                    !p.stream_only && !p.cert_fingerprint.trim().is_empty() && discovered.contains_key(&p.node_id)
                 })
                 .cloned()
                 .collect()
@@ -538,14 +548,14 @@ fn build_local_envelope(app: &AppHandle, inner: &PeerInner) -> Result<SharedConf
         let store = inner.store.lock().map_err(|e| e.to_string())?;
         (store.node_id.clone(), store.device_name.clone())
     };
-    let cfg_state = app.state::<ConfigState>();
-    let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-    let media_manual_matches = app
-        .state::<crate::media_scrape::MediaScraper>()
-        .export_manual_matches();
+    let scraper = app.state::<crate::media_scrape::MediaScraper>();
+    let media_manual_matches = scraper.export_manual_matches();
+    let media_scrape_results = scraper.export_scrape_results()?;
     let media_watch_progress = app
         .state::<crate::media_player::MediaPlayerState>()
         .export_watch_progress();
+    let cfg_state = app.state::<ConfigState>();
+    let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
     Ok(SharedConfigEnvelope {
         rev: cfg.shared_config_rev,
         updated_at: cfg.shared_config_updated_at,
@@ -553,6 +563,7 @@ fn build_local_envelope(app: &AppHandle, inner: &PeerInner) -> Result<SharedConf
         device_name,
         shared: cfg.shared_profile(),
         media_manual_matches,
+        media_scrape_results,
         media_watch_progress,
     })
 }
@@ -562,9 +573,10 @@ fn merge_media_extras(
     envelope: &SharedConfigEnvelope,
     prefer_incoming: bool,
 ) -> Result<(bool, bool), String> {
-    let manual_changed = app
-        .state::<crate::media_scrape::MediaScraper>()
-        .merge_manual_matches(&envelope.media_manual_matches, prefer_incoming)?;
+    let scraper = app.state::<crate::media_scrape::MediaScraper>();
+    let manual_changed =
+        scraper.merge_manual_matches(&envelope.media_manual_matches, prefer_incoming)?;
+    let scrape_changed = scraper.merge_scrape_results(envelope.media_scrape_results.as_deref())?;
     let progress_changed = app
         .state::<crate::media_player::MediaPlayerState>()
         .merge_watch_progress(&envelope.media_watch_progress)?;
@@ -574,7 +586,7 @@ fn merge_media_extras(
     if progress_changed {
         let _ = app.emit("media:closed", ());
     }
-    Ok((manual_changed, progress_changed))
+    Ok((manual_changed || scrape_changed, progress_changed))
 }
 
 fn mark_peer_synced(inner: &PeerInner, node_id: &str) {
@@ -618,8 +630,8 @@ fn apply_remote_envelope(
         (rescan, host_enabled, rev, updated_at, changed)
     };
 
-    let (manual_changed, progress_changed) = merge_media_extras(app, envelope, true)?;
-    let any_changed = changed || manual_changed || progress_changed;
+    let (matches_changed, progress_changed) = merge_media_extras(app, envelope, true)?;
+    let any_changed = changed || matches_changed || progress_changed;
 
     mark_peer_synced(inner, &envelope.source_node_id);
 
@@ -659,6 +671,9 @@ async fn sync_with_peer_once(
     peer: &TrustedPeer,
     force: bool,
 ) -> Result<PeerSyncResult, String> {
+    if peer.stream_only {
+        return Err(format!("{} 尚未允许共享配置", peer.device_name));
+    }
     if peer.cert_fingerprint.trim().is_empty() {
         return Err(format!("与 {} 的互信缺少加密证书绑定，请重新发送邀请", peer.device_name));
     }
@@ -692,7 +707,7 @@ async fn sync_with_peer_once(
     match resp.status.as_str() {
         "applied" => {
             if let Some(remote_env) = resp.local_envelope.as_ref() {
-                let _ = merge_media_extras(app, remote_env, false);
+                merge_media_extras(app, remote_env, false)?;
             }
             mark_peer_synced(inner, &peer.node_id);
             let _ = app.emit("peer:updated", ());
@@ -737,7 +752,7 @@ async fn sync_with_peer_once(
         }),
         _ => {
             let extras_changed = if let Some(remote_env) = resp.local_envelope.as_ref() {
-                let (m, p) = merge_media_extras(app, remote_env, false).unwrap_or((false, false));
+                let (m, p) = merge_media_extras(app, remote_env, false)?;
                 m || p
             } else {
                 false
@@ -853,6 +868,8 @@ struct InboundTrustPayload {
     #[serde(default)]
     code: String,
     offered_token: String,
+    #[serde(default)]
+    stream_only: bool,
 }
 
 #[derive(Serialize)]
@@ -886,12 +903,16 @@ async fn handle_trust_request(
         from_mac: payload.mac,
         code: payload.code,
         created_at: now_unix(),
+        stream_only: payload.stream_only,
     };
 
     {
         let mut map = state.inner.inbound_trust.lock().unwrap();
         let now = now_unix();
         map.retain(|_, entry| now - entry.request.created_at <= TRUST_REQUEST_TTL_SECS);
+        if map.contains_key(&payload.request_id) || map.len() >= 32 {
+            return (StatusCode::TOO_MANY_REQUESTS, "too many device requests").into_response();
+        }
         map.insert(
             payload.request_id.clone(),
             InboundTrustEntry {
@@ -903,6 +924,14 @@ async fn handle_trust_request(
         );
     }
 
+    if req.stream_only {
+        if let Some(main) = state.app.get_webview_window("main") {
+            if main.is_visible().is_ok_and(|visible| !visible) {
+                let _ = main.show();
+            }
+            let _ = main.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    }
     let _ = state.app.emit("peer:trust-request", &req);
     let _ = state.app.emit("peer:updated", ());
 
@@ -1033,8 +1062,11 @@ async fn handle_get_shared_config(
     AxumState(state): AxumState<HttpServerState>,
     request: Request,
 ) -> Response {
-    if authenticate_trusted_peer(&state.inner, &conn, request.headers()).is_none() {
+    let Some(caller) = authenticate_trusted_peer(&state.inner, &conn, request.headers()) else {
         return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if caller.stream_only {
+        return StatusCode::FORBIDDEN.into_response();
     }
     match build_local_envelope(&state.app, &state.inner) {
         Ok(env) => Json(env).into_response(),
@@ -1051,6 +1083,9 @@ async fn handle_sync_shared_config(
     let Some(caller) = authenticate_trusted_peer(&state.inner, &conn, &headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if caller.stream_only {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let (local_env, auto_sync_enabled) = {
         let env = match build_local_envelope(&state.app, &state.inner) {
             Ok(env) => env,
@@ -1092,7 +1127,9 @@ async fn handle_sync_shared_config(
             };
         }
         EnvelopeOrdering::LocalNewer => {
-            let _ = merge_media_extras(&state.app, &incoming, false);
+            if let Err(error) = merge_media_extras(&state.app, &incoming, false) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+            }
             return Json(SharedConfigSyncResponse {
                 status: "local_newer".to_string(),
                 local_envelope: Some(local_env),
@@ -1100,7 +1137,9 @@ async fn handle_sync_shared_config(
             .into_response();
         }
         EnvelopeOrdering::Equal => {
-            let _ = merge_media_extras(&state.app, &incoming, false);
+            if let Err(error) = merge_media_extras(&state.app, &incoming, false) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+            }
             mark_peer_synced(&state.inner, &caller.node_id);
             let _ = state.app.emit("peer:updated", ());
             Json(SharedConfigSyncResponse {
@@ -1364,6 +1403,7 @@ pub fn start(app: AppHandle) {
                                         .iter()
                                         .find(|p| {
                                             p.node_id == node_id
+                                                && !p.stream_only
                                                 && !p.cert_fingerprint.trim().is_empty()
                                         })
                                         .cloned()
@@ -1510,6 +1550,7 @@ pub(crate) async fn request_peer_trust_with_state(
     ip: String,
     port: u16,
     mac: Option<String>,
+    stream_only: bool,
     peer_state: &PeerState,
 ) -> Result<String, String> {
     let local = {
@@ -1547,6 +1588,7 @@ pub(crate) async fn request_peer_trust_with_state(
             "mac": local.3,
             "code": "",
             "offered_token": offered_token,
+            "stream_only": stream_only,
         }))
         .send()
         .await
@@ -1568,6 +1610,7 @@ pub(crate) async fn request_peer_trust_with_state(
     let inner = peer_state.inner.clone();
     let poll_app = app.clone();
     let status_url = format!("https://{ip}:{port}/peer/v1/trust/status/{request_id}");
+    let result_request_id = request_id.clone();
     tauri::async_runtime::spawn(async move {
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1607,22 +1650,38 @@ pub(crate) async fn request_peer_trust_with_state(
                             inbound_token: offered_token.clone(),
                             trusted_at: now_unix(),
                             last_synced_at: None,
+                            stream_only,
                         };
-                        let snapshot = {
+                        let persisted = {
                             let mut store = inner.store.lock().unwrap();
-                            store.trusted_peers.retain(|p| p.node_id != node_id);
-                            store.trusted_peers.push(trusted_peer.clone());
-                            store.clone()
+                            let mut updated = store.clone();
+                            updated.trusted_peers.retain(|p| p.node_id != node_id);
+                            updated.trusted_peers.push(trusted_peer.clone());
+                            save_store(&inner.store_path, &updated).map(|()| *store = updated)
                         };
+                        if let Err(error) = persisted {
+                            let _ = poll_app.emit("peer:trust-result", TrustResultEvent {
+                                request_id: result_request_id,
+                                node_id,
+                                device_name: remote_name,
+                                accepted: false,
+                                message: format!("无法保存设备授权：{error}"),
+                            });
+                            return;
+                        }
                         inner.revoked_peers.lock().unwrap().remove(&node_id);
-                        let _ = save_store(&inner.store_path, &snapshot);
                         let _ = poll_app.emit(
                             "peer:trust-result",
                             TrustResultEvent {
+                                request_id: result_request_id,
                                 node_id,
                                 device_name: remote_name.clone(),
                                 accepted: true,
-                                message: format!("已与 {remote_name} 建立双向互信"),
+                                message: if stream_only {
+                                    format!("{remote_name} 已允许串流")
+                                } else {
+                                    format!("已与 {remote_name} 建立双向互信")
+                                },
                             },
                         );
                         let _ = poll_app.emit("peer:updated", ());
@@ -1632,7 +1691,7 @@ pub(crate) async fn request_peer_trust_with_state(
                             .lock()
                             .map(|c| c.auto_sync_config)
                             .unwrap_or(true);
-                        if auto_sync {
+                        if auto_sync && !stream_only {
                             let _ = sync_with_peer_once(&poll_app, &inner, &trusted_peer, false).await;
                         }
                     }
@@ -1642,6 +1701,7 @@ pub(crate) async fn request_peer_trust_with_state(
                     let _ = poll_app.emit(
                         "peer:trust-result",
                         TrustResultEvent {
+                            request_id: result_request_id,
                             node_id,
                             device_name: device_name.clone(),
                             accepted: false,
@@ -1656,6 +1716,7 @@ pub(crate) async fn request_peer_trust_with_state(
         let _ = poll_app.emit(
             "peer:trust-result",
             TrustResultEvent {
+                request_id: result_request_id,
                 node_id,
                 device_name: device_name.clone(),
                 accepted: false,
@@ -1675,9 +1736,10 @@ pub async fn request_peer_trust(
     ip: String,
     port: u16,
     mac: Option<String>,
+    stream_only: Option<bool>,
     peer_state: State<'_, PeerState>,
 ) -> Result<String, String> {
-    request_peer_trust_with_state(app, node_id, device_name, ip, port, mac, &peer_state).await
+    request_peer_trust_with_state(app, node_id, device_name, ip, port, mac, stream_only.unwrap_or(false), &peer_state).await
 }
 
 pub(crate) fn respond_peer_trust_with_state(
@@ -1686,73 +1748,69 @@ pub(crate) fn respond_peer_trust_with_state(
     accept: bool,
     peer_state: &PeerState,
 ) -> Result<(), String> {
-    let entry_info = {
-        let mut map = peer_state
-            .inner
-            .inbound_trust
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let entry = map
-            .get_mut(&request_id)
-            .ok_or_else(|| "该连接邀请已过期或不存在".to_string())?;
-        if accept {
-            let inbound_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            entry.decision = TrustDecision::Accepted {
-                peer_token: inbound_token.clone(),
-            };
-            Some((
-                entry.request.clone(),
-                entry.offered_token.clone(),
-                entry.offered_cert_fingerprint.clone(),
-                inbound_token,
-            ))
-        } else {
-            entry.decision = TrustDecision::Rejected;
-            None
+    {
+        let mut map = peer_state.inner.inbound_trust.lock().map_err(|e| e.to_string())?;
+        let entry = map.get_mut(&request_id).ok_or("该连接邀请已过期或不存在")?;
+        if now_unix() - entry.request.created_at > TRUST_REQUEST_TTL_SECS
+            || !matches!(entry.decision, TrustDecision::Pending)
+        {
+            return Err("该连接邀请已处理或过期".to_string());
         }
-    };
 
-    if let Some((req, outbound_token, cert_fingerprint, inbound_token)) = entry_info {
-        let snapshot = {
+        if accept {
+            let req = &entry.request;
+            let inbound_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             let mut store = peer_state.inner.store.lock().map_err(|e| e.to_string())?;
-            store
-                .trusted_peers
-                .retain(|p| p.node_id != req.from_node_id);
-            store.trusted_peers.push(TrustedPeer {
+            let mut updated = store.clone();
+            updated.trusted_peers.retain(|peer| peer.node_id != req.from_node_id);
+            updated.trusted_peers.push(TrustedPeer {
                 node_id: req.from_node_id.clone(),
-                device_name: req.from_device_name,
-                last_ip: req.from_ip,
+                device_name: req.from_device_name.clone(),
+                last_ip: req.from_ip.clone(),
                 last_port: req.from_port,
-                mac: req.from_mac,
-                cert_fingerprint,
-                outbound_token,
-                inbound_token,
+                mac: req.from_mac.clone(),
+                cert_fingerprint: entry.offered_cert_fingerprint.clone(),
+                outbound_token: entry.offered_token.clone(),
+                inbound_token: inbound_token.clone(),
                 trusted_at: now_unix(),
                 last_synced_at: None,
+                stream_only: req.stream_only,
             });
-            store.clone()
-        };
-        peer_state
-            .inner
-            .revoked_peers
-            .lock()
-            .unwrap()
-            .remove(&req.from_node_id);
-        save_store(&peer_state.inner.store_path, &snapshot)?;
+            save_store(&peer_state.inner.store_path, &updated)?;
+            *store = updated;
+            peer_state.inner.revoked_peers.lock().unwrap().remove(&req.from_node_id);
+            entry.decision = TrustDecision::Accepted { peer_token: inbound_token };
+        } else {
+            entry.decision = TrustDecision::Rejected;
+        }
     }
 
     let _ = app.emit("peer:updated", ());
     Ok(())
 }
 
+pub(crate) async fn respond_peer_trust_for_app(
+    app: &AppHandle,
+    request_id: String,
+    accept: bool,
+) -> Result<(), String> {
+    let peer_state = app.state::<PeerState>();
+    let request = peer_state.pending_requests().into_iter()
+        .find(|req| req.request_id == request_id)
+        .ok_or("该连接邀请已处理或过期")?;
+    if accept && request.stream_only {
+        crate::host_engine::prepare_host_for_stream_request(app).await?;
+    }
+    respond_peer_trust_with_state(app, request_id, accept, &peer_state)
+}
+
 #[tauri::command]
-pub fn respond_peer_trust(
+pub async fn respond_peer_trust(
     app: AppHandle,
     request_id: String,
     accept: bool,
-    peer_state: State<'_, PeerState>,
 ) -> Result<(), String> {
-    respond_peer_trust_with_state(&app, request_id, accept, &peer_state)
+    respond_peer_trust_for_app(&app, request_id, accept).await
 }
 
 #[tauri::command]
@@ -2043,7 +2101,8 @@ pub(crate) async fn connect_peer_stream_for_app(
             .0
             .try_lock()
             .map_err(|_| "已有串流或配对正在运行，请先结束当前会话".to_string())?;
-        let (ip, _) = ensure_peer_ready_and_paired(app, &peer_state.inner, node_id, &moonlight).await?;
+        let (ip, apps) = ensure_peer_ready_and_paired(app, &peer_state.inner, node_id, &moonlight).await?;
+        let _ = app.emit("stream:apps", serde_json::json!({ "node_id": node_id, "apps": apps }));
         ip
     };
 
@@ -2198,6 +2257,7 @@ mod tests {
             device_name: "Device A".into(),
             shared: populated_shared,
             media_manual_matches: HashMap::new(),
+            media_scrape_results: None,
             media_watch_progress: HashMap::new(),
         };
         let remote_empty = SharedConfigEnvelope {
@@ -2207,6 +2267,7 @@ mod tests {
             device_name: "Device B".into(),
             shared: SharedConfig::default(),
             media_manual_matches: HashMap::new(),
+            media_scrape_results: None,
             media_watch_progress: HashMap::new(),
         };
         assert_eq!(compare_envelopes(&remote_empty, &local), EnvelopeOrdering::LocalNewer);
@@ -2234,6 +2295,7 @@ mod tests {
                 inbound_token: "tok-b-in".into(),
                 trusted_at: now_unix(),
                 last_synced_at: None,
+                stream_only: false,
             }],
         };
 
@@ -2393,6 +2455,7 @@ mod tests {
                         inbound_token: "tok-in".into(),
                         trusted_at: 1,
                         last_synced_at: None,
+                stream_only: false,
                     }],
                 }),
                 discovered: Mutex::new(discovered_map),

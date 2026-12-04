@@ -226,7 +226,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           name: shName.trim(),
           path: shPath.trim(),
           username: shUser.trim() || null,
-          password: shPass.trim() || null,
+          password: shPass || null,
         },
       ],
     })) return;
@@ -575,7 +575,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <div style={{ fontSize: 15, fontWeight: 600 }}>互信设备间自动静默同步共享配置</div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              开启后，已互信的局域网设备将通过 mTLS 加密通道自动同步 NAS 共享目录、媒体服务器、TMDB API Key、手动刮削与观影进度。
+              开启后，已互信的局域网设备将通过 mTLS 加密通道自动同步 NAS 共享目录、媒体服务器、TMDB API Key、刮削结果与观看进度。
             </div>
           </div>
         </label>
@@ -1021,8 +1021,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </select>
           <input className="tv-input" aria-label="共享目录名称" placeholder="名称" value={shName} onChange={(e) => setShName(e.target.value)} />
           <input className="tv-input" aria-label="共享目录地址" placeholder={shKind === "smb" ? "SMB 路径" : "WebDAV 地址"} value={shPath} onChange={(e) => setShPath(e.target.value)} />
-          <input className="tv-input" aria-label="WebDAV 用户名" placeholder="WebDAV 用户名" value={shUser} onChange={(e) => setShUser(e.target.value)} />
-          <input className="tv-input" type="password" aria-label="WebDAV 密码" placeholder="密码" value={shPass} onChange={(e) => setShPass(e.target.value)} />
+          <input className="tv-input" aria-label="共享目录用户名" placeholder="用户名" value={shUser} onChange={(e) => setShUser(e.target.value)} />
+          <input className="tv-input" type="password" aria-label="共享目录密码" placeholder="密码" value={shPass} onChange={(e) => setShPass(e.target.value)} />
           <button type="submit" className="tv-btn primary" aria-label="添加共享目录"><Plus size={16} /></button>
         </form>
         {config.network_shares.map((s) => (

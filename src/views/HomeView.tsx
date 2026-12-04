@@ -1,16 +1,18 @@
 import { MediaPoster } from "./MediaPoster";
 import { useEffect, useMemo, useState } from "react";
-import { Film, Gamepad2, Play, Tv } from "lucide-react";
+import { Film, Gamepad2, Play, Tv, Wifi } from "lucide-react";
 import { api, type BiliVideo } from "../api/tauri";
 import type { AppConfig, GameEntry, MediaItem, WatchProgress } from "../types";
-import { gameKey, mediaKey, readActivity, recordActivity, streamKey } from "../utils/activity";
+import { gameKey, mediaKey, readActivity, streamKey } from "../utils/activity";
 import { isEpisode, loadContinueWatching, mediaSources } from "../utils/mediaLibrary";
+import type { StreamTarget, useStreaming } from "../hooks/useStreaming";
 
 interface Props {
   focusIndex: number;
   games: GameEntry[];
   config: AppConfig;
   watchProgress: WatchProgress;
+  streaming: ReturnType<typeof useStreaming>;
   onFocus: (index: number) => void;
   onNotify: (message: string) => void;
   onLaunchGame: (game: GameEntry) => void;
@@ -39,7 +41,7 @@ function latestPerSeries(cards: Card[]) {
   });
 }
 
-export function HomeView({ focusIndex, games, config, watchProgress, onFocus, onNotify, onLaunchGame, onPlayMedia, onBackdropChange }: Props) {
+export function HomeView({ focusIndex, games, config, watchProgress, streaming, onFocus, onNotify, onLaunchGame, onPlayMedia, onBackdropChange }: Props) {
   const [activity, setActivity] = useState(readActivity);
   const [videos, setVideos] = useState<BiliVideo[]>([]);
   const [feedStatus, setFeedStatus] = useState("正在加载关注动态…");
@@ -95,8 +97,7 @@ export function HomeView({ focusIndex, games, config, watchProgress, onFocus, on
     for (const app of host.apps.filter(name => name.toLowerCase() !== "desktop")) {
       const key = streamKey(host.id, app);
       gameCards.push({ key, title: app, cover: null, label: host.name + " · 串流",
-        open: () => api.launchMoonlightStream(host.moonlight_host || host.ip, app)
-          .then(connected => { if (connected) recordActivity(key); }).catch(e => onNotify(String(e))) });
+        open: () => void streaming.start({ kind: "compatible", host }, app) });
     }
   }
   const mediaCards = useMemo<Card[]>(() => [...media].sort((a, b) => b.item.updated_at - a.item.updated_at).map(({ source, item }) => {
@@ -129,7 +130,41 @@ export function HomeView({ focusIndex, games, config, watchProgress, onFocus, on
       open: () => onPlayMedia(source, item),
     };
   });
+  const peerIPs = new Set(streaming.peers.map(peer => peer.ip));
+  const savedIPs = new Set(config.streaming_hosts.map(host => host.ip));
+  const streamTargets: StreamTarget[] = [
+    ...streaming.peers.filter(peer => peer.online || (peer.trusted && peer.mac))
+      .map(peer => ({ kind: "peer" as const, peer })),
+    ...config.streaming_hosts
+      .filter(host => !peerIPs.has(host.ip))
+      .map(host => ({ kind: "compatible" as const, host })),
+    ...streaming.discovered
+      .filter(host => !peerIPs.has(host.ip) && !savedIPs.has(host.ip))
+      .map(host => ({ kind: "compatible" as const, host })),
+  ];
+  const recentStream = streaming.recent;
+  const streamCards: Card[] = streamTargets.map(target => {
+    const id = target.kind === "peer" ? target.peer.node_id : target.host.id;
+    const name = target.kind === "peer" ? target.peer.device_name : target.host.name;
+    const isRecent = recentStream?.kind === target.kind && recentStream.id === id;
+    const app = isRecent ? recentStream.app : "Desktop";
+    const label = isRecent ? name : "连接并串流";
+    return {
+      key: streamKey(id, app),
+      title: app === "Desktop" ? name : app,
+      label,
+      cover: null,
+      lastPlayed: isRecent ? 1 : 0,
+      open: () => void streaming.start(target, app),
+    };
+  }).sort((a, b) => (b.lastPlayed ?? 0) - (a.lastPlayed ?? 0));
   const rows = [
+    ...(streamCards.length ? [{
+      title: recentStream ? "继续串流" : "串流设备",
+      cards: streamCards,
+      empty: "",
+      icon: Wifi,
+    }] : []),
     ...(continueCards.length ? [{ title: "继续观看", cards: continueCards, empty: "", icon: Play }] : []),
     { title: "最近玩过和看过", cards: recent, empty: "启动游戏或播放影视后，会在这里显示。", icon: Gamepad2 },
     { title: "B站正在关注", cards: following, empty: feedStatus, icon: Tv },

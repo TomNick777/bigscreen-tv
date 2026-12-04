@@ -14,6 +14,7 @@ mod nas_media;
 mod peer;
 mod peer_tls;
 mod smb_library;
+mod smb_connection;
 mod streaming;
 mod tools_manager;
 mod web_viewer;
@@ -189,6 +190,7 @@ pub fn run() {
             streaming::discover_streaming_hosts,
             streaming::fetch_moonlight_apps,
             streaming::pair_moonlight_host,
+            streaming::open_moonlight_pairing,
             streaming::launch_moonlight_stream,
             media_server::fetch_media_items,
             media_server::fetch_media_details,

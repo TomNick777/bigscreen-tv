@@ -299,6 +299,7 @@ export interface PeerView {
   host_enabled: boolean;
   online: boolean;
   trusted: boolean;
+  stream_only: boolean;
   stream_authorized: boolean;
   stream_block_reason: string;
   version: string | null;
@@ -346,10 +347,12 @@ export interface PendingTrustRequest {
   from_port: number;
   from_mac: string | null;
   code: string;
+  stream_only?: boolean;
   created_at: number;
 }
 
 export interface TrustResultEvent {
+  request_id: string;
   node_id: string;
   device_name: string;
   accepted: boolean;

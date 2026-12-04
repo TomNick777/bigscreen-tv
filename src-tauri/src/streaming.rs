@@ -3,8 +3,8 @@ use crate::gamepad::{GamepadState, InputMode};
 use crate::games::{ActiveAppInfo, ProcessTracker};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::net::UdpSocket;
+use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, UdpSocket};
 use std::process::Stdio;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -43,6 +43,11 @@ fn emit_stream_status(app: Option<&AppHandle>, host: &str, app_name: &Option<Str
 #[tauri::command]
 pub async fn discover_streaming_hosts() -> Result<Vec<DiscoveredHost>, String> {
     const SERVICE: &str = "_nvstream._tcp.local.";
+    let local_addresses: HashSet<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|interface| interface.ip())
+        .collect();
     let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
     let result = async {
         let receiver = daemon.browse(SERVICE).map_err(|e| e.to_string())?;
@@ -56,7 +61,7 @@ pub async fn discover_streaming_hosts() -> Result<Vec<DiscoveredHost>, String> {
                         .unwrap_or(&service.fullname)
                         .trim_end_matches('.');
                     for ip in service.get_addresses_v4() {
-                        if !ip.is_loopback() {
+                        if !ip.is_loopback() && !local_addresses.contains(&IpAddr::V4(ip)) {
                             hosts.insert(
                                 ip,
                                 DiscoveredHost {
@@ -175,6 +180,38 @@ pub async fn pair_moonlight_host(
     _session: State<'_, StreamSession>,
 ) -> Result<(), String> {
     Err("BigScreen 内配对保持停用：当前上游没有可供本应用核验并持久绑定主机证书的免 PIN 授权接口。请先在 Moonlight 官方客户端完成配对。".into())
+}
+
+/// Let Moonlight show its own PIN and complete its native pairing flow.
+#[tauri::command]
+pub async fn open_moonlight_pairing(
+    app: AppHandle,
+    host: String,
+    cfg_state: State<'_, ConfigState>,
+    session: State<'_, StreamSession>,
+) -> Result<Vec<String>, String> {
+    let moonlight = moonlight_path(&cfg_state)?;
+    let _guard = session.0.try_lock().map_err(|_| "请先结束当前串流或配对")?;
+    let _gamepad_guard = StreamGamepadGuard::enter(Some(&app));
+    let mut child = Command::new(&moonlight)
+        .args(["pair", "--", &host])
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("无法打开 Moonlight 配对窗口：{e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        match tokio::time::timeout_at(deadline, list_apps(&moonlight, &host)).await {
+            Ok(Ok(apps)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(apps);
+            }
+            Ok(Err(_)) if child.try_wait().map_err(|e| e.to_string())?.is_none() => {}
+            Ok(Err(_)) => return Err("Moonlight 配对窗口已关闭。可以再次尝试配对。".into()),
+            Err(_) => return Err("等待 Moonlight 配对超时。可以再次尝试配对。".into()),
+        }
+    }
 }
 
 #[tauri::command]

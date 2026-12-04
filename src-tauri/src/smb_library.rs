@@ -210,17 +210,18 @@ pub async fn fetch_smb_media(
     share_id: String,
     cfg_state: State<'_, ConfigState>,
 ) -> Result<Vec<MediaItem>, String> {
-    let root = {
+    let share = {
         let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
         cfg.network_shares
             .iter()
             .find(|s| s.id == share_id && matches!(s.kind, NetworkShareKind::Smb))
-            .map(|s| PathBuf::from(&s.path))
+            .cloned()
             .ok_or("找不到 SMB 共享")?
     };
     let handle = app.clone();
     let mut items = tauri::async_runtime::spawn_blocking(move || {
-        let items = scan(&root)?;
+        crate::smb_connection::connect(&share)?;
+        let items = scan(Path::new(&share.path))?;
         for path in items
             .iter()
             .flat_map(|it| [&it.poster_url, &it.backdrop_url, &it.thumbnail_url].into_iter().flatten())

@@ -45,7 +45,7 @@ pub struct CastMember {
     pub image_url: Option<String>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 pub struct EpisodeMetadata {
     pub title: Option<String>,
     pub overview: Option<String>,
@@ -340,6 +340,7 @@ impl FileMediaTarget {
         let path = self.path.clone();
         let series = self.series;
         tokio::task::spawn_blocking(move || {
+            crate::smb_connection::connect(&share)?;
             let root = fs::canonicalize(&share.path);
             if validate_path {
                 let root = root.as_ref().map_err(|_| "无法读取 SMB 共享")?;

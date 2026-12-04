@@ -201,19 +201,30 @@ function Test-StreamFrames([string]$prefix = '') {
             $markerColor = if ($index -eq 1) { [Drawing.Color]::FromArgb(26, 176, 206) } else { [Drawing.Color]::FromArgb(210, 71, 142) }
             foreach ($form in $markers) { $form.BackColor = $markerColor; $form.Refresh() }
             $timer = [Diagnostics.Stopwatch]::StartNew()
+            $frame = $null
+            $overlaps = $false
             do {
                 [Windows.Forms.Application]::DoEvents()
                 Start-Sleep -Milliseconds 250
                 $rect = New-Object AcceptanceStreaming+RECT
                 if (![AcceptanceStreaming]::GetWindowRect($moonlightHwnd, [ref]$rect)) { throw 'Moonlight window disappeared' }
                 $receiver = [Drawing.Rectangle]::FromLTRB($rect.Left,$rect.Top,$rect.Right,$rect.Bottom)
+                $overlaps = $false
                 foreach ($form in $markers) {
-                    if ($receiver.IntersectsWith($form.Bounds)) { throw 'Source marker overlaps the receiver window' }
+                    if ($receiver.IntersectsWith($form.Bounds)) { $overlaps = $true; break }
+                }
+                if ($overlaps) {
+                    # Moonlight can apply its fullscreen geometry after window_ready.
+                    if (![AcceptanceStreaming]::SetWindowPos($moonlightHwnd, [IntPtr]::Zero, $screen.Right-$w, $screen.Bottom-$h, $w, $h, 0x14)) {
+                        throw 'Unable to reposition the Moonlight receiver'
+                    }
+                    continue
                 }
                 $out = if ($index -eq 1) { $f1Path } else { $f2Path }
                 $frame = Capture-WindowFrame -Hwnd $moonlightHwnd -OutPath $out
-            } while ($frame.markerSamples -lt 12 -and $timer.Elapsed.TotalSeconds -lt 15)
-            if ($frame.markerSamples -lt 12) { throw "Source marker missing from Moonlight frame $index" }
+            } while ((!$frame -or $frame.markerSamples -lt 12) -and $timer.Elapsed.TotalSeconds -lt 15)
+            if ($overlaps) { throw 'Source marker overlaps the receiver window' }
+            if (!$frame -or $frame.markerSamples -lt 12) { throw "Source marker missing from Moonlight frame $index" }
             $frame
         }
         $frame1, $frame2 = $frames
@@ -497,6 +508,46 @@ public static class AcceptanceStreaming {
     }
     $sunshineLog = Join-Path $dirB 'host-engine\sunshine.log'
     if (!(Test-Path -LiteralPath $sunshineLog)) { throw 'Missing Node B sunshine.log' }
+    $report.phases[$phase] = 'PASS'
+
+    $phase = 'streamOnlyApproval'
+    $streamRequest = Invoke-NodeApi -Port $portA -Token $tokA -Method POST -Path '/control/v1/trust/request' -Body @{
+        node_id = $nodeIdB
+        device_name = $hostNameB
+        ip = '127.0.0.1'
+        port = $peerPortB
+        stream_only = $true
+    }
+    $stB = Invoke-NodeApi -Port $portB -Token $tokB -Method GET -Path '/control/v1/status'
+    if (!($stB.pending_trust | Where-Object { $_.request_id -eq $streamRequest.request_id -and $_.stream_only })) {
+        throw 'Node B did not receive a stream-only request'
+    }
+    $null = Invoke-NodeApi -Port $portB -Token $tokB -Method POST -Path '/control/v1/trust/respond' -Body @{
+        request_id = $streamRequest.request_id
+        accept = $true
+    }
+    $sw.Restart()
+    do {
+        $stA = Invoke-NodeApi -Port $portA -Token $tokA -Method GET -Path '/control/v1/status'
+        $peerB = $stA.peers | Where-Object { $_.node_id -eq $nodeIdB }
+        if ($peerB.stream_only) { break }
+        Start-Sleep -Milliseconds 250
+    } while ($sw.Elapsed.TotalSeconds -lt 15)
+    if (!$peerB.stream_only) { throw 'Node A did not persist the stream-only approval' }
+    foreach ($pair in @(
+        @{ port = $portA; token = $tokA; node = $nodeIdB },
+        @{ port = $portB; token = $tokB; node = $stA.local_peer.node_id }
+    )) {
+        $blocked = $false
+        try {
+            $null = Invoke-NodeApi -Port $pair.port -Token $pair.token -Method POST -Path '/control/v1/config/sync' -Body @{ node_id = $pair.node }
+        } catch {
+            $detail = $_.Exception.Message -replace '(?s)^[^{]*', ''
+            if (($detail | ConvertFrom-Json -ErrorAction Stop).error -notlike '*尚未允许共享配置') { throw }
+            $blocked = $true
+        }
+        if (!$blocked) { throw 'Streaming-only approval allowed shared config sync' }
+    }
     $report.phases[$phase] = 'PASS'
 
     $phase = 'pairAndApps'

@@ -3,7 +3,7 @@ use crate::games::ProcessTracker;
 use crate::host_engine::HostEngineState;
 use crate::peer::{
     connect_peer_stream_for_app, fetch_peer_stream_apps_for_app, request_peer_trust_with_state,
-    respond_peer_trust_with_state, sync_peer_config_with_state, update_local_device_name_with_state,
+    respond_peer_trust_for_app, sync_peer_config_with_state, update_local_device_name_with_state,
     PeerState,
 };
 use crate::streaming::StreamStatusEvent;
@@ -228,6 +228,8 @@ struct TrustRequestPayload {
     device_name: String,
     ip: String,
     port: u16,
+    #[serde(default)]
+    stream_only: bool,
 }
 
 async fn handle_trust_request(
@@ -246,6 +248,7 @@ async fn handle_trust_request(
         payload.ip,
         payload.port,
         None,
+        payload.stream_only,
         &peer_state,
     )
     .await
@@ -269,9 +272,7 @@ async fn handle_trust_respond(
     if !authorized(&headers, &state.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let peer_state = state.app.state::<PeerState>();
-    match respond_peer_trust_with_state(&state.app, payload.request_id, payload.accept, &peer_state)
-    {
+    match respond_peer_trust_for_app(&state.app, payload.request_id, payload.accept).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => err_response(StatusCode::BAD_REQUEST, e),
     }

@@ -6,7 +6,8 @@ import { listen } from "@tauri-apps/api/event";
 import { api, clearMediaLibraryCache, isTauriEnv } from "./api/tauri";
 import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
-import type { AppConfig, ConfigSyncedEvent, GameEntry, MediaItem, PendingTrustRequest, PlaybackSelection, TabId, TrustResultEvent, TvAction, WatchProgress } from "./types";
+import { useStreaming } from "./hooks/useStreaming";
+import type { AppConfig, ConfigSyncedEvent, GameEntry, MediaItem, PendingTrustRequest, PlaybackSelection, StreamingHost, TabId, TrustResultEvent, TvAction, WatchProgress } from "./types";
 import { findNextFocusable } from "./utils/spatialNav";
 import { mediaSources } from "./utils/mediaLibrary";
 import { tvSound } from "./utils/sound";
@@ -43,6 +44,9 @@ export const App: React.FC = () => {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [trustRequests, setTrustRequests] = useState<PendingTrustRequest[]>([]);
   const [trustModalAcceptFocus, setTrustModalAcceptFocus] = useState(true);
+  const [trustError, setTrustError] = useState("");
+  const [respondingTrust, setRespondingTrust] = useState(false);
+  const trustResponseInFlight = useRef(false);
   const [playback, setPlayback] = useState<(PlaybackSelection & { alreadyOpen?: boolean }) | null>(null);
   const [watchProgress, setWatchProgress] = useState<WatchProgress>({});
   const content = useRef<HTMLElement>(null);
@@ -156,13 +160,26 @@ export const App: React.FC = () => {
   }, [notify]);
 
   const handleRespondTrust = useCallback(async (requestId: string, accept: boolean) => {
+    if (trustResponseInFlight.current) return;
+    trustResponseInFlight.current = true;
+    setTrustError("");
+    setRespondingTrust(true);
     try {
       await api.respondPeerTrust(requestId, accept);
       setTrustRequests((prev) => prev.filter((item) => item.request_id !== requestId));
       setTrustModalAcceptFocus(true);
-      notify(accept ? "已确认互信，两台设备已建立加密连接" : "已拒绝设备连接邀请");
+      notify(accept ? "已允许设备连接" : "已拒绝设备连接请求");
     } catch (error) {
-      notify(`处理连接邀请失败：${String(error)}`);
+      const requests = await api.getPendingTrustRequests().catch(() => null);
+      if (requests && !requests.some(request => request.request_id === requestId)) {
+        setTrustRequests(prev => prev.filter(request => request.request_id !== requestId));
+        notify("连接请求已结束，请在电视端重新连接。");
+      } else {
+        setTrustError(String(error));
+      }
+    } finally {
+      trustResponseInFlight.current = false;
+      setRespondingTrust(false);
     }
   }, [notify]);
 
@@ -188,6 +205,7 @@ export const App: React.FC = () => {
       }
       const soundOn = config?.ui_sounds ?? true;
       if (trustRequests[0]) {
+        if (trustResponseInFlight.current) return;
         if (action === "left" || action === "right") {
           tvSound.nav(soundOn);
           setTrustModalAcceptFocus((prev) => !prev);
@@ -286,6 +304,17 @@ export const App: React.FC = () => {
 
   useTvInput(handleAction, !playback);
 
+  const saveStreamingHost = useCallback(async (host: StreamingHost) => {
+    const current = await api.getConfig();
+    const savedHost = current.streaming_hosts.find(existing => existing.id === host.id);
+    const hosts = savedHost
+      ? current.streaming_hosts.map(existing => existing.id === host.id ? { ...existing, apps: host.apps } : existing)
+      : [...current.streaming_hosts, host];
+    if (savedHost && JSON.stringify(savedHost.apps) === JSON.stringify(host.apps)) return;
+    setConfig(await api.saveConfig({ ...current, streaming_hosts: hosts }, current));
+  }, []);
+  const streaming = useStreaming(saveStreamingHost);
+
   const handleSaveConfig = async (next: AppConfig, previous = config) => {
     try {
       const saved = await api.saveConfig(next, previous);
@@ -365,12 +394,30 @@ export const App: React.FC = () => {
       </header>
 
       <main className="tv-content" ref={content}>
+        {streaming.status && (
+          <div className="tv-panel tv-page-heading stream-progress">
+            <span role="status">{streaming.status.message}</span>
+            {(streaming.status.cancelable || streaming.status.retry) && (
+              <button type="button" data-tv-idx={1000000}
+                className={`tv-btn ${bodyFocusIdx === 1000000 ? "focused" : ""}`}
+                onMouseEnter={() => setBodyFocusIdx(1000000)}
+                onFocus={() => setBodyFocusIdx(1000000)}
+                onClick={() => {
+                  setBodyFocusIdx(0);
+                  (streaming.status?.retry ?? streaming.cancel)();
+                }}>
+                {streaming.status.pending ? "取消连接" : "重试串流"}
+              </button>
+            )}
+          </div>
+        )}
         {activeTab === "home" && (
           <HomeView
             focusIndex={bodyFocusIdx}
             games={games}
             config={config}
             watchProgress={watchProgress}
+            streaming={streaming}
             onFocus={setBodyFocusIdx}
             onNotify={notify}
             onLaunchGame={handleLaunchGame}
@@ -406,6 +453,7 @@ export const App: React.FC = () => {
 
         {activeTab === "streaming" && (
           <StreamingView
+            streaming={streaming}
             focusIndex={bodyFocusIdx}
             config={config}
             onFocus={setBodyFocusIdx}
@@ -464,15 +512,21 @@ export const App: React.FC = () => {
           aria-label="设备连接邀请"
         >
           <div className="shortcuts-modal" style={{ maxWidth: 500 }}>
-            <h2 style={{ margin: "0 0 10px", fontSize: 22 }}>收到设备连接邀请</h2>
+            <h2 style={{ margin: "0 0 10px", fontSize: 22 }}>
+              {trustRequests[0].stream_only ? "允许这台设备串流？" : "允许共享配置？"}
+            </h2>
             <p style={{ margin: "0 0 20px", color: "var(--text-secondary)", lineHeight: 1.65 }}>
-              局域网设备 <strong>{trustRequests[0].from_device_name}</strong> ({trustRequests[0].from_ip}) 邀请与本机建立双向互信。
-              确认后，两台设备将通过加密通道自动连接，并共享 NAS 影视库、TMDB API 与观看进度。
+              <strong>{trustRequests[0].from_device_name}</strong>（{trustRequests[0].from_ip}）
+              {trustRequests[0].stream_only
+                ? "请求串流这台电脑的桌面和游戏。允许后会自动继续，首次准备可能需要 Windows 管理员授权。"
+                : "请求与这台电脑共享 NAS 影视库、TMDB 设置和观看进度，并建立设备互信。"}
             </p>
+            {trustError && <p role="alert">{trustError}</p>}
             <div className="tv-page-actions" style={{ justifyContent: "flex-end" }}>
               <button
                 type="button"
                 className={`tv-btn ${!trustModalAcceptFocus ? "focused" : ""}`}
+                disabled={respondingTrust}
                 onMouseEnter={() => setTrustModalAcceptFocus(false)}
                 onClick={() => handleRespondTrust(trustRequests[0].request_id, false)}
               >
@@ -481,10 +535,11 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className={`tv-btn primary ${trustModalAcceptFocus ? "focused" : ""}`}
+                disabled={respondingTrust}
                 onMouseEnter={() => setTrustModalAcceptFocus(true)}
                 onClick={() => handleRespondTrust(trustRequests[0].request_id, true)}
               >
-                确认互信
+                {respondingTrust ? "正在处理…" : trustRequests[0].stream_only ? "允许串流" : "允许共享配置"}
               </button>
             </div>
           </div>

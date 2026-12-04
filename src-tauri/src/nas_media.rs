@@ -200,7 +200,8 @@ pub async fn browse_network_share(
     };
 
     match share.kind {
-        NetworkShareKind::Smb => {
+        NetworkShareKind::Smb => tauri::async_runtime::spawn_blocking(move || {
+            crate::smb_connection::connect(&share)?;
             let target = match subpath {
                 Some(ref sub) if !sub.is_empty() => Path::new(&share.path).join(sub),
                 _ => Path::new(&share.path).to_path_buf(),
@@ -226,7 +227,7 @@ pub async fn browse_network_share(
             }
             entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
             Ok(entries)
-        }
+        }).await.map_err(|error| error.to_string())?,
         NetworkShareKind::WebDav => {
             let target_url = subpath
                 .filter(|s| !s.is_empty())

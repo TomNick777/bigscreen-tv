@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
@@ -873,20 +873,71 @@ fn build_one_click_setup_script(
 #[tauri::command]
 pub async fn setup_local_streaming_environment(
     app: AppHandle,
-    engine: State<'_, HostEngineState>,
 ) -> Result<HostEngineStatus, String> {
+    setup_streaming_environment(&app).await
+}
+
+pub(crate) async fn prepare_host_for_stream_request(app: &AppHandle) -> Result<(), String> {
+    let engine = app.state::<HostEngineState>();
+    let status = engine.status(app).await;
+    if status.enabled && status.running && status.managed_by_us {
+        return Ok(());
+    }
+
+    // A previously prepared host may have been paused. The local approval
+    // explicitly enables it again, so reuse the installed drivers and firewall rules.
+    let environment = inspect_host_environment();
+    if status.installed
+        && environment.auto_start_tray
+        && environment.vdd_installed
+        && environment.vigembus_installed
+        && (!status.running || status.managed_by_us)
+    {
+        engine.ensure_running(app).await?;
+        enable_stream_host(app, false)?;
+    } else {
+        setup_streaming_environment(app).await?;
+    }
+    Ok(())
+}
+
+fn enable_stream_host(app: &AppHandle, configure_tray: bool) -> Result<(), String> {
+    let cfg_state = app.state::<ConfigState>();
+    let (revision, updated_at) = {
+        let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
+        let mut updated = cfg.clone();
+        updated.host_enabled = true;
+        if configure_tray {
+            updated.launch_mode = "tray".to_string();
+            let detected = tools_manager::inspect_tools(&cfg.tools);
+            if let Some(moonlight) = detected.iter().find(|tool| tool.id == "moonlight") {
+                updated.tools.moonlight_path = moonlight.path.clone();
+            }
+            if let Some(apollo) = detected.iter().find(|tool| tool.id == "apollo") {
+                updated.tools.apollo_path = apollo.path.clone();
+            }
+        }
+        crate::config::save_config_to_disk(&updated)?;
+        *cfg = updated;
+        (cfg.shared_config_rev, cfg.shared_config_updated_at)
+    };
+    app.state::<crate::peer::PeerState>().refresh_mdns_registration(true, revision, updated_at);
+    let _ = app.emit("settings:changed", ());
+    let _ = app.emit("peer:updated", ());
+    Ok(())
+}
+
+async fn setup_streaming_environment(app: &AppHandle) -> Result<HostEngineStatus, String> {
     #[cfg(not(windows))]
     {
-        let _ = (app, engine);
+        let _ = app;
         return Err("仅 Windows 支持一键环境准备".into());
     }
 
     #[cfg(windows)]
     {
-        use tauri::Emitter;
-
         let env_before = inspect_host_environment();
-        let apollo_installed = find_apollo_exe(&app).is_some();
+        let apollo_installed = find_apollo_exe(app).is_some();
         let need_apollo = !apollo_installed || !env_before.vdd_installed;
         let need_vigem = !env_before.vigembus_installed;
 
@@ -940,33 +991,11 @@ pub async fn setup_local_streaming_environment(
             return Err("未完成管理员授权或安装被取消，请重试。".into());
         }
 
-        // Enable auto-start in tray mode, host_enabled, and auto_sync_config
         let _ = win_env::write_auto_start(true, true);
-        {
-            let cfg_state = app.state::<ConfigState>();
-            let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-            cfg.host_enabled = true;
-            cfg.launch_mode = "tray".to_string();
-            cfg.auto_sync_config = true;
-            let detected = tools_manager::inspect_tools(&cfg.tools);
-            if let Some(m) = detected.iter().find(|t| t.id == "moonlight") {
-                cfg.tools.moonlight_path = m.path.clone();
-            }
-            if let Some(a) = detected.iter().find(|t| t.id == "apollo") {
-                cfg.tools.apollo_path = a.path.clone();
-            }
-            crate::config::save_config_to_disk(&cfg)?;
-            let peer_state = app.state::<crate::peer::PeerState>();
-            peer_state.refresh_mdns_registration(
-                cfg.host_enabled,
-                cfg.shared_config_rev,
-                cfg.shared_config_updated_at,
-            );
-        }
-
-        let host_status = engine.ensure_running(&app).await?;
-        let _ = app.emit("settings:changed", ());
-        let _ = app.emit("peer:updated", ());
+        let engine = app.state::<HostEngineState>();
+        engine.ensure_running(app).await?;
+        enable_stream_host(app, true)?;
+        let host_status = engine.status(app).await;
         Ok(host_status)
     }
 }

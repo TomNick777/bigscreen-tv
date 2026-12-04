@@ -157,9 +157,12 @@ impl VideoSource {
                     relay: Some(relay),
                 });
             }
-            let root = tokio::fs::canonicalize(&share.path)
+            let root = tokio::task::spawn_blocking(move || {
+                crate::smb_connection::connect(&share)?;
+                std::fs::canonicalize(&share.path).map_err(|_| "无法读取 SMB 共享".to_owned())
+            })
                 .await
-                .map_err(|_| "无法读取 SMB 共享")?;
+                .map_err(|error| error.to_string())??;
             let path = tokio::fs::canonicalize(&request.path)
                 .await
                 .map_err(|_| "无法读取影片文件")?;

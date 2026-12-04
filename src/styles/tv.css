@@ -374,6 +374,14 @@ textarea {
   gap: 12px;
 }
 
+.stream-progress {
+  margin-bottom: 1rem;
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: .75rem 1rem;
+}
+
 .tv-page-heading {
   justify-content: space-between;
   margin-bottom: 20px;

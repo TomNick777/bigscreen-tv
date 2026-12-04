@@ -5,10 +5,13 @@ use crate::media_details::{
 };
 use crate::nas_media::MediaItem;
 use crate::smb_library;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -19,21 +22,22 @@ use tokio::sync::Notify;
 const SCAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const RETRY_DELAY: u64 = 15 * 60;
 const DAY: u64 = 24 * 60 * 60;
+const MAX_SHARED_SCRAPE_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Cache {
     titles: HashMap<String, SavedTitle>,
     seasons: HashMap<String, SavedSeason>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct SavedTitle {
     info: Option<MediaMetadata>,
     status: ScrapeStatus,
     retry_at: u64,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct SavedSeason {
     episodes: HashMap<u32, EpisodeMetadata>,
     attempted: HashSet<u32>,
@@ -122,6 +126,65 @@ impl MediaScraper {
 
     pub(crate) fn export_manual_matches(&self) -> HashMap<String, MediaMetadata> {
         self.manual_matches.lock().unwrap().clone()
+    }
+
+    pub(crate) fn export_scrape_results(&self) -> Result<Option<String>, String> {
+        let mut results = self.cache.lock().map_err(|e| e.to_string())?.clone();
+        results.titles.retain(|_, title| title.info.is_some());
+        results.seasons.retain(|_, season| !season.episodes.is_empty());
+        if results.titles.is_empty() && results.seasons.is_empty() {
+            return Ok(None);
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &results).map_err(|e| e.to_string())?;
+        Ok(Some(STANDARD.encode(encoder.finish().map_err(|e| e.to_string())?)))
+    }
+
+    pub(crate) fn merge_scrape_results(&self, encoded: Option<&str>) -> Result<bool, String> {
+        let Some(encoded) = encoded else {
+            return Ok(false);
+        };
+        let compressed = STANDARD.decode(encoded).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        GzDecoder::new(compressed.as_slice())
+            .take(MAX_SHARED_SCRAPE_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        if data.len() as u64 > MAX_SHARED_SCRAPE_BYTES {
+            return Err("同步的自动刮削结果过大".into());
+        }
+        let incoming: Cache = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        let mut cache = self.cache.lock().map_err(|e| e.to_string())?;
+        let mut merged = cache.clone();
+        let mut changed = false;
+        for (key, title) in incoming.titles {
+            if title.info.is_some() && !merged.titles.get(&key).is_some_and(|saved| saved.info.is_some()) {
+                merged.titles.insert(key, title);
+                changed = true;
+            }
+        }
+        for (key, season) in incoming.seasons {
+            let saved = merged.seasons.entry(key).or_default();
+            for (number, episode) in season.episodes {
+                let local = saved.episodes.entry(number).or_default();
+                let previous = local.clone();
+                local.title = local.title.take().or(episode.title);
+                local.overview = local.overview.take().or(episode.overview);
+                local.duration_seconds = local.duration_seconds.or(episode.duration_seconds);
+                local.thumbnail_url = local.thumbnail_url.take().or(episode.thumbnail_url);
+                if *local != previous {
+                    saved.status = Some(ScrapeStatus::Matched);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            write_json_atomic(&self.path, &merged).map_err(|e| format!("无法保存同步的自动刮削结果：{e}"))?;
+            *cache = merged;
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            self.rescan();
+        }
+        Ok(changed)
     }
 
     pub(crate) fn merge_manual_matches(
@@ -243,15 +306,9 @@ impl MediaScraper {
         self.wake.notify_one();
     }
 
-    async fn persist(&self) -> Result<(), String> {
-        let data = serde_json::to_vec(&*self.cache.lock().unwrap()).map_err(|e| e.to_string())?;
-        let temp = self.path.with_extension("tmp");
-        tokio::fs::write(&temp, data)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::rename(temp, &self.path)
-            .await
-            .map_err(|e| e.to_string())?;
+    fn persist(&self) -> Result<(), String> {
+        let cache = self.cache.lock().map_err(|e| e.to_string())?;
+        write_json_atomic(&self.path, &*cache).map_err(|e| e.to_string())?;
         self.dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -284,15 +341,17 @@ impl MediaScraper {
                 Err(_) => (None, ScrapeStatus::Retry, now() + RETRY_DELAY),
             };
             let id = info.as_ref().and_then(|info| info.tmdb_id);
-            self.cache.lock().unwrap().titles.insert(
-                cache_key,
-                SavedTitle {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(saved) = cache.titles.get(&cache_key).filter(|saved| saved.info.is_some()) {
+                (saved.info.as_ref().and_then(|info| info.tmdb_id), saved.status)
+            } else {
+                cache.titles.insert(cache_key, SavedTitle {
                     info,
                     status,
                     retry_at,
-                },
-            );
-            (id, status)
+                });
+                (id, status)
+            }
         };
         let Some(id) = id else {
             return (status, changed);
@@ -345,12 +404,15 @@ impl MediaScraper {
         if !matches!(share.kind, NetworkShareKind::Smb) {
             return Ok(());
         }
-        let root = PathBuf::from(&share.path);
+        let share_config = share.clone();
         let source_id = share.id.clone();
         let manual_ids = self.manual_matches.lock().unwrap().iter()
             .filter_map(|(key, info)| Some((key.clone(), info.tmdb_id?)))
             .collect();
-        let result = tokio::task::spawn_blocking(move || prepare_jobs(&root, &source_id, &manual_ids))
+        let result = tokio::task::spawn_blocking(move || {
+            crate::smb_connection::connect(&share_config)?;
+            prepare_jobs(Path::new(&share_config.path), &source_id, &manual_ids)
+        })
             .await
             .map_err(|e| e.to_string())?;
         let (files, signature, jobs) = match result {
@@ -405,12 +467,12 @@ impl MediaScraper {
             progress.completed += 1;
             self.update_progress(&share.id, &progress);
             if dirty >= 12 {
-                persist_error = self.persist().await.err();
+                persist_error = tokio::task::block_in_place(|| self.persist()).err();
                 dirty = 0;
             }
         }
         if self.dirty.load(Ordering::Relaxed) {
-            persist_error = self.persist().await.err();
+            persist_error = tokio::task::block_in_place(|| self.persist()).err();
         }
         progress.running = false;
         self.update_progress(&share.id, &progress);
@@ -496,6 +558,7 @@ pub fn start(app: AppHandle) {
         let scraper = app.state::<MediaScraper>();
         loop {
             let config = app.state::<ConfigState>().0.lock().unwrap().clone();
+            let revision = scraper.revision.load(Ordering::Relaxed);
             let key = config
                 .tmdb_api_key
                 .as_deref()
@@ -505,6 +568,9 @@ pub fn start(app: AppHandle) {
                 if let Err(error) = scraper.scrape_share(share, key).await {
                     eprintln!("SMB 媒体刮削暂时无法完成：{error}");
                 }
+            }
+            if config.auto_sync_config && scraper.revision.load(Ordering::Relaxed) != revision {
+                app.state::<crate::peer::PeerState>().push_shared_config_to_peers(app.clone());
             }
             tokio::select! {
                 _ = tokio::time::sleep(SCAN_INTERVAL) => {},
@@ -527,6 +593,53 @@ pub fn media_scrape_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuses_successful_scrapes_from_another_device_after_restart() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source = MediaScraper::new(source_dir.path());
+        let target = MediaScraper::new(target_dir.path());
+        source.cache.lock().unwrap().titles.extend([
+            ("matched".into(), SavedTitle {
+                info: Some(MediaMetadata { tmdb_id: Some(42), ..Default::default() }),
+                status: ScrapeStatus::Matched,
+                retry_at: u64::MAX,
+            }),
+            ("retry".into(), SavedTitle {
+                info: None,
+                status: ScrapeStatus::Retry,
+                retry_at: 100,
+            }),
+        ]);
+        source.cache.lock().unwrap().seasons.insert("42:1".into(), SavedSeason {
+            episodes: HashMap::from([(1, EpisodeMetadata {
+                title: Some("Episode 1".into()),
+                thumbnail_url: Some("https://image.tmdb.org/t/p/w300/frame.jpg".into()),
+                ..Default::default()
+            })]),
+            ..Default::default()
+        });
+        target.cache.lock().unwrap().seasons.insert("42:1".into(), SavedSeason {
+            episodes: HashMap::from([(1, EpisodeMetadata {
+                title: Some("Local title".into()),
+                ..Default::default()
+            })]),
+            ..Default::default()
+        });
+
+        let payload = source.export_scrape_results().unwrap();
+        assert!(target.merge_scrape_results(payload.as_deref()).unwrap());
+        assert!(!target.merge_scrape_results(payload.as_deref()).unwrap());
+
+        let restarted = MediaScraper::new(target_dir.path());
+        let cache = restarted.cache.lock().unwrap();
+        assert_eq!(cache.titles["matched"].info.as_ref().unwrap().tmdb_id, Some(42));
+        assert!(!cache.titles.contains_key("retry"));
+        let season = &cache.seasons["42:1"];
+        assert_eq!(season.episodes[&1].title.as_deref(), Some("Local title"));
+        assert!(!season.needs_scrape(&HashSet::from([1]), 100));
+    }
 
     #[test]
     fn manual_match_survives_restart_and_only_affects_the_selected_movie() {
