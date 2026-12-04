@@ -89,6 +89,19 @@ try {
     if ($shell.CreateShortcut($shortcutPath).TargetPath -ne $target) {
         throw "Could not verify the desktop shortcut: $shortcutPath"
     }
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShellIconNotify {
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(int wEventId, int uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue
+    [ShellIconNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+    $ie4 = Join-Path $env:SystemRoot 'System32\ie4uinit.exe'
+    if (Test-Path -LiteralPath $ie4 -PathType Leaf) {
+        Start-Process -FilePath $ie4 -ArgumentList '-show' -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+    }
     Write-Host "Installed $($config.version): $target"
     Write-Host "Verified desktop shortcut: $shortcutPath"
 } finally {

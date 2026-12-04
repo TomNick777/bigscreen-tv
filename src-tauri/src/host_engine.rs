@@ -1,6 +1,8 @@
 use crate::config::{app_data_dir, write_json_atomic, ConfigState, CustomGame};
+use crate::games::{collect_steam_games, GameEntry};
 use crate::tools_manager;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -81,6 +83,7 @@ fn write_isolated_config(
     dir: &Path,
     device_name: &str,
     custom_games: &[CustomGame],
+    steam_games: &[GameEntry],
 ) -> Result<(PathBuf, PathBuf), String> {
     fs::create_dir_all(dir).map_err(|e| format!("无法创建主机引擎目录：{e}"))?;
     let apps_path = dir.join("apps.json");
@@ -90,11 +93,18 @@ fn write_isolated_config(
     let conf_path = dir.join("sunshine.conf");
     let log_path = dir.join("sunshine.log");
 
+    let mut seen_names: HashSet<String> = HashSet::new();
+    seen_names.insert("desktop".to_string());
     let mut apps = vec![serde_json::json!({
         "name": "Desktop",
         "image-path": "desktop.png",
+        "virtual-display": true,
     })];
     for game in custom_games {
+        let trimmed = game.name.trim();
+        if trimmed.is_empty() || !seen_names.insert(trimmed.to_lowercase()) {
+            continue;
+        }
         let cmd = match &game.args {
             Some(args) if !args.trim().is_empty() => format!("\"{}\" {}", game.exe_path, args.trim()),
             _ => format!("\"{}\"", game.exe_path),
@@ -104,9 +114,22 @@ fn write_isolated_config(
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
         apps.push(serde_json::json!({
-            "name": game.name,
+            "name": trimmed,
             "cmd": cmd,
             "working-dir": working_dir,
+            "virtual-display": true,
+        }));
+    }
+    for game in steam_games {
+        let trimmed = game.name.trim();
+        if trimmed.is_empty() || !seen_names.insert(trimmed.to_lowercase()) {
+            continue;
+        }
+        apps.push(serde_json::json!({
+            "name": trimmed,
+            "detached": [format!("cmd /c start \"\" \"{}\"", game.launch_target)],
+            "auto-detach": true,
+            "virtual-display": true,
         }));
     }
     let apps_doc = serde_json::json!({
@@ -201,7 +224,7 @@ impl HostEngineState {
     pub async fn ensure_running(&self, app: &AppHandle) -> Result<HostEngineStatus, String> {
         let _op = self.op_lock.lock().await;
         let apollo_exe = find_apollo_exe(app).ok_or_else(|| {
-            "未安装 Apollo 主机引擎，请从 Apollo 官方发布页手动安装".to_string()
+            "未安装 Apollo 主机引擎，请点击「一键完成本机准备」自动安装".to_string()
         })?;
 
         let dir = engine_dir();
@@ -217,7 +240,9 @@ impl HostEngineState {
                 .unwrap_or_default();
             (peer_info.device_name, games)
         };
-        let (conf_path, state_path) = write_isolated_config(&dir, &device_name, &custom_games)?;
+        let steam_games = collect_steam_games();
+        let (conf_path, state_path) =
+            write_isolated_config(&dir, &device_name, &custom_games, &steam_games)?;
 
         let mut guard = self.child.lock().await;
         if let Some(child) = guard.as_mut() {
@@ -279,6 +304,23 @@ impl HostEngineState {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
+        // Wait briefly for Apollo's GameStream HTTP port (47989) to also start listening
+        // before reporting the host engine ready for pairing/streaming.
+        if is_web_ui_listening().await {
+            for _ in 0..15 {
+                let gs_ready = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    tokio::net::TcpStream::connect(("127.0.0.1", 47989)),
+                )
+                .await
+                .map(|res| res.is_ok())
+                .unwrap_or(false);
+                if gs_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
 
         let current = self.status(app).await;
         if !current.running {
@@ -307,6 +349,220 @@ impl HostEngineState {
         }
     }
 
+    async fn build_web_ui_auth_cookie(client: &reqwest::Client, creds: &ManagedCreds) -> Option<String> {
+        let login_url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/login");
+        let resp = client
+            .post(&login_url)
+            .json(&serde_json::json!({
+                "username": creds.username,
+                "password": creds.password,
+            }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|val| val.to_str().ok())
+            .filter_map(|raw| raw.split(';').next().map(str::trim))
+            .filter(|kv| !kv.is_empty())
+            .map(str::to_string)
+            .collect();
+        if cookies.is_empty() {
+            None
+        } else {
+            Some(cookies.join("; "))
+        }
+    }
+
+    fn apply_web_ui_auth(
+        req: reqwest::RequestBuilder,
+        creds: &ManagedCreds,
+        session_cookie: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let req = req.basic_auth(&creds.username, Some(&creds.password));
+        if let Some(cookie) = session_cookie {
+            req.header(reqwest::header::COOKIE, cookie)
+        } else {
+            req
+        }
+    }
+
+    /// Clears any stale pending pairing sessions for `caller_ip` on newer Sunshine
+    /// hosts (`GET /api/pin` + `DELETE /api/pin`) so a new `moonlight pair` never
+    /// hits HTTP 409 ("A pairing session with this uniqueid already exists").
+    pub async fn clear_pending_pairings_for_ip(&self, app: &AppHandle, caller_ip: &str) {
+        if !self.status(app).await.managed_by_us {
+            return;
+        }
+        let dir = engine_dir();
+        let Ok(creds) = load_or_create_creds(&dir) else {
+            return;
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(4))
+            .build()
+        else {
+            return;
+        };
+        let session_cookie = Self::build_web_ui_auth_cookie(&client, &creds).await;
+        let url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/pin");
+        let Ok(resp) = Self::apply_web_ui_auth(client.get(&url), &creds, session_cookie.as_deref())
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            return;
+        };
+        let Some(pairings) = body["pairings"].as_array() else {
+            return;
+        };
+        for item in pairings {
+            let addr = item["address"].as_str().unwrap_or("");
+            let matches_ip = addr.is_empty()
+                || addr == caller_ip
+                || addr.ends_with(&format!(":{caller_ip}"));
+            if matches_ip {
+                if let Some(id) = item["id"].as_str() {
+                    let _ = Self::apply_web_ui_auth(
+                        client.delete(&url),
+                        &creds,
+                        session_cookie.as_deref(),
+                    )
+                    .json(&serde_json::json!({ "pairing_id": id }))
+                    .send()
+                    .await;
+                }
+            }
+        }
+    }
+
+    /// Submits a one-time 4-digit Moonlight pairing PIN to the locally managed
+    /// Apollo/Sunshine Web UI (`127.0.0.1:47990/api/pin`). Supports both Apollo
+    /// (`{pin, name}`) and newer Sunshine (`GET /api/pin` -> `{pairing_id, pin, name}`).
+    pub async fn submit_local_pin(
+        &self,
+        app: &AppHandle,
+        pin: &str,
+        client_name: &str,
+        caller_ip: &str,
+    ) -> Result<(), String> {
+        if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("配对 PIN 必须为 4 位数字".into());
+        }
+        self.ensure_running(app).await?;
+        let managed = self.status(app).await.managed_by_us;
+        if !managed {
+            return Err(
+                "检测到系统级 Apollo/Sunshine 服务占用了 47990 端口，无法使用本机托管凭据自动配对。请点击「一键完成本机准备」自动接管服务。"
+                    .into(),
+            );
+        }
+        let dir = engine_dir();
+        let creds = load_or_create_creds(&dir)?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("无法创建本地主机引擎客户端：{e}"))?;
+
+        let safe_name = if client_name.trim().is_empty() {
+            "BigScreen".to_string()
+        } else {
+            client_name.trim().chars().take(64).collect()
+        };
+
+        let session_cookie = Self::build_web_ui_auth_cookie(&client, &creds).await;
+        let url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/pin");
+
+        // Check if this host implements Sunshine's `GET /api/pin` (which requires `pairing_id`).
+        let pairing_id: Option<String> = match Self::apply_web_ui_auth(
+            client.get(&url),
+            &creds,
+            session_cookie.as_deref(),
+        )
+        .send()
+        .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析待配对列表失败：{e}"))?;
+                let pairings = body["pairings"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let picked = pairings
+                    .iter()
+                    .find(|item| {
+                        let addr = item["address"].as_str().unwrap_or("");
+                        addr == caller_ip || addr.ends_with(&format!(":{caller_ip}"))
+                    })
+                    .or_else(|| pairings.last())
+                    .and_then(|item| item["id"].as_str())
+                    .map(str::to_string);
+                match picked {
+                    Some(id) => Some(id),
+                    None => {
+                        return Err("主机尚未收到客户端配对握手，请稍候重试".into());
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        let payload = if let Some(ref id) = pairing_id {
+            serde_json::json!({
+                "pairing_id": id,
+                "pin": pin,
+                "name": safe_name,
+            })
+        } else {
+            serde_json::json!({
+                "pin": pin,
+                "name": safe_name,
+            })
+        };
+
+        let resp = Self::apply_web_ui_auth(client.post(&url), &creds, session_cookie.as_deref())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("无法连接本地 Apollo/Sunshine 配对接口：{e}"))?;
+
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("本地主机引擎拒绝了配对请求 ({status})：{body_text}"));
+        }
+
+        let body: serde_json::Value = serde_json::from_str(&body_text)
+            .map_err(|e| format!("解析配对响应失败：{e}"))?;
+        let ok = body["status"].as_bool().unwrap_or(false)
+            || body["status"]
+                .as_str()
+                .map(|s| s.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        if !ok {
+            return Err(format!(
+                "主机引擎未确认配对请求（{body_text}），请确认客户端正在等待配对"
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn stop_managed_blocking(app: &AppHandle) {
@@ -529,24 +785,235 @@ pub fn set_windows_auto_start(
     Ok(inspect_host_environment())
 }
 
+fn find_bundled_installer(file_name: &str) -> Option<PathBuf> {
+    let root = tools_manager::bundled_streaming_root()?;
+    let candidate = root.join("installers").join(file_name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn launch_installer(path: &Path) -> Result<(), String> {
+    std::process::Command::new("cmd")
+        .args(["/c", "start", "", &path.to_string_lossy()])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动内置安装程序：{e}"))
+}
+
+#[cfg(not(windows))]
+fn launch_installer(_path: &Path) -> Result<(), String> {
+    Err("仅 Windows 支持运行驱动安装程序".into())
+}
+
+#[cfg(windows)]
+fn build_one_click_setup_script(
+    bigscreen_exe: &Path,
+    apollo_installer: Option<&Path>,
+    vigem_installer: Option<&Path>,
+    need_apollo: bool,
+    need_vigem: bool,
+) -> String {
+    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let mut lines = vec![
+        "$ErrorActionPreference = 'Continue'".to_string(),
+    ];
+    if need_apollo {
+        if let Some(apollo) = apollo_installer {
+            lines.push(format!(
+                "Start-Process -FilePath '{}' -ArgumentList '/S' -Wait -NoNewWindow",
+                esc(apollo)
+            ));
+        }
+    }
+    // Stop and disable conflicting system Apollo/Sunshine services so BigScreen
+    // manages its isolated host instance with its own credentials and apps.json.
+    for svc in ["ApolloService", "SunshineService"] {
+        lines.push(format!("sc.exe stop {svc} 2>$null | Out-Null"));
+        lines.push(format!("sc.exe config {svc} start= disabled 2>$null | Out-Null"));
+    }
+    lines.push("Get-Process -Name 'sunshine' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue".to_string());
+
+    if need_vigem {
+        if let Some(vigem) = vigem_installer {
+            lines.push(format!(
+                "Start-Process -FilePath '{}' -ArgumentList '/quiet','/norestart' -Wait -NoNewWindow",
+                esc(vigem)
+            ));
+        }
+    }
+
+    // Add idempotent Windows Defender Firewall rules for LAN discovery, mTLS control, and streaming.
+    let exe_str = esc(bigscreen_exe);
+    lines.push(format!(
+        "netsh advfirewall firewall delete rule name='BigScreen TV Peer Control' 2>$null | Out-Null; \
+         netsh advfirewall firewall add rule name='BigScreen TV Peer Control' dir=in action=allow program='{exe_str}' enable=yes profile=private,domain | Out-Null"
+    ));
+    lines.push(
+        "netsh advfirewall firewall delete rule name='BigScreen TV mDNS' 2>$null | Out-Null; \
+         netsh advfirewall firewall add rule name='BigScreen TV mDNS' dir=in action=allow protocol=UDP localport=5353 enable=yes profile=private,domain | Out-Null"
+            .to_string(),
+    );
+    lines.push(
+        "netsh advfirewall firewall delete rule name='BigScreen TV Streaming TCP' 2>$null | Out-Null; \
+         netsh advfirewall firewall add rule name='BigScreen TV Streaming TCP' dir=in action=allow protocol=TCP localport=47984-47990 enable=yes profile=private,domain | Out-Null"
+            .to_string(),
+    );
+    lines.push(
+        "netsh advfirewall firewall delete rule name='BigScreen TV Streaming UDP' 2>$null | Out-Null; \
+         netsh advfirewall firewall add rule name='BigScreen TV Streaming UDP' dir=in action=allow protocol=UDP localport=47998-48010 enable=yes profile=private,domain | Out-Null"
+            .to_string(),
+    );
+    lines.join("\r\n")
+}
+
+#[tauri::command]
+pub async fn setup_local_streaming_environment(
+    app: AppHandle,
+    engine: State<'_, HostEngineState>,
+) -> Result<HostEngineStatus, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, engine);
+        return Err("仅 Windows 支持一键环境准备".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use tauri::Emitter;
+
+        let env_before = inspect_host_environment();
+        let apollo_installed = find_apollo_exe(&app).is_some();
+        let need_apollo = !apollo_installed || !env_before.vdd_installed;
+        let need_vigem = !env_before.vigembus_installed;
+
+        let apollo_installer = find_bundled_installer("Apollo-0.4.6.exe");
+        let vigem_installer = find_bundled_installer("ViGEmBus_1.22.0_x64_x86_arm64.exe");
+
+        if need_apollo && apollo_installer.is_none() && !apollo_installed {
+            return Err("未找到内置 Apollo 安装程序，请重新安装最新版 BigScreen TV。".into());
+        }
+
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("无法获取 BigScreen 程序路径：{e}"))?;
+        let script_text = build_one_click_setup_script(
+            &current_exe,
+            apollo_installer.as_deref(),
+            vigem_installer.as_deref(),
+            need_apollo,
+            need_vigem,
+        );
+
+        let script_path = std::env::temp_dir().join(format!(
+            "bigscreen-setup-{}.ps1",
+            Uuid::new_v4().simple()
+        ));
+        fs::write(&script_path, script_text)
+            .map_err(|e| format!("无法写入环境配置脚本：{e}"))?;
+
+        let esc_script = script_path.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "$p = Start-Process -FilePath 'powershell.exe' \
+             -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{esc_script}') \
+             -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+        );
+        let status = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &ps_cmd]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.status()
+        })
+        .await
+        .map_err(|e| format!("执行环境准备任务失败：{e}"))?
+        .map_err(|e| format!("无法拉起管理员授权窗口：{e}"))?;
+
+        let _ = fs::remove_file(&script_path);
+
+        if !status.success() {
+            return Err("未完成管理员授权或安装被取消，请重试。".into());
+        }
+
+        // Enable auto-start in tray mode, host_enabled, and auto_sync_config
+        let _ = win_env::write_auto_start(true, true);
+        {
+            let cfg_state = app.state::<ConfigState>();
+            let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
+            cfg.host_enabled = true;
+            cfg.launch_mode = "tray".to_string();
+            cfg.auto_sync_config = true;
+            let detected = tools_manager::inspect_tools(&cfg.tools);
+            if let Some(m) = detected.iter().find(|t| t.id == "moonlight") {
+                cfg.tools.moonlight_path = m.path.clone();
+            }
+            if let Some(a) = detected.iter().find(|t| t.id == "apollo") {
+                cfg.tools.apollo_path = a.path.clone();
+            }
+            crate::config::save_config_to_disk(&cfg)?;
+            let peer_state = app.state::<crate::peer::PeerState>();
+            peer_state.refresh_mdns_registration(
+                cfg.host_enabled,
+                cfg.shared_config_rev,
+                cfg.shared_config_updated_at,
+            );
+        }
+
+        let host_status = engine.ensure_running(&app).await?;
+        let _ = app.emit("settings:changed", ());
+        let _ = app.emit("peer:updated", ());
+        Ok(host_status)
+    }
+}
+
 #[tauri::command]
 pub async fn install_vigembus_driver() -> Result<String, String> {
-    Err("请从 github.com/nefarius/ViGEmBus/releases 手动安装驱动。".into())
+    let installer = find_bundled_installer("ViGEmBus_1.22.0_x64_x86_arm64.exe")
+        .ok_or_else(|| "未找到内置 ViGEmBus 安装程序，请从 github.com/nefarius/ViGEmBus/releases 手动安装。".to_string())?;
+    launch_installer(&installer)?;
+    Ok("已启动内置 ViGEmBus 虚拟手柄驱动安装程序，请在弹出的窗口中完成安装".into())
 }
 
 #[tauri::command]
 pub async fn install_apollo_service_and_vdd() -> Result<String, String> {
-    Err("请从 github.com/ClassicOldSong/Apollo/releases 手动安装 Apollo。".into())
+    let installer = find_bundled_installer("Apollo-0.4.6.exe")
+        .ok_or_else(|| "未找到内置 Apollo 安装程序，请从 github.com/ClassicOldSong/Apollo/releases 手动安装。".to_string())?;
+    launch_installer(&installer)?;
+    Ok("已启动内置 Apollo 主机与虚拟显示器安装程序，请在弹出的窗口中完成安装".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn installers_require_manual_installation() {
-        assert!(install_vigembus_driver().await.is_err());
-        assert!(install_apollo_service_and_vdd().await.is_err());
+    #[test]
+    fn bundled_installer_lookup_returns_none_for_missing_file() {
+        assert!(find_bundled_installer("nonexistent-installer.exe").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_click_setup_script_disables_conflicting_services_and_adds_firewall_rules() {
+        let script = build_one_click_setup_script(
+            Path::new(r"D:\Program Files\BigScreen TV\bigscreen-tv.exe"),
+            Some(Path::new(r"D:\Program Files\BigScreen TV\resources\streaming\installers\Apollo-0.4.6.exe")),
+            Some(Path::new(r"D:\Program Files\BigScreen TV\resources\streaming\installers\ViGEmBus_1.22.0_x64_x86_arm64.exe")),
+            true,
+            true,
+        );
+        assert!(script.contains("Apollo-0.4.6.exe"));
+        assert!(script.contains("'/S'"));
+        assert!(script.contains("ViGEmBus_1.22.0_x64_x86_arm64.exe"));
+        assert!(script.contains("sc.exe config ApolloService start= disabled"));
+        assert!(script.contains("sc.exe config SunshineService start= disabled"));
+        assert!(script.contains("BigScreen TV Peer Control"));
+        assert!(script.contains("localport=5353"));
+        assert!(script.contains("localport=47984-47990"));
     }
 
     #[test]
@@ -569,7 +1036,17 @@ mod tests {
             args: Some("--fullscreen".into()),
             cover_url: None,
         }];
-        let (conf_path, _) = write_isolated_config(dir.path(), "Study-PC", &games).unwrap();
+        let steam_games = vec![GameEntry {
+            id: "steam_1091500".into(),
+            name: "Cyberpunk 2077".into(),
+            source: "steam".into(),
+            launch_target: "steam://rungameid/1091500".into(),
+            args: None,
+            cover_url: None,
+            last_played_at: None,
+        }];
+        let (conf_path, _) =
+            write_isolated_config(dir.path(), "Study-PC", &games, &steam_games).unwrap();
         let conf = fs::read_to_string(&conf_path).unwrap();
         assert!(conf.contains("sunshine_name = Study-PC"));
         assert!(conf.contains("origin_web_ui_allowed = pc"));
@@ -578,9 +1055,14 @@ mod tests {
         let apps_raw = fs::read_to_string(dir.path().join("apps.json")).unwrap();
         let apps_json: serde_json::Value = serde_json::from_str(&apps_raw).unwrap();
         let arr = apps_json["apps"].as_array().unwrap();
-        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.len(), 3);
         assert_eq!(arr[0]["name"], "Desktop");
         assert_eq!(arr[1]["name"], "Elden Ring");
+        assert_eq!(arr[2]["name"], "Cyberpunk 2077");
+        assert_eq!(
+            arr[2]["detached"][0],
+            "cmd /c start \"\" \"steam://rungameid/1091500\""
+        );
     }
 
     #[test]

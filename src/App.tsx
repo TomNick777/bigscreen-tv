@@ -42,6 +42,7 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [trustRequests, setTrustRequests] = useState<PendingTrustRequest[]>([]);
+  const [trustModalAcceptFocus, setTrustModalAcceptFocus] = useState(true);
   const [playback, setPlayback] = useState<(PlaybackSelection & { alreadyOpen?: boolean }) | null>(null);
   const [watchProgress, setWatchProgress] = useState<WatchProgress>({});
   const content = useRef<HTMLElement>(null);
@@ -158,9 +159,10 @@ export const App: React.FC = () => {
     try {
       await api.respondPeerTrust(requestId, accept);
       setTrustRequests((prev) => prev.filter((item) => item.request_id !== requestId));
-      notify(accept ? "已信任该设备" : "已拒绝设备信任请求");
+      setTrustModalAcceptFocus(true);
+      notify(accept ? "已确认互信，两台设备已建立加密连接" : "已拒绝设备连接邀请");
     } catch (error) {
-      notify(`处理信任请求失败：${String(error)}`);
+      notify(`处理连接邀请失败：${String(error)}`);
     }
   }, [notify]);
 
@@ -185,6 +187,19 @@ export const App: React.FC = () => {
         return;
       }
       const soundOn = config?.ui_sounds ?? true;
+      if (trustRequests[0]) {
+        if (action === "left" || action === "right") {
+          tvSound.nav(soundOn);
+          setTrustModalAcceptFocus((prev) => !prev);
+        } else if (action === "confirm") {
+          tvSound.confirm(soundOn);
+          void handleRespondTrust(trustRequests[0].request_id, trustModalAcceptFocus);
+        } else if (action === "back") {
+          tvSound.back(soundOn);
+          void handleRespondTrust(trustRequests[0].request_id, false);
+        }
+        return;
+      }
       if (action === "help") {
         tvSound.nav(soundOn);
         setShowShortcuts((prev) => !prev);
@@ -266,7 +281,7 @@ export const App: React.FC = () => {
         currentEl?.click();
       }
     },
-    [activeTab, bodyFocusIdx, config?.ui_sounds, notify, playback, showShortcuts, switchTab]
+    [activeTab, bodyFocusIdx, config?.ui_sounds, handleRespondTrust, notify, playback, showShortcuts, switchTab, trustModalAcceptFocus, trustRequests]
   );
 
   useTvInput(handleAction, !playback);
@@ -446,42 +461,30 @@ export const App: React.FC = () => {
           className="shortcuts-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="设备互信请求"
+          aria-label="设备连接邀请"
         >
-          <div className="shortcuts-modal" style={{ maxWidth: 480 }}>
-            <h2 style={{ margin: "0 0 10px", fontSize: 22 }}>收到设备互信请求</h2>
-            <p style={{ margin: "0 0 16px", color: "var(--text-secondary)", lineHeight: 1.6 }}>
-              局域网设备 <strong>{trustRequests[0].from_device_name}</strong> ({trustRequests[0].from_ip}) 请求与本机建立互信。请核对对方屏幕上的 6 位验证码：
+          <div className="shortcuts-modal" style={{ maxWidth: 500 }}>
+            <h2 style={{ margin: "0 0 10px", fontSize: 22 }}>收到设备连接邀请</h2>
+            <p style={{ margin: "0 0 20px", color: "var(--text-secondary)", lineHeight: 1.65 }}>
+              局域网设备 <strong>{trustRequests[0].from_device_name}</strong> ({trustRequests[0].from_ip}) 邀请与本机建立双向互信。
+              确认后，两台设备将通过加密通道自动连接，并共享 NAS 影视库、TMDB API 与观看进度。
             </p>
-            <div
-              style={{
-                fontSize: 34,
-                fontWeight: 800,
-                letterSpacing: "0.22em",
-                textAlign: "center",
-                padding: "14px 20px",
-                borderRadius: 14,
-                background: "rgba(96, 165, 250, 0.14)",
-                border: "1px solid rgba(96, 165, 250, 0.35)",
-                marginBottom: 20,
-              }}
-            >
-              {trustRequests[0].code}
-            </div>
             <div className="tv-page-actions" style={{ justifyContent: "flex-end" }}>
               <button
                 type="button"
-                className="tv-btn"
+                className={`tv-btn ${!trustModalAcceptFocus ? "focused" : ""}`}
+                onMouseEnter={() => setTrustModalAcceptFocus(false)}
                 onClick={() => handleRespondTrust(trustRequests[0].request_id, false)}
               >
                 拒绝
               </button>
               <button
                 type="button"
-                className="tv-btn primary"
+                className={`tv-btn primary ${trustModalAcceptFocus ? "focused" : ""}`}
+                onMouseEnter={() => setTrustModalAcceptFocus(true)}
                 onClick={() => handleRespondTrust(trustRequests[0].request_id, true)}
               >
-                信任此设备
+                确认互信
               </button>
             </div>
           </div>

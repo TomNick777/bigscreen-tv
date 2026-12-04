@@ -54,6 +54,15 @@ fn detect_single_tool(configured: Option<&String>, exe_names: &[&str], extra_dir
         }
     }
 
+    for dir in extra_dirs {
+        for exe in exe_names {
+            let candidate = dir.join(exe);
+            if candidate.exists() {
+                return Some(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+
     let managed_root = app_data_dir().join("tools");
     for exe in exe_names {
         if let Some(found) = find_exe_recursive(&managed_root, exe, 0) {
@@ -68,15 +77,6 @@ fn detect_single_tool(configured: Option<&String>, exe_names: &[&str], extra_dir
                 if candidate.exists() {
                     return Some(candidate.to_string_lossy().to_string());
                 }
-            }
-        }
-    }
-
-    for dir in extra_dirs {
-        for exe in exe_names {
-            let candidate = dir.join(exe);
-            if candidate.exists() {
-                return Some(candidate.to_string_lossy().to_string());
             }
         }
     }
@@ -117,20 +117,32 @@ pub fn resolve_moonlight_exe(cfg_state: &ConfigState) -> Result<String, String> 
     Err("未检测到 Moonlight 串流客户端，请先在「设置 → 集成工具」中检测或一键下载 Moonlight".into())
 }
 
-pub fn inspect_tools(paths: &crate::config::ToolPaths) -> Vec<ToolStatus> {
-    let moonlight_dirs = vec![
-        PathBuf::from(r"C:\Program Files\Moonlight Game Streaming Project"),
-        PathBuf::from(r"C:\Program Files (x86)\Moonlight Game Streaming Project"),
+pub fn bundled_streaming_root() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let candidates = [
+        exe_dir.join("resources").join("streaming"),
+        exe_dir.join("streaming"),
+        exe_dir.join("..").join("..").join("resources").join("streaming"),
     ];
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+pub fn inspect_tools(paths: &crate::config::ToolPaths) -> Vec<ToolStatus> {
+    let mut moonlight_dirs = Vec::new();
+    let mut apollo_dirs = Vec::new();
+    if let Some(root) = bundled_streaming_root() {
+        moonlight_dirs.push(root.join("moonlight"));
+        apollo_dirs.push(root.join("apollo"));
+    }
+    moonlight_dirs.push(PathBuf::from(r"C:\Program Files\Moonlight Game Streaming Project"));
+    moonlight_dirs.push(PathBuf::from(r"C:\Program Files (x86)\Moonlight Game Streaming Project"));
     let moonlight = detect_single_tool(
         paths.moonlight_path.as_ref(),
         &["Moonlight.exe", "moonlight.exe"],
         &moonlight_dirs,
     );
-    let apollo_dirs = vec![
-        PathBuf::from(r"C:\Program Files\Apollo"),
-        PathBuf::from(r"C:\Program Files\Sunshine"),
-    ];
+    apollo_dirs.push(PathBuf::from(r"C:\Program Files\Apollo"));
+    apollo_dirs.push(PathBuf::from(r"C:\Program Files\Sunshine"));
     let apollo = detect_single_tool(
         paths.apollo_path.as_ref(),
         &["sunshine.exe", "Sunshine.exe"],

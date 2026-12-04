@@ -12,6 +12,7 @@ mod media_server;
 mod mobile_settings;
 mod nas_media;
 mod peer;
+mod peer_tls;
 mod smb_library;
 mod streaming;
 mod tools_manager;
@@ -103,6 +104,10 @@ pub fn run() {
             }
 
             if acceptance::directory().is_some() {
+                if acceptance::streaming_enabled() {
+                    peer::start(handle.clone());
+                    acceptance::start_streaming_control_server(handle.clone());
+                }
                 return Ok(());
             }
             let gamepad_state = app.state::<GamepadState>();
@@ -123,6 +128,7 @@ pub fn run() {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     if acceptance::directory().is_some() {
+                        host_engine::stop_managed_blocking(window.app_handle());
                         windows_sys::exit_to_desktop(window.app_handle().clone());
                         return;
                     }
@@ -222,6 +228,7 @@ pub fn run() {
             host_engine::stop_host_engine,
             host_engine::get_host_environment,
             host_engine::set_windows_auto_start,
+            host_engine::setup_local_streaming_environment,
             host_engine::install_vigembus_driver,
             host_engine::install_apollo_service_and_vdd,
         ])

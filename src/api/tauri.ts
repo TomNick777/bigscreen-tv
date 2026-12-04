@@ -279,6 +279,8 @@ export const api = {
     safeInvoke<HostEnvironmentStatus | null>("get_host_environment", undefined, null),
   setWindowsAutoStart: (enabled: boolean, trayMode: boolean) =>
     safeInvoke<HostEnvironmentStatus>("set_windows_auto_start", { enabled, trayMode }),
+  setupLocalStreamingEnvironment: () =>
+    safeInvoke<HostEngineStatus>("setup_local_streaming_environment"),
   installVigembusDriver: () => safeInvoke<string>("install_vigembus_driver"),
   installApolloServiceAndVdd: () => safeInvoke<string>("install_apollo_service_and_vdd"),
 };

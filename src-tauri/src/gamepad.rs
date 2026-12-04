@@ -12,6 +12,9 @@ pub enum InputMode {
     VirtualMouse,
     BiliPlayer,
     MediaPlayer,
+    /// Pass all gamepad input directly to the foreground stream/game without
+    /// BigScreen synthesizing UI navigation or mouse/keyboard events.
+    PassThrough,
 }
 
 pub struct GamepadState {
@@ -488,6 +491,7 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                             let _ = app.emit_to("main", "media:action", action);
                         }
                     }
+                    InputMode::PassThrough => {}
                 }
             }
 
@@ -554,7 +558,7 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                             input_sim::mouse_wheel((ry * 45.0) as i32);
                         }
                     }
-                    InputMode::MediaPlayer => {}
+                    InputMode::MediaPlayer | InputMode::PassThrough => {}
                     InputMode::UiNav | InputMode::BiliPlayer => {
                         let dirs = [
                             ("up", ly > deadzone),

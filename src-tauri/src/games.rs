@@ -235,8 +235,7 @@ fn find_steam_cover_url(steam_root: &Path, appid: &str) -> Option<String> {
     ))
 }
 
-#[tauri::command]
-pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEntry>, String> {
+pub(crate) fn collect_steam_games() -> Vec<GameEntry> {
     let mut games = Vec::new();
 
     if let Some(steam_root) = get_steam_path() {
@@ -296,6 +295,13 @@ pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEnt
             }
         }
     }
+
+    games
+}
+
+#[tauri::command]
+pub fn scan_steam_games(cfg_state: State<'_, ConfigState>) -> Result<Vec<GameEntry>, String> {
+    let mut games = collect_steam_games();
 
     if let Ok(cfg) = cfg_state.0.lock() {
         for cg in &cfg.custom_games {
@@ -422,7 +428,7 @@ pub async fn terminate_active_app(
     if media_playing {
         return crate::media_player::media_player_close(app).await;
     }
-    {
+    let stopped_moonlight = {
         let mut active = tracker.active.lock().map_err(|e| e.to_string())?;
         if let Some(info) = active.as_ref() {
             if info.steam.is_some() {
@@ -447,7 +453,16 @@ pub async fn terminate_active_app(
                 }
             }
         }
-        *active = None;
+        active.take().is_some_and(|info| info.kind == "moonlight")
+    };
+
+    if stopped_moonlight {
+        // taskkill can finish before the stream worker drains stderr and releases
+        // its session. A successful stop must allow an immediate reconnect.
+        let session = app.state::<crate::streaming::StreamSession>();
+        let _finished = tokio::time::timeout(std::time::Duration::from_secs(10), session.0.lock())
+            .await
+            .map_err(|_| "等待 Moonlight 串流结束超时".to_string())?;
     }
 
     if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {

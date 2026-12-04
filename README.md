@@ -4,7 +4,7 @@
   <p><strong>面向 Windows 客厅大屏的 PS5 / Apple TV 风格 10-foot 启动器与手柄控制中心</strong></p>
 
   <p>
-    <a href="https://github.com/TomNick777/bigscreen-tv/releases"><img src="https://img.shields.io/badge/version-v0.1.8-blue.svg" alt="Version" /></a>
+    <a href="https://github.com/TomNick777/bigscreen-tv/releases"><img src="https://img.shields.io/badge/version-v0.1.9-blue.svg" alt="Version" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg" alt="Windows x64" />
     <img src="https://img.shields.io/badge/Tauri-2.x-24C8DB.svg" alt="Tauri 2" />
     <img src="https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB.svg" alt="React 18 + TypeScript" />
@@ -184,7 +184,7 @@ pnpm install:desktop
 
 ```powershell
 pnpm acceptance:desktop
-pnpm acceptance:desktop -Exe .\src-tauri\target\release\bigscreen-tv.exe -ExpectedVersion 0.1.8
+pnpm acceptance:desktop -Exe .\src-tauri\target\release\bigscreen-tv.exe -ExpectedVersion 0.1.9
 ```
 
 验收正式交付物时，加上 `-ExpectedSha256 <发布时记录的程序文件SHA256>`。安装器的哈希与程序文件不同。若构建时显式设置了 `BIGSCREEN_BUILD_COMMIT`，还可用 `-ExpectedCommit <提交号>` 核对。缺少该信息时报告为 null。
@@ -197,4 +197,13 @@ Ramas 关机时没有本机验收结果。待其开机、用户登录并解锁�
 
 ```powershell
 pwsh -NoProfile -File scripts/test-acceptance-desktop.ps1 -Exe .\src-tauri\target\release\bigscreen-tv.exe
+```
+
+### 双实例本机回环串流验收
+
+在已登录且解锁的 Windows 桌面，且 `47990` 端口未被系统级 Apollo/Sunshine 占用时，可在单机上同时拉起两个隔离实例（Node B 为主机端，Node A 为客户端）自动完成「互信握手 → 未开允许被串流时的权限拦截 → 共享配置同步 → 启用 Apollo 主机端 → 自动配对拉取应用列表 → Moonlight 串流启动与窗口截帧非黑检验 → 干净退出」：
+
+```powershell
+pnpm acceptance:streaming
+pwsh -NoProfile -File scripts/acceptance-streaming-loopback.ps1 -Exe .\src-tauri\target\release\bigscreen-tv.exe -ArtifactsDir .\tmp-streaming-artifacts
 ```

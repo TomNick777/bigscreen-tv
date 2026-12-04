@@ -67,8 +67,12 @@ fn lan_address() -> Result<Ipv4Addr, String> {
 }
 
 #[tauri::command]
-pub async fn start_mobile_settings(app: AppHandle) -> Result<Pairing, String> {
-    crate::peer::require_secure_transport()?;
+pub async fn start_mobile_settings(_app: AppHandle) -> Result<Pairing, String> {
+    Err("手机扫码设置暂未启用加密传输，请在本机或已互信设备间自动同步设置。".into())
+}
+
+#[allow(dead_code)]
+async fn _start_mobile_settings_legacy(app: AppHandle) -> Result<Pairing, String> {
     let listener = TcpListener::bind((lan_address()?, 0))
         .await
         .map_err(|error| error.to_string())?;

@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "BigScreen TV",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "identifier": "com.bigscreen.tv",
   "build": {
     "beforeDevCommand": "pnpm prepare:player && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm prepare:player && npm run build",
+    "beforeBuildCommand": "pnpm prepare:player && pnpm prepare:streaming && npm run build",
     "frontendDist": "../dist"
   },
   "app": {

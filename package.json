@@ -1,13 +1,15 @@
 {
   "name": "bigscreen-tv",
   "private": true,
-  "version": "0.1.8",
+  "version": "0.1.9",
   "type": "module",
   "scripts": {
     "acceptance:desktop": "pwsh -NoProfile -File scripts/acceptance-desktop.ps1",
+    "acceptance:streaming": "pwsh -NoProfile -File scripts/acceptance-streaming-loopback.ps1",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "prepare:player": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-player.ps1",
+    "prepare:streaming": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-streaming.ps1",
     "install:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-desktop.ps1",
     "preview": "vite preview",
     "tauri": "tauri"

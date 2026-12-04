@@ -1,6 +1,25 @@
-BigScreen TV uses the VideoLAN libVLC 3.0.23 Windows runtime for NAS playback.
-The libVLC libraries and VLC plugins are distributed under their upstream licenses.
-Their notices are included in the libvlc directory.
+BigScreen TV bundles the following third-party open-source components as separate executables/installers under their respective upstream licenses:
 
-Official distribution and source:
-https://download.videolan.org/pub/videolan/vlc/3.0.23/
+1. VideoLAN libVLC 3.0.23 (Windows x64 runtime)
+   - Purpose: Built-in NAS / local video playback
+   - License: LGPL-2.1 / GPL-2.0 (see notices inside resources/libvlc/)
+   - Official distribution & source: https://download.videolan.org/pub/videolan/vlc/3.0.23/
+   - SHA-256 (vlc-3.0.23-win64.7z): EB4FD8A28291DA73608C733786A09610FEA865FBE94113BCB60B91C1EBB8404A
+
+2. Moonlight Qt v6.2.0 (MoonlightPortable-x64-6.2.0.zip)
+   - Purpose: Separate streaming receiver executable (resources/streaming/moonlight/)
+   - License: GPL-3.0
+   - Official source & releases: https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0
+   - SHA-256: 6F91D268B41ED5CA8066D9D7578DC403B8DB190991FF48F00B1700465F8F7EBF
+
+3. Apollo v0.4.6 (Apollo-0.4.6.exe)
+   - Purpose: Separate streaming host & virtual display (SudoVDA) installer (resources/streaming/installers/)
+   - License: GPL-3.0
+   - Official source & releases: https://github.com/ClassicOldSong/Apollo/releases/tag/v0.4.6
+   - SHA-256: 42B2AEFAACB3474511517A56B96EE9F0517F30AC38B5DD2FDA9FD5B478F5021A
+
+4. ViGEmBus v1.22.0 (ViGEmBus_1.22.0_x64_x86_arm64.exe)
+   - Purpose: Virtual gamepad kernel driver installer for remote controller input (resources/streaming/installers/)
+   - License: BSD-3-Clause
+   - Official source & releases: https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0
+   - SHA-256: 89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A

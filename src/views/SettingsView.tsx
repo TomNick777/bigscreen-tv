@@ -562,7 +562,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <label style={{ display: "flex", alignItems: "flex-start", gap: 10, marginTop: 14, cursor: "pointer" }}>
           <input
             type="checkbox"
-            disabled checked={false}
+            checked={config.auto_sync_config ?? true}
             onChange={(e) =>
               void saveConfig({ ...config, auto_sync_config: e.target.checked }).then((ok) => {
                 if (ok) {
@@ -575,7 +575,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <div style={{ fontSize: 15, fontWeight: 600 }}>互信设备间自动静默同步共享配置</div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              设备间安全连接尚不可用，自动同步已停用。
+              开启后，已互信的局域网设备将通过 mTLS 加密通道自动同步 NAS 共享目录、媒体服务器、TMDB API Key、手动刮削与观影进度。
             </div>
           </div>
         </label>
@@ -851,6 +851,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 })
               }
             >
+              <option value="auto">自动适配当前屏幕（推荐）</option>
               <option value="1920x1080">1080p (1920x1080)</option>
               <option value="2560x1440">1440p (2560x1440)</option>
               <option value="3840x2160">4K (3840x2160)</option>
@@ -869,8 +870,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 })
               }
             >
+              <option value={0}>自动匹配屏幕刷新率（推荐）</option>
               <option value={60}>60 FPS</option>
               <option value={120}>120 FPS</option>
+              <option value={144}>144 FPS</option>
             </select>
           </div>
           <div>
@@ -889,6 +892,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 })
               }
             >
+              <option value={0}>自动计算最佳码率（推荐）</option>
               <option value={20000}>20 Mbps</option>
               <option value={40000}>40 Mbps</option>
               <option value={80000}>80 Mbps</option>

@@ -1,4 +1,5 @@
-use crate::config::ConfigState;
+use crate::config::{ConfigState, StreamingQuality};
+use crate::gamepad::{GamepadState, InputMode};
 use crate::games::{ActiveAppInfo, ProcessTracker};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::Serialize;
@@ -6,7 +7,7 @@ use std::collections::BTreeMap;
 use std::net::UdpSocket;
 use std::process::Stdio;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
@@ -19,7 +20,7 @@ pub struct DiscoveredHost {
     ip: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
 pub struct StreamStatusEvent {
     pub host: String,
     pub app_name: Option<String>,
@@ -138,7 +139,12 @@ pub async fn fetch_moonlight_apps(
 pub(crate) async fn list_apps(moonlight: &str, host: &str) -> Result<Vec<String>, String> {
     let mut command = Command::new(moonlight);
     command.args(["list", "--", host]).kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(25), command.output())
         .await
         .map_err(|_| "获取串流应用超时".to_string())?
         .map_err(|e| format!("无法启动 Moonlight：{e}"))?;
@@ -183,6 +189,139 @@ pub async fn launch_moonlight_stream(
     launch_stream_session(&host, app_name, &cfg_state, &tracker, &session, Some(&app)).await
 }
 
+fn parse_resolution(spec: &str) -> Option<(u32, u32)> {
+    let lower = spec.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "auto" => None,
+        "4k" => Some((3840, 2160)),
+        "1440p" | "2k" => Some((2560, 1440)),
+        "1080p" => Some((1920, 1080)),
+        _ => {
+            let (w, h) = lower.split_once('x')?;
+            let w: u32 = w.trim().parse().ok()?;
+            let h: u32 = h.trim().parse().ok()?;
+            if w >= 640 && h >= 480 {
+                Some((w & !1, h & !1))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32) -> u32 {
+    // LAN H.265/HEVC/AV1 target: ~25 Mbps at 1080p60, ~45 Mbps at 1440p60,
+    // ~75 Mbps at 1440p120, ~80 Mbps at 4K60, ~120 Mbps at 4K120.
+    let pixels_per_sec = (width as f64) * (height as f64) * (fps as f64);
+    let baseline_1080p60 = 1920.0 * 1080.0 * 60.0;
+    let ratio = (pixels_per_sec / baseline_1080p60).max(0.5);
+    let kbps = (25_000.0 * ratio.powf(0.84)).round() as u32;
+    let rounded = ((kbps + 2500) / 5000) * 5000;
+    rounded.clamp(15_000, 150_000)
+}
+
+fn resolve_stream_params(
+    quality: &StreamingQuality,
+    detected: (u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    let (width, height) = parse_resolution(&quality.resolution).unwrap_or((
+        detected.0.clamp(1280, 7680) & !1,
+        detected.1.clamp(720, 4320) & !1,
+    ));
+    let fps = if quality.fps == 0 {
+        detected.2.clamp(30, 240)
+    } else {
+        quality.fps.clamp(30, 240)
+    };
+    let bitrate = if quality.bitrate_kbps == 0 {
+        recommended_bitrate_kbps(width, height, fps)
+    } else {
+        quality.bitrate_kbps.clamp(5_000, 150_000)
+    };
+    (width, height, fps, bitrate)
+}
+
+#[cfg(windows)]
+fn detect_monitor_refresh_hz(device_name: Option<&str>) -> Option<u32> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    };
+
+    let wide: Option<Vec<u16>> = device_name
+        .filter(|s| !s.is_empty())
+        .map(|s| s.encode_utf16().chain(Some(0)).collect());
+    let name_ptr = wide
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe { EnumDisplaySettingsW(name_ptr, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() };
+    if ok && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 480 {
+        Some(dm.dmDisplayFrequency)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_monitor_refresh_hz(_device_name: Option<&str>) -> Option<u32> {
+    None
+}
+
+fn detect_client_display(app: Option<&AppHandle>) -> (u32, u32, u32) {
+    let monitor = app.and_then(|handle| {
+        handle
+            .get_webview_window("main")
+            .and_then(|win| win.current_monitor().ok().flatten())
+            .or_else(|| handle.primary_monitor().ok().flatten())
+    });
+    if let Some(m) = monitor {
+        let size = m.size();
+        let w = (size.width).clamp(1280, 7680) & !1;
+        let h = (size.height).clamp(720, 4320) & !1;
+        let hz = detect_monitor_refresh_hz(m.name().map(|s| s.as_str()))
+            .or_else(|| detect_monitor_refresh_hz(None))
+            .unwrap_or(60)
+            .clamp(30, 240);
+        return (w, h, hz);
+    }
+    (1920, 1080, 60)
+}
+
+struct StreamGamepadGuard<'a> {
+    app: Option<&'a AppHandle>,
+}
+
+impl<'a> StreamGamepadGuard<'a> {
+    fn enter(app: Option<&'a AppHandle>) -> Self {
+        if let Some(handle) = app {
+            if let Ok(mut mode) = handle.state::<GamepadState>().mode.lock() {
+                *mode = InputMode::PassThrough;
+            }
+        }
+        Self { app }
+    }
+}
+
+impl Drop for StreamGamepadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.app {
+            if let Ok(mut mode) = handle.state::<GamepadState>().mode.lock() {
+                *mode = InputMode::UiNav;
+            }
+            if let Some(main) = handle.get_webview_window("main") {
+                let _ = main.show();
+                let _ = main.set_focus();
+            }
+        }
+    }
+}
+
 pub(crate) async fn launch_stream_session(
     host: &str,
     app_name: Option<String>,
@@ -196,23 +335,33 @@ pub(crate) async fn launch_stream_session(
         let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
         cfg.streaming_quality.clone()
     };
+    let detected = detect_client_display(app);
+    let (width, height, fps, bitrate_kbps) = resolve_stream_params(&quality, detected);
 
     let mut cmd = Command::new(&moonlight);
-    emit_stream_status(app, host, &app_name, "launching",
-        "正在启动 Moonlight；尚未确认串流窗口或首帧", false);
+    emit_stream_status(
+        app,
+        host,
+        &app_name,
+        "launching",
+        format!(
+            "正在启动 Moonlight（{}x{} @ {} FPS · {} Mbps）",
+            width,
+            height,
+            fps,
+            bitrate_kbps / 1000
+        ),
+        false,
+    );
     let label = if let Some(ref app) = app_name {
-        let res_flag = match quality.resolution.as_str() {
-            "3840x2160" | "4k" => "--4K",
-            "2560x1440" | "1440p" => "--1440",
-            _ => "--1080",
-        };
         cmd.args([
             "stream",
-            res_flag,
+            "--resolution",
+            &format!("{width}x{height}"),
             "--fps",
-            &quality.fps.to_string(),
+            &fps.to_string(),
             "--bitrate",
-            &quality.bitrate_kbps.to_string(),
+            &bitrate_kbps.to_string(),
             "--",
             host,
             app,
@@ -225,6 +374,7 @@ pub(crate) async fn launch_stream_session(
     let _guard = session.0.try_lock().map_err(|_| {
         "已有串流或配对正在运行。请先返回 Moonlight 结束当前会话，再启动下一项。".to_string()
     })?;
+    let _gamepad_guard = StreamGamepadGuard::enter(app);
     let mut child = {
         let mut active = tracker.active.lock().map_err(|e| e.to_string())?;
         let child = cmd
@@ -245,14 +395,26 @@ pub(crate) async fn launch_stream_session(
         });
         child
     };
+    let stream_pid = child.id();
     let mut log = BufReader::new(child.stderr.take().ok_or("无法读取 Moonlight 日志")?);
     let mut line = Vec::new();
     let mut connected = false;
     let mut error = None;
+    let mut stderr_tail: Vec<String> = Vec::new();
     while let Ok(1..) = log.read_until(b'\n', &mut line).await {
         let message = String::from_utf8_lossy(&line);
-        // Moonlight creates the SDL stream window after LiStartConnection succeeds.
-        if !connected && message.contains("Initial window dimensions:") {
+        let trimmed = message.trim();
+        if !trimmed.is_empty() {
+            if stderr_tail.len() >= 10 {
+                stderr_tail.remove(0);
+            }
+            stderr_tail.push(trimmed.to_string());
+        }
+        // Moonlight 6.2.0 logs "Video stream is <w>x<h>x<fps>" once the decoder/stream window initializes.
+        if !connected
+            && (message.contains("Video stream is ")
+                || message.contains("Initial window dimensions:"))
+        {
             connected = true;
             emit_stream_status(app, host, &app_name, "window_ready",
                 "Moonlight 串流窗口已就绪；尚未核实首帧", true);
@@ -266,10 +428,19 @@ pub(crate) async fn launch_stream_session(
         .wait()
         .await
         .map_err(|e| format!("无法读取 Moonlight 的退出状态：{e}"))?;
+    {
+        let mut active = tracker.active.lock().map_err(|e| e.to_string())?;
+        if active.as_ref().is_some_and(|info| info.kind == "moonlight" && info.pid == stream_pid) {
+            *active = None;
+        }
+    }
     if !status.success() || (app_name.is_some() && !connected) {
-        let message = error.unwrap_or_else(|| {
+        let mut message = error.unwrap_or_else(|| {
             "Moonlight 已退出，未能确认串流。请检查主机连接和 Moonlight 的提示。".into()
         });
+        if !stderr_tail.is_empty() {
+            message.push_str(&format!(" [Moonlight: {}]", stderr_tail.join(" | ")));
+        }
         emit_stream_status(app, host, &app_name, "failed", &message, connected);
         return Err(message);
     }
@@ -279,10 +450,34 @@ pub(crate) async fn launch_stream_session(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn moonlight_window_marker_is_not_named_first_frame() {
         let line = "Initial window dimensions: 1920x1080";
         assert!(line.contains("Initial window dimensions:"));
         assert!(!line.to_ascii_lowercase().contains("first frame"));
+    }
+
+    #[test]
+    fn auto_stream_params_adapt_to_client_monitor_and_scale_bitrate() {
+        let auto = StreamingQuality::default();
+        let (w1, h1, fps1, br1) = resolve_stream_params(&auto, (2560, 1440, 144));
+        assert_eq!((w1, h1, fps1), (2560, 1440, 144));
+        assert!(br1 >= 55_000 && br1 <= 120_000);
+
+        let (w2, h2, fps2, br2) = resolve_stream_params(&auto, (3840, 2160, 60));
+        assert_eq!((w2, h2, fps2), (3840, 2160, 60));
+        assert!(br2 >= 70_000 && br2 <= 100_000);
+
+        let manual = StreamingQuality {
+            resolution: "1920x1080".into(),
+            fps: 60,
+            bitrate_kbps: 30_000,
+        };
+        assert_eq!(
+            resolve_stream_params(&manual, (3840, 2160, 120)),
+            (1920, 1080, 60, 30_000)
+        );
     }
 }

@@ -1,12 +1,16 @@
 use crate::config::{app_data_dir, save_config_to_disk, write_json_atomic, ConfigState, SharedConfig};
 use crate::games::ProcessTracker;
+use crate::peer_tls::{self, PeerConnInfo, PeerIdentity};
 use crate::streaming::{self, StreamSession};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Request, State as AxumState};
+use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Request, State as AxumState};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -18,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const PEER_SERVICE_TYPE: &str = "_bigscreen._tcp.local.";
@@ -31,6 +37,9 @@ pub struct TrustedPeer {
     pub last_ip: String,
     pub last_port: u16,
     pub mac: Option<String>,
+    /// Pinned SHA-256 hex fingerprint of the peer's TLS certificate.
+    #[serde(default)]
+    pub cert_fingerprint: String,
     /// Token sent when calling this peer
     pub outbound_token: String,
     /// Token required when this peer calls us
@@ -92,15 +101,17 @@ pub struct PeerView {
     pub last_synced_at: Option<i64>,
 }
 
-fn stream_access(online: bool, host_enabled: bool) -> (bool, String) {
-    let reason = if !online {
-        "设备当前离线"
-    } else if !host_enabled {
-        "对方尚未开启“允许被串流”"
-    } else {
-        "尚未完成该方向的安全设备授权；发现信息不能用于授权"
-    };
-    (false, reason.to_string())
+fn stream_access(trusted: bool, online: bool, host_enabled: bool) -> (bool, String) {
+    if !trusted {
+        return (false, "尚未互信，点击「发送邀请」并由对方确认即可自动连接".to_string());
+    }
+    if !online {
+        return (false, "设备当前离线".to_string());
+    }
+    if !host_enabled {
+        return (false, "对方尚未开启“允许被串流”".to_string());
+    }
+    (true, "已通过加密互信连接，可直接串流与同步".to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +122,7 @@ pub struct PendingTrustRequest {
     pub from_ip: String,
     pub from_port: u16,
     pub from_mac: Option<String>,
+    #[serde(default)]
     pub code: String,
     pub created_at: i64,
 }
@@ -130,9 +142,9 @@ pub struct SharedConfigEnvelope {
     pub source_node_id: String,
     pub device_name: String,
     pub shared: SharedConfig,
-    #[serde(skip)]
+    #[serde(default)]
     pub media_manual_matches: HashMap<String, crate::media_details::MediaMetadata>,
-    #[serde(skip)]
+    #[serde(default)]
     pub media_watch_progress: HashMap<String, crate::media_player::WatchProgress>,
 }
 
@@ -176,6 +188,7 @@ enum TrustDecision {
 struct InboundTrustEntry {
     request: PendingTrustRequest,
     offered_token: String,
+    offered_cert_fingerprint: String,
     decision: TrustDecision,
 }
 
@@ -185,10 +198,12 @@ pub struct PeerState {
 
 struct PeerInner {
     store_path: PathBuf,
+    identity: PeerIdentity,
     store: Mutex<PeerStore>,
     discovered: Mutex<BTreeMap<String, DiscoveredPeer>>,
     fullname_to_node: Mutex<HashMap<String, String>>,
     inbound_trust: Mutex<HashMap<String, InboundTrustEntry>>,
+    last_auto_sync: Mutex<HashMap<String, i64>>,
     control_port: Mutex<u16>,
     lan_ip: Mutex<Option<Ipv4Addr>>,
     mac_address: Mutex<Option<String>>,
@@ -290,25 +305,25 @@ fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn generate_six_digit_code() -> String {
-    let bytes = *Uuid::new_v4().as_bytes();
-    let num = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000;
-    format!("{num:06}")
-}
-
 impl PeerState {
     pub fn new() -> Self {
-        let store_path = app_data_dir().join("peer_state.json");
+        let data_dir = app_data_dir();
+        let store_path = data_dir.join("peer_state.json");
         let store = load_or_create_store(&store_path);
+        let identity_path = data_dir.join("peer_identity.json");
+        let identity = PeerIdentity::load_or_create(&identity_path, &store.node_id)
+            .expect("failed to initialize BigScreen peer TLS identity");
         let lan_ip = detect_lan_ipv4();
         let mac_address = lan_ip.and_then(detect_mac_for_ipv4);
         Self {
             inner: Arc::new(PeerInner {
                 store_path,
+                identity,
                 store: Mutex::new(store),
                 discovered: Mutex::new(BTreeMap::new()),
                 fullname_to_node: Mutex::new(HashMap::new()),
                 inbound_trust: Mutex::new(HashMap::new()),
+                last_auto_sync: Mutex::new(HashMap::new()),
                 control_port: Mutex::new(0),
                 lan_ip: Mutex::new(lan_ip),
                 mac_address: Mutex::new(mac_address),
@@ -341,7 +356,9 @@ impl PeerState {
         for peer in &store.trusted_peers {
             let live = discovered.get(&peer.node_id);
             let host_enabled = live.map(|d| d.host_enabled).unwrap_or(false);
-            let (stream_authorized, stream_block_reason) = stream_access(live.is_some(), host_enabled);
+            let pinned_trust = !peer.cert_fingerprint.trim().is_empty();
+            let (stream_authorized, stream_block_reason) =
+                stream_access(pinned_trust, live.is_some(), host_enabled);
             by_id.insert(
                 peer.node_id.clone(),
                 PeerView {
@@ -356,7 +373,7 @@ impl PeerState {
                     mac: live.and_then(|d| d.mac.clone()).or_else(|| peer.mac.clone()),
                     host_enabled,
                     online: live.is_some(),
-                    trusted: true,
+                    trusted: pinned_trust,
                     stream_authorized,
                     stream_block_reason,
                     version: live.map(|d| d.version.clone()),
@@ -368,7 +385,8 @@ impl PeerState {
 
         for (node_id, live) in discovered.iter() {
             if !by_id.contains_key(node_id) {
-                let (stream_authorized, stream_block_reason) = stream_access(true, live.host_enabled);
+                let (stream_authorized, stream_block_reason) =
+                    stream_access(false, true, live.host_enabled);
                 by_id.insert(
                     node_id.clone(),
                     PeerView {
@@ -428,9 +446,28 @@ impl PeerState {
         }
     }
 
-    pub fn push_shared_config_to_peers(&self, _app: AppHandle) {
-        // No authenticated transport is available for background sync.
-
+    pub fn push_shared_config_to_peers(&self, app: AppHandle) {
+        let inner = self.inner.clone();
+        let peers: Vec<TrustedPeer> = {
+            let store = inner.store.lock().unwrap();
+            let discovered = inner.discovered.lock().unwrap();
+            store
+                .trusted_peers
+                .iter()
+                .filter(|p| {
+                    !p.cert_fingerprint.trim().is_empty() && discovered.contains_key(&p.node_id)
+                })
+                .cloned()
+                .collect()
+        };
+        if peers.is_empty() {
+            return;
+        }
+        tauri::async_runtime::spawn(async move {
+            for peer in peers {
+                let _ = sync_with_peer_once(&app, &inner, &peer, false).await;
+            }
+        });
     }
 }
 
@@ -616,7 +653,9 @@ async fn sync_with_peer_once(
     peer: &TrustedPeer,
     force: bool,
 ) -> Result<PeerSyncResult, String> {
-    require_secure_transport()?;
+    if peer.cert_fingerprint.trim().is_empty() {
+        return Err(format!("与 {} 的互信缺少加密证书绑定，请重新发送邀请", peer.device_name));
+    }
     let (ip, port) = {
         let discovered = inner.discovered.lock().unwrap();
         if let Some(live) = discovered.get(&peer.node_id) {
@@ -626,13 +665,11 @@ async fn sync_with_peer_once(
         }
     };
     let envelope = build_local_envelope(app, inner)?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = inner
+        .identity
+        .build_pinned_client(&peer.cert_fingerprint, Duration::from_secs(6))?;
 
-    let url = format!("http://{ip}:{port}/peer/v1/config/sync");
+    let url = format!("https://{ip}:{port}/peer/v1/config/sync");
     let resp = client
         .post(&url)
         .header(header::AUTHORIZATION, format!("Bearer {}", peer.outbound_token))
@@ -774,13 +811,16 @@ struct HttpServerState {
 }
 
 async fn lan_only_guard(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(conn): Extension<PeerConnInfo>,
     request: Request,
     next: Next,
 ) -> Response {
-    if !is_lan_ip(addr.ip()) || request.headers().contains_key(header::AUTHORIZATION)
-        || !discovery_request(request.method(), request.uri().path()) {
+    if !is_lan_ip(conn.addr.ip()) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !discovery_request(request.method(), request.uri().path()) && conn.cert_fingerprint.is_none()
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await
 }
@@ -804,6 +844,7 @@ struct InboundTrustPayload {
     device_name: String,
     port: u16,
     mac: Option<String>,
+    #[serde(default)]
     code: String,
     offered_token: String,
 }
@@ -815,13 +856,13 @@ struct InboundTrustResponse {
 }
 
 async fn handle_trust_request(
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(conn): Extension<PeerConnInfo>,
     AxumState(state): AxumState<HttpServerState>,
     Json(payload): Json<InboundTrustPayload>,
 ) -> Response {
-    if payload.code.len() != 6 || !payload.code.bytes().all(|b| b.is_ascii_digit()) {
-        return (StatusCode::BAD_REQUEST, "invalid confirmation code").into_response();
-    }
+    let Some(cert_fingerprint) = conn.cert_fingerprint else {
+        return (StatusCode::UNAUTHORIZED, "missing client TLS certificate").into_response();
+    };
     if payload.offered_token.len() < 16 || payload.node_id.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "invalid trust payload").into_response();
     }
@@ -834,7 +875,7 @@ async fn handle_trust_request(
         request_id: payload.request_id.clone(),
         from_node_id: payload.node_id,
         from_device_name: payload.device_name,
-        from_ip: addr.ip().to_string(),
+        from_ip: conn.addr.ip().to_string(),
         from_port: payload.port,
         from_mac: payload.mac,
         code: payload.code,
@@ -850,6 +891,7 @@ async fn handle_trust_request(
             InboundTrustEntry {
                 request: req.clone(),
                 offered_token: payload.offered_token,
+                offered_cert_fingerprint: cert_fingerprint,
                 decision: TrustDecision::Pending,
             },
         );
@@ -877,10 +919,14 @@ struct TrustStatusResponse {
 }
 
 async fn handle_trust_status(
+    Extension(conn): Extension<PeerConnInfo>,
     AxumState(state): AxumState<HttpServerState>,
     AxumPath(request_id): AxumPath<String>,
     request: Request,
 ) -> Response {
+    let Some(cert_fingerprint) = conn.cert_fingerprint else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
     let bearer = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -892,7 +938,10 @@ async fn handle_trust_status(
     let Some(entry) = map.get(&request_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if bearer.is_empty() || entry.offered_token != bearer {
+    if bearer.is_empty()
+        || entry.offered_token != bearer
+        || entry.offered_cert_fingerprint != cert_fingerprint
+    {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if now_unix() - entry.request.created_at > TRUST_REQUEST_TTL_SECS {
@@ -927,7 +976,15 @@ async fn handle_trust_status(
     Json(resp).into_response()
 }
 
-fn authenticate_trusted_peer(inner: &PeerInner, headers: &axum::http::HeaderMap) -> Option<TrustedPeer> {
+fn authenticate_trusted_peer(
+    inner: &PeerInner,
+    conn: &PeerConnInfo,
+    headers: &axum::http::HeaderMap,
+) -> Option<TrustedPeer> {
+    let cert_fp = conn.cert_fingerprint.as_deref()?;
+    if cert_fp.is_empty() {
+        return None;
+    }
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -940,12 +997,20 @@ fn authenticate_trusted_peer(inner: &PeerInner, headers: &axum::http::HeaderMap)
     store
         .trusted_peers
         .iter()
-        .find(|peer| peer.inbound_token == bearer)
+        .find(|peer| {
+            !peer.cert_fingerprint.is_empty()
+                && peer.cert_fingerprint == cert_fp
+                && peer.inbound_token == bearer
+        })
         .cloned()
 }
 
-async fn handle_ping(AxumState(state): AxumState<HttpServerState>, request: Request) -> Response {
-    if authenticate_trusted_peer(&state.inner, request.headers()).is_none() {
+async fn handle_ping(
+    Extension(conn): Extension<PeerConnInfo>,
+    AxumState(state): AxumState<HttpServerState>,
+    request: Request,
+) -> Response {
+    if authenticate_trusted_peer(&state.inner, &conn, request.headers()).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let store = state.inner.store.lock().unwrap();
@@ -958,10 +1023,11 @@ async fn handle_ping(AxumState(state): AxumState<HttpServerState>, request: Requ
 }
 
 async fn handle_get_shared_config(
+    Extension(conn): Extension<PeerConnInfo>,
     AxumState(state): AxumState<HttpServerState>,
     request: Request,
 ) -> Response {
-    if authenticate_trusted_peer(&state.inner, request.headers()).is_none() {
+    if authenticate_trusted_peer(&state.inner, &conn, request.headers()).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match build_local_envelope(&state.app, &state.inner) {
@@ -971,11 +1037,12 @@ async fn handle_get_shared_config(
 }
 
 async fn handle_sync_shared_config(
+    Extension(conn): Extension<PeerConnInfo>,
     AxumState(state): AxumState<HttpServerState>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<SharedConfigSyncRequest>,
 ) -> Response {
-    let Some(caller) = authenticate_trusted_peer(&state.inner, &headers) else {
+    let Some(caller) = authenticate_trusted_peer(&state.inner, &conn, &headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let (local_env, auto_sync_enabled) = {
@@ -1039,13 +1106,114 @@ async fn handle_sync_shared_config(
     }
 }
 
-// Discovery is public. Device control requires authenticated encryption.
-pub(crate) fn require_secure_transport() -> Result<(), String> {
-    Err("安全连接尚不可用，请使用 Moonlight 手动配对。".into())
+async fn handle_prepare_stream_pair(
+    Extension(conn): Extension<PeerConnInfo>,
+    AxumState(state): AxumState<HttpServerState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if authenticate_trusted_peer(&state.inner, &conn, &headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let host_enabled = state
+        .app
+        .state::<ConfigState>()
+        .0
+        .lock()
+        .map(|c| c.host_enabled)
+        .unwrap_or(false);
+    if !host_enabled {
+        return (StatusCode::FORBIDDEN, "对方尚未开启“允许被串流”").into_response();
+    }
+    let engine = state.app.state::<crate::host_engine::HostEngineState>();
+    engine
+        .clear_pending_pairings_for_ip(&state.app, &conn.addr.ip().to_string())
+        .await;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SubmitStreamPinPayload {
+    pin: String,
+}
+
+async fn handle_submit_stream_pin(
+    Extension(conn): Extension<PeerConnInfo>,
+    AxumState(state): AxumState<HttpServerState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<SubmitStreamPinPayload>,
+) -> Response {
+    let Some(caller) = authenticate_trusted_peer(&state.inner, &conn, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let host_enabled = state
+        .app
+        .state::<ConfigState>()
+        .0
+        .lock()
+        .map(|c| c.host_enabled)
+        .unwrap_or(false);
+    if !host_enabled {
+        return (StatusCode::FORBIDDEN, "对方尚未开启“允许被串流”").into_response();
+    }
+    let engine = state.app.state::<crate::host_engine::HostEngineState>();
+    match engine
+        .submit_local_pin(
+            &state.app,
+            &payload.pin,
+            &caller.device_name,
+            &conn.addr.ip().to_string(),
+        )
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
+    }
 }
 
 fn discovery_request(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::GET && path == "/peer/v1/info"
+}
+
+async fn serve_tls_router(listener: TcpListener, acceptor: TlsAcceptor, router: Router) {
+    loop {
+        let Ok((tcp_stream, remote_addr)) = listener.accept().await else {
+            continue;
+        };
+        if !is_lan_ip(remote_addr.ip()) {
+            continue;
+        }
+        let acceptor = acceptor.clone();
+        let router = router.clone();
+        tokio::spawn(async move {
+            let Ok(tls_stream) = acceptor.accept(tcp_stream).await else {
+                return;
+            };
+            let cert_fingerprint = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| peer_tls::cert_fingerprint_hex(cert.as_ref()));
+            let conn_info = PeerConnInfo {
+                addr: remote_addr,
+                cert_fingerprint,
+            };
+            let io = TokioIo::new(tls_stream);
+            let service = service_fn(move |req: hyper::Request<Incoming>| {
+                let router = router.clone();
+                let conn_info = conn_info.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let mut axum_req = Request::from_parts(parts, axum::body::Body::new(body));
+                    axum_req.extensions_mut().insert(conn_info);
+                    router.oneshot(axum_req).await
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+    }
 }
 
 pub fn start(app: AppHandle) {
@@ -1053,6 +1221,15 @@ pub fn start(app: AppHandle) {
     let inner = peer_state.inner.clone();
 
     tauri::async_runtime::spawn(async move {
+        let tls_config = match inner.identity.server_config() {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("Failed to build peer TLS server config: {e}");
+                return;
+            }
+        };
+        let tls_acceptor = TlsAcceptor::from(tls_config);
+
         let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PEER_PORT)).await {
             Ok(l) => l,
             Err(_) => match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
@@ -1079,6 +1256,28 @@ pub fn start(app: AppHandle) {
         if let Ok(daemon) = ServiceDaemon::new() {
             let _ = register_mdns_service(&daemon, &inner, port, host_enabled);
             *inner.mdns.lock().unwrap() = Some(daemon.clone());
+
+            // Watchdog: refresh mDNS advertisement if LAN IP changes (e.g. after sleep/wake or Wi-Fi reconnect)
+            let watch_inner = inner.clone();
+            let watch_app = app.clone();
+            let watch_daemon = daemon.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(45)).await;
+                    let current_ip = detect_lan_ipv4();
+                    let prev_ip = *watch_inner.lan_ip.lock().unwrap();
+                    if current_ip.is_some() && current_ip != prev_ip {
+                        let host_enabled = watch_app
+                            .state::<ConfigState>()
+                            .0
+                            .lock()
+                            .map(|c| c.host_enabled)
+                            .unwrap_or(false);
+                        let _ = register_mdns_service(&watch_daemon, &watch_inner, port, host_enabled);
+                        let _ = watch_app.emit("peer:updated", ());
+                    }
+                }
+            });
 
             if let Ok(receiver) = daemon.browse(PEER_SERVICE_TYPE) {
                 let browse_inner = inner.clone();
@@ -1150,6 +1349,53 @@ pub fn start(app: AppHandle) {
                                     .insert(service.fullname.clone(), node_id.clone());
 
                                 let _ = browse_app.emit("peer:updated", ());
+
+                                // Auto-sync shared config when a mutually trusted peer comes online
+                                let trusted_peer = {
+                                    let store = browse_inner.store.lock().unwrap();
+                                    store
+                                        .trusted_peers
+                                        .iter()
+                                        .find(|p| {
+                                            p.node_id == node_id
+                                                && !p.cert_fingerprint.trim().is_empty()
+                                        })
+                                        .cloned()
+                                };
+                                if let Some(trusted_peer) = trusted_peer {
+                                    let auto_sync = browse_app
+                                        .state::<ConfigState>()
+                                        .0
+                                        .lock()
+                                        .map(|c| c.auto_sync_config)
+                                        .unwrap_or(true);
+                                    if auto_sync {
+                                        let now = now_unix();
+                                        let should_sync = {
+                                            let mut last = browse_inner.last_auto_sync.lock().unwrap();
+                                            let prev = last.get(&node_id).copied().unwrap_or(0);
+                                            if now - prev >= 15 {
+                                                last.insert(node_id.clone(), now);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if should_sync {
+                                            let sync_app = browse_app.clone();
+                                            let sync_inner = browse_inner.clone();
+                                            tauri::async_runtime::spawn(async move {
+                                                let _ = sync_with_peer_once(
+                                                    &sync_app,
+                                                    &sync_inner,
+                                                    &trusted_peer,
+                                                    false,
+                                                )
+                                                .await;
+                                            });
+                                        }
+                                    }
+                                }
                             }
                             ServiceEvent::ServiceRemoved(_, fullname) => {
                                 let removed_node = browse_inner
@@ -1180,15 +1426,13 @@ pub fn start(app: AppHandle) {
             .route("/peer/v1/ping", get(handle_ping))
             .route("/peer/v1/config/shared", get(handle_get_shared_config))
             .route("/peer/v1/config/sync", post(handle_sync_shared_config))
+            .route("/peer/v1/stream/prepare-pair", post(handle_prepare_stream_pair))
+            .route("/peer/v1/stream/submit-pin", post(handle_submit_stream_pin))
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .layer(middleware::from_fn(lan_only_guard))
             .with_state(server_state);
 
-        let _ = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await;
+        serve_tls_router(listener, tls_acceptor, router).await;
     });
 }
 
@@ -1205,11 +1449,10 @@ pub fn get_local_peer_info(
     Ok(peer_state.local_info(host_enabled))
 }
 
-#[tauri::command]
-pub fn update_local_device_name(
+pub(crate) fn update_local_device_name_with_state(
     name: String,
-    peer_state: State<'_, PeerState>,
-    cfg_state: State<'_, ConfigState>,
+    peer_state: &PeerState,
+    cfg_state: &ConfigState,
 ) -> Result<LocalPeerInfo, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -1234,6 +1477,15 @@ pub fn update_local_device_name(
 }
 
 #[tauri::command]
+pub fn update_local_device_name(
+    name: String,
+    peer_state: State<'_, PeerState>,
+    cfg_state: State<'_, ConfigState>,
+) -> Result<LocalPeerInfo, String> {
+    update_local_device_name_with_state(name, &peer_state, &cfg_state)
+}
+
+#[tauri::command]
 pub fn list_peers(peer_state: State<'_, PeerState>) -> Result<Vec<PeerView>, String> {
     Ok(peer_state.list_views())
 }
@@ -1245,17 +1497,15 @@ pub fn get_pending_trust_requests(
     Ok(peer_state.pending_requests())
 }
 
-#[tauri::command]
-pub async fn request_peer_trust(
+pub(crate) async fn request_peer_trust_with_state(
     app: AppHandle,
     node_id: String,
     device_name: String,
     ip: String,
     port: u16,
     mac: Option<String>,
-    peer_state: State<'_, PeerState>,
+    peer_state: &PeerState,
 ) -> Result<String, String> {
-    require_secure_transport()?;
     let local = {
         let store = peer_state.inner.store.lock().map_err(|e| e.to_string())?;
         let local_port = *peer_state.inner.control_port.lock().map_err(|e| e.to_string())?;
@@ -1274,16 +1524,14 @@ pub async fn request_peer_trust(
     };
     let request_id = Uuid::new_v4().to_string();
     let offered_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let code = generate_six_digit_code();
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(6))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let (tofu_client, captured_fp) = peer_state
+        .inner
+        .identity
+        .build_tofu_client(Duration::from_secs(6))?;
 
-    let req_url = format!("http://{ip}:{port}/peer/v1/trust/request");
-    client
+    let req_url = format!("https://{ip}:{port}/peer/v1/trust/request");
+    tofu_client
         .post(&req_url)
         .json(&serde_json::json!({
             "request_id": request_id,
@@ -1291,22 +1539,33 @@ pub async fn request_peer_trust(
             "device_name": local.1,
             "port": local.2,
             "mac": local.3,
-            "code": code,
+            "code": "",
             "offered_token": offered_token,
         }))
         .send()
         .await
         .map_err(|e| format!("无法连接目标设备：{e}"))?
         .error_for_status()
-        .map_err(|e| format!("目标设备拒绝了信任请求：{e}"))?;
+        .map_err(|e| format!("目标设备拒绝了连接邀请：{e}"))?;
+
+    let remote_fp = captured_fp
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "未能获取目标设备的加密证书指纹".to_string())?;
+
+    let pinned_client = peer_state
+        .inner
+        .identity
+        .build_pinned_client(&remote_fp, Duration::from_secs(6))?;
 
     let inner = peer_state.inner.clone();
     let poll_app = app.clone();
-    let status_url = format!("http://{ip}:{port}/peer/v1/trust/status/{request_id}");
+    let status_url = format!("https://{ip}:{port}/peer/v1/trust/status/{request_id}");
     tauri::async_runtime::spawn(async move {
-        for _ in 0..45 {
+        for _ in 0..60 {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let resp = match client
+            let resp = match pinned_client
                 .get(&status_url)
                 .header(header::AUTHORIZATION, format!("Bearer {offered_token}"))
                 .send()
@@ -1337,6 +1596,7 @@ pub async fn request_peer_trust(
                             last_ip: ip.clone(),
                             last_port: port,
                             mac: remote_mac,
+                            cert_fingerprint: remote_fp.clone(),
                             outbound_token: peer_token.to_string(),
                             inbound_token: offered_token.clone(),
                             trusted_at: now_unix(),
@@ -1355,7 +1615,7 @@ pub async fn request_peer_trust(
                                 node_id,
                                 device_name: remote_name.clone(),
                                 accepted: true,
-                                message: format!("已与 {remote_name} 建立互信"),
+                                message: format!("已与 {remote_name} 建立双向互信"),
                             },
                         );
                         let _ = poll_app.emit("peer:updated", ());
@@ -1378,7 +1638,7 @@ pub async fn request_peer_trust(
                             node_id,
                             device_name: device_name.clone(),
                             accepted: false,
-                            message: format!("{device_name} 拒绝了信任请求"),
+                            message: format!("{device_name} 拒绝了连接邀请"),
                         },
                     );
                     return;
@@ -1397,17 +1657,28 @@ pub async fn request_peer_trust(
         );
     });
 
-    Ok(code)
+    Ok(request_id)
 }
 
 #[tauri::command]
-pub fn respond_peer_trust(
+pub async fn request_peer_trust(
     app: AppHandle,
+    node_id: String,
+    device_name: String,
+    ip: String,
+    port: u16,
+    mac: Option<String>,
+    peer_state: State<'_, PeerState>,
+) -> Result<String, String> {
+    request_peer_trust_with_state(app, node_id, device_name, ip, port, mac, &peer_state).await
+}
+
+pub(crate) fn respond_peer_trust_with_state(
+    app: &AppHandle,
     request_id: String,
     accept: bool,
-    peer_state: State<'_, PeerState>,
+    peer_state: &PeerState,
 ) -> Result<(), String> {
-    require_secure_transport()?;
     let entry_info = {
         let mut map = peer_state
             .inner
@@ -1416,7 +1687,7 @@ pub fn respond_peer_trust(
             .map_err(|e| e.to_string())?;
         let entry = map
             .get_mut(&request_id)
-            .ok_or_else(|| "该信任请求已过期或不存在".to_string())?;
+            .ok_or_else(|| "该连接邀请已过期或不存在".to_string())?;
         if accept {
             let inbound_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             entry.decision = TrustDecision::Accepted {
@@ -1425,6 +1696,7 @@ pub fn respond_peer_trust(
             Some((
                 entry.request.clone(),
                 entry.offered_token.clone(),
+                entry.offered_cert_fingerprint.clone(),
                 inbound_token,
             ))
         } else {
@@ -1433,7 +1705,7 @@ pub fn respond_peer_trust(
         }
     };
 
-    if let Some((req, outbound_token, inbound_token)) = entry_info {
+    if let Some((req, outbound_token, cert_fingerprint, inbound_token)) = entry_info {
         let snapshot = {
             let mut store = peer_state.inner.store.lock().map_err(|e| e.to_string())?;
             store
@@ -1445,6 +1717,7 @@ pub fn respond_peer_trust(
                 last_ip: req.from_ip,
                 last_port: req.from_port,
                 mac: req.from_mac,
+                cert_fingerprint,
                 outbound_token,
                 inbound_token,
                 trusted_at: now_unix(),
@@ -1457,6 +1730,16 @@ pub fn respond_peer_trust(
 
     let _ = app.emit("peer:updated", ());
     Ok(())
+}
+
+#[tauri::command]
+pub fn respond_peer_trust(
+    app: AppHandle,
+    request_id: String,
+    accept: bool,
+    peer_state: State<'_, PeerState>,
+) -> Result<(), String> {
+    respond_peer_trust_with_state(&app, request_id, accept, &peer_state)
 }
 
 #[tauri::command]
@@ -1475,13 +1758,11 @@ pub fn remove_trusted_peer(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn sync_peer_config(
-    app: AppHandle,
+pub(crate) async fn sync_peer_config_with_state(
+    app: &AppHandle,
     node_id: String,
-    peer_state: State<'_, PeerState>,
+    peer_state: &PeerState,
 ) -> Result<PeerSyncResult, String> {
-    require_secure_transport()?;
     let peer = {
         let store = peer_state.inner.store.lock().map_err(|e| e.to_string())?;
         store
@@ -1491,7 +1772,16 @@ pub async fn sync_peer_config(
             .cloned()
             .ok_or_else(|| "未找到该互信设备".to_string())?
     };
-    sync_with_peer_once(&app, &peer_state.inner, &peer, true).await
+    sync_with_peer_once(app, &peer_state.inner, &peer, true).await
+}
+
+#[tauri::command]
+pub async fn sync_peer_config(
+    app: AppHandle,
+    node_id: String,
+    peer_state: State<'_, PeerState>,
+) -> Result<PeerSyncResult, String> {
+    sync_peer_config_with_state(&app, node_id, &peer_state).await
 }
 
 fn resolve_trusted_peer_endpoint(
@@ -1503,19 +1793,29 @@ fn resolve_trusted_peer_endpoint(
         store
             .trusted_peers
             .iter()
-            .find(|p| p.node_id == node_id)
+            .find(|p| p.node_id == node_id && !p.cert_fingerprint.trim().is_empty())
             .cloned()
             .ok_or_else(|| "请先与该设备建立互信".to_string())?
     };
     let (ip, port) = {
-        let discovered = inner.discovered.lock().map_err(|e| e.to_string())?;
-        if let Some(live) = discovered.get(node_id) {
-            (live.ip.clone(), live.port)
-        } else {
+        if peer.last_ip == "127.0.0.1" {
             (peer.last_ip.clone(), peer.last_port)
+        } else {
+            let discovered = inner.discovered.lock().map_err(|e| e.to_string())?;
+            if let Some(live) = discovered.get(node_id) {
+                (live.ip.clone(), live.port)
+            } else {
+                (peer.last_ip.clone(), peer.last_port)
+            }
         }
     };
     Ok((peer, ip, port))
+}
+
+fn generate_four_digit_pin() -> String {
+    let bytes = *Uuid::new_v4().as_bytes();
+    let num = u16::from_le_bytes([bytes[0], bytes[1]]) % 10_000;
+    format!("{num:04}")
 }
 
 async fn ensure_peer_ready_and_paired(
@@ -1523,43 +1823,195 @@ async fn ensure_peer_ready_and_paired(
     node_id: &str,
     moonlight: &str,
 ) -> Result<(String, Vec<String>), String> {
-    let (_peer, ip, _port) = resolve_trusted_peer_endpoint(inner, node_id)?;
-    // Never send a Moonlight PIN or reusable peer credential over plaintext.
-    // Only reuse a pairing already authenticated by Moonlight's pinned host certificate.
-    let apps = streaming::list_apps(moonlight, &ip).await.map_err(|_| {
-        "该设备尚未由 Moonlight 的已固定主机证书验证。自动配对保持停用；请使用 Moonlight 官方配对流程。".to_string()
-    })?;
-    Ok((ip, apps))
+    let (peer, ip, port) = resolve_trusted_peer_endpoint(inner, node_id)?;
+    let pinned_client = inner
+        .identity
+        .build_pinned_client(&peer.cert_fingerprint, Duration::from_secs(20))?;
+    // A cached Moonlight pairing can outlive BigScreen trust and host permission.
+    // Check both on the pinned peer before using even an existing pairing.
+    let base = format!("https://{ip}:{port}/peer/v1");
+    let ping = pinned_client.get(format!("{base}/ping"))
+        .bearer_auth(&peer.outbound_token).send().await.map_err(|e| e.to_string())?;
+    if ping.status() == StatusCode::UNAUTHORIZED || ping.status() == StatusCode::FORBIDDEN {
+        return Err("对方已拒绝互信访问".into());
+    }
+    ping.error_for_status().map_err(|e| e.to_string())?;
+    let info = pinned_client.get(format!("{base}/info")).send().await
+        .and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?
+        .json::<LocalPeerInfo>().await.map_err(|e| e.to_string())?;
+    if !info.host_enabled {
+        return Err("对方尚未开启“允许被串流”".into());
+    }
+    match streaming::list_apps(moonlight, &ip).await {
+        Ok(apps) => return Ok((ip, apps)),
+        Err(err) if err.contains("超时") => {
+            if let Ok(apps) = streaming::list_apps(moonlight, &ip).await {
+                return Ok((ip, apps));
+            }
+        }
+        Err(_) => {}
+    }
+
+    // Automatically complete Moonlight <-> Apollo/Sunshine pairing over the pinned mTLS channel.
+    let pin = generate_four_digit_pin();
+
+    // Clear any stale pending pairing session from an earlier failed attempt (Error 409).
+    let prepare_url = format!("https://{ip}:{port}/peer/v1/stream/prepare-pair");
+    let _ = pinned_client
+        .post(&prepare_url)
+        .header(header::AUTHORIZATION, format!("Bearer {}", peer.outbound_token))
+        .send()
+        .await;
+
+    let mut pair_cmd = tokio::process::Command::new(moonlight);
+    pair_cmd
+        .args(["pair", "--pin", &pin, "--", &ip])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        pair_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = pair_cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 Moonlight 自动配对：{e}"))?;
+
+    let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail_sink = stderr_tail.clone();
+        tauri::async_runtime::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut buf) = tail_sink.lock() {
+                    if buf.len() >= 10 {
+                        buf.remove(0);
+                    }
+                    buf.push(trimmed.to_string());
+                }
+            }
+        });
+    }
+
+    let format_stderr = |sink: &Arc<Mutex<Vec<String>>>| -> String {
+        let lines = sink.lock().map(|b| b.clone()).unwrap_or_default();
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!(" [Moonlight: {}]", lines.join(" | "))
+        }
+    };
+
+    let submit_url = format!("https://{ip}:{port}/peer/v1/stream/submit-pin");
+    let mut last_submit_err = String::new();
+    let mut submitted = false;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if let Ok(Some(status)) = child.try_wait() {
+            last_submit_err = format!("Moonlight 配对进程提前退出（退出码 {status}）");
+            break;
+        }
+        match pinned_client
+            .post(&submit_url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", peer.outbound_token))
+            .json(&serde_json::json!({ "pin": pin }))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                submitted = true;
+                break;
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                last_submit_err = format!("{status}: {text}");
+                if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_submit_err = e.to_string();
+            }
+        }
+    }
+
+    if !submitted {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(format!(
+            "自动串流配对未能提交到 {}（{}）。请确认对方已开启「允许被串流」且 Apollo 运行中。{}",
+            peer.device_name,
+            last_submit_err,
+            format_stderr(&stderr_tail)
+        ));
+    }
+
+    // The pair GUI stays open on both success and failure. Keep it alive until
+    // a separate CLI process can read the saved pairing and list actual apps.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let result = tokio::time::timeout_at(deadline, streaming::list_apps(moonlight, &ip)).await;
+        match result {
+            Ok(Ok(apps)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok((ip, apps));
+            }
+            Ok(Err(_)) if tokio::time::Instant::now() < deadline
+                && child.try_wait().map_err(|e| e.to_string())?.is_none() => continue,
+            other => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let detail = other.ok().and_then(Result::err)
+                    .unwrap_or_else(|| "等待 Moonlight 保存配对超时".into());
+                return Err(format!("未能确认与 {} 的串流配对：{detail}", peer.device_name));
+            }
+        }
+    }
 }
 
-#[tauri::command]
-pub async fn fetch_peer_stream_apps(
-    node_id: String,
-    peer_state: State<'_, PeerState>,
-    cfg_state: State<'_, ConfigState>,
-    session: State<'_, StreamSession>,
+pub(crate) async fn fetch_peer_stream_apps_for_app(
+    app: &AppHandle,
+    node_id: &str,
 ) -> Result<Vec<String>, String> {
-    require_secure_transport()?;
+    let peer_state = app.state::<PeerState>();
+    let cfg_state = app.state::<ConfigState>();
+    let session = app.state::<StreamSession>();
     let moonlight = crate::tools_manager::resolve_moonlight_exe(&cfg_state)?;
     let _guard = session
         .0
         .try_lock()
         .map_err(|_| "请先结束当前串流或配对".to_string())?;
-    let (_, apps) = ensure_peer_ready_and_paired(&peer_state.inner, &node_id, &moonlight).await?;
+    let (_, apps) = ensure_peer_ready_and_paired(&peer_state.inner, node_id, &moonlight).await?;
     Ok(apps)
 }
 
 #[tauri::command]
-pub async fn connect_peer_stream(
+pub async fn fetch_peer_stream_apps(
     app: AppHandle,
     node_id: String,
+) -> Result<Vec<String>, String> {
+    fetch_peer_stream_apps_for_app(&app, &node_id).await
+}
+
+pub(crate) async fn connect_peer_stream_for_app(
+    app: &AppHandle,
+    node_id: &str,
     app_name: Option<String>,
-    peer_state: State<'_, PeerState>,
-    cfg_state: State<'_, ConfigState>,
-    tracker: State<'_, ProcessTracker>,
-    session: State<'_, StreamSession>,
 ) -> Result<bool, String> {
-    require_secure_transport()?;
+    let peer_state = app.state::<PeerState>();
+    let cfg_state = app.state::<ConfigState>();
+    let tracker = app.state::<ProcessTracker>();
+    let session = app.state::<StreamSession>();
     let moonlight = crate::tools_manager::resolve_moonlight_exe(&cfg_state)?;
 
     let ip = {
@@ -1567,12 +2019,21 @@ pub async fn connect_peer_stream(
             .0
             .try_lock()
             .map_err(|_| "已有串流或配对正在运行，请先结束当前会话".to_string())?;
-        let (ip, _) = ensure_peer_ready_and_paired(&peer_state.inner, &node_id, &moonlight).await?;
+        let (ip, _) = ensure_peer_ready_and_paired(&peer_state.inner, node_id, &moonlight).await?;
         ip
     };
 
     let target_app = app_name.or_else(|| Some("Desktop".to_string()));
-    streaming::launch_stream_session(&ip, target_app, &cfg_state, &tracker, &session, Some(&app)).await
+    streaming::launch_stream_session(&ip, target_app, &cfg_state, &tracker, &session, Some(app)).await
+}
+
+#[tauri::command]
+pub async fn connect_peer_stream(
+    app: AppHandle,
+    node_id: String,
+    app_name: Option<String>,
+) -> Result<bool, String> {
+    connect_peer_stream_for_app(&app, &node_id, app_name).await
 }
 
 #[cfg(test)]
@@ -1580,37 +2041,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plaintext_is_discovery_only() {
+    fn discovery_endpoint_is_distinct_from_authenticated_routes() {
         use axum::http::Method;
-        assert!(require_secure_transport().is_err());
         assert!(discovery_request(&Method::GET, "/peer/v1/info"));
-        for path in ["/peer/v1/config/shared", "/peer/v1/config/sync", "/peer/v1/trust/request",
-                     "/peer/v1/trust/status/example", "/peer/v1/stream/submit-pin"] {
+        for path in [
+            "/peer/v1/config/shared",
+            "/peer/v1/config/sync",
+            "/peer/v1/trust/request",
+            "/peer/v1/trust/status/example",
+            "/peer/v1/ping",
+            "/peer/v1/stream/prepare-pair",
+            "/peer/v1/stream/submit-pin",
+        ] {
             assert!(!discovery_request(&Method::GET, path));
             assert!(!discovery_request(&Method::POST, path));
         }
     }
 
     #[test]
-    fn discovery_never_grants_directional_stream_access() {
-        for (online, enabled, expected) in [
-            (false, false, "离线"),
-            (true, false, "尚未开启"),
-            (true, true, "安全设备授权"),
-        ] {
-            let (authorized, reason) = stream_access(online, enabled);
-            assert!(!authorized);
-            assert!(reason.contains(expected));
+    fn generates_four_digit_numeric_pin() {
+        for _ in 0..20 {
+            let pin = generate_four_digit_pin();
+            assert_eq!(pin.len(), 4);
+            assert!(pin.bytes().all(|b| b.is_ascii_digit()));
         }
     }
 
     #[test]
-    fn generates_six_digit_numeric_code() {
-        for _ in 0..20 {
-            let code = generate_six_digit_code();
-            assert_eq!(code.len(), 6);
-            assert!(code.bytes().all(|b| b.is_ascii_digit()));
-        }
+    fn stream_access_requires_mutual_trust_and_host_ready() {
+        assert!(!stream_access(false, true, true).0);
+        assert!(!stream_access(true, false, true).0);
+        assert!(!stream_access(true, true, false).0);
+        assert!(stream_access(true, true, true).0);
+    }
+
+    #[tokio::test]
+    async fn mtls_server_pins_and_authenticates_peer_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_id = PeerIdentity::load_or_create(&dir.path().join("server.json"), "node-b").unwrap();
+        let client_id = PeerIdentity::load_or_create(&dir.path().join("client.json"), "node-a").unwrap();
+        let rogue_id = PeerIdentity::load_or_create(&dir.path().join("rogue.json"), "node-c").unwrap();
+
+        let expected_client_fp = client_id.fingerprint().to_string();
+        let router = Router::new()
+            .route(
+                "/peer/v1/ping",
+                get(move |Extension(conn): Extension<PeerConnInfo>| {
+                    let expected = expected_client_fp.clone();
+                    async move {
+                        if conn.cert_fingerprint.as_deref() == Some(expected.as_str()) {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }),
+            )
+            .layer(middleware::from_fn(lan_only_guard));
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(server_id.server_config().unwrap());
+        let server_task = tokio::spawn(serve_tls_router(listener, acceptor, router));
+
+        let url = format!("https://127.0.0.1:{port}/peer/v1/ping");
+
+        // 1. TOFU client captures server fingerprint and presents client cert
+        let (tofu_client, captured) = client_id.build_tofu_client(Duration::from_secs(5)).unwrap();
+        let resp = tofu_client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let captured_fp = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(captured_fp, server_id.fingerprint());
+
+        // 2. Pinned client succeeds with matching server fingerprint
+        let pinned_client = client_id
+            .build_pinned_client(&captured_fp, Duration::from_secs(5))
+            .unwrap();
+        let resp = pinned_client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. Untrusted client cert is rejected with 401
+        let rogue_client = rogue_id
+            .build_pinned_client(&captured_fp, Duration::from_secs(5))
+            .unwrap();
+        let resp = rogue_client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Wrong pinned server fingerprint fails TLS handshake
+        let wrong_pin = client_id
+            .build_pinned_client(&"0".repeat(64), Duration::from_secs(5))
+            .unwrap();
+        assert!(wrong_pin.get(&url).send().await.is_err());
+
+        server_task.abort();
     }
 
     #[test]
@@ -1664,5 +2187,145 @@ mod tests {
         };
         assert_eq!(compare_envelopes(&remote_empty, &local), EnvelopeOrdering::LocalNewer);
         assert_eq!(compare_envelopes(&local, &remote_empty), EnvelopeOrdering::RemoteNewer);
+    }
+
+    #[tokio::test]
+    async fn two_node_mtls_trust_and_bearer_auth_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_a_id = PeerIdentity::load_or_create(&dir.path().join("id_a.json"), "node-a").unwrap();
+        let node_b_id = PeerIdentity::load_or_create(&dir.path().join("id_b.json"), "node-b").unwrap();
+        let rogue_id = PeerIdentity::load_or_create(&dir.path().join("id_r.json"), "node-r").unwrap();
+
+        let store_b = PeerStore {
+            node_id: "node-b".into(),
+            device_name: "Node B".into(),
+            trusted_peers: vec![TrustedPeer {
+                node_id: "node-a".into(),
+                device_name: "Node A".into(),
+                last_ip: "127.0.0.1".into(),
+                last_port: 47890,
+                mac: None,
+                cert_fingerprint: node_a_id.fingerprint().to_string(),
+                outbound_token: "tok-a-in".into(),
+                inbound_token: "tok-b-in".into(),
+                trusted_at: now_unix(),
+                last_synced_at: None,
+            }],
+        };
+
+        let inner_b = Arc::new(PeerInner {
+            store_path: dir.path().join("store_b.json"),
+            store: Mutex::new(store_b),
+            identity: node_b_id.clone(),
+            discovered: Mutex::new(BTreeMap::new()),
+            fullname_to_node: Mutex::new(HashMap::new()),
+            inbound_trust: Mutex::new(HashMap::new()),
+            mdns: Mutex::new(None),
+            control_port: Mutex::new(0),
+            lan_ip: Mutex::new(None),
+            mac_address: Mutex::new(None),
+            last_auto_sync: Mutex::new(HashMap::new()),
+        });
+
+        let router_inner = inner_b.clone();
+        let router = Router::new()
+            .route(
+                "/peer/v1/ping",
+                get(move |Extension(conn): Extension<PeerConnInfo>, headers: axum::http::HeaderMap| {
+                    let inner = router_inner.clone();
+                    async move {
+                        if authenticate_trusted_peer(&inner, &conn, &headers).is_some() {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }),
+            )
+            .layer(middleware::from_fn(lan_only_guard));
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(node_b_id.server_config().unwrap());
+        let server_task = tokio::spawn(serve_tls_router(listener, acceptor, router));
+
+        let url = format!("https://127.0.0.1:{port}/peer/v1/ping");
+        let (tofu_a, captured) = node_a_id.build_tofu_client(Duration::from_secs(5)).unwrap();
+        let resp = tofu_a
+            .get(&url)
+            .header(header::AUTHORIZATION, "Bearer tok-b-in")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let fp_b = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(fp_b, node_b_id.fingerprint());
+
+        let pinned_a = node_a_id.build_pinned_client(&fp_b, Duration::from_secs(5)).unwrap();
+        // Valid cert + valid bearer token -> 200 OK
+        assert_eq!(
+            pinned_a
+                .get(&url)
+                .header(header::AUTHORIZATION, "Bearer tok-b-in")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Valid cert + wrong bearer token -> 401
+        assert_eq!(
+            pinned_a
+                .get(&url)
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Rogue cert + valid bearer token -> 401
+        let rogue_client = rogue_id.build_pinned_client(&fp_b, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            rogue_client
+                .get(&url)
+                .header(header::AUTHORIZATION, "Bearer tok-b-in")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn directional_stream_access_blocks_untrusted_offline_or_host_disabled() {
+        assert!(!stream_access(false, true, true).0);
+        assert!(!stream_access(true, false, true).0);
+        assert!(!stream_access(true, true, false).0);
+        assert!(stream_access(true, true, true).0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = PeerIdentity::load_or_create(&dir.path().join("id.json"), "node-a").unwrap();
+        let inner = PeerInner {
+            store_path: dir.path().join("store.json"),
+            store: Mutex::new(PeerStore {
+                node_id: "node-a".into(),
+                device_name: "Node A".into(),
+                trusted_peers: Vec::new(),
+            }),
+            identity: id,
+            discovered: Mutex::new(BTreeMap::new()),
+            fullname_to_node: Mutex::new(HashMap::new()),
+            inbound_trust: Mutex::new(HashMap::new()),
+            mdns: Mutex::new(None),
+            control_port: Mutex::new(0),
+            lan_ip: Mutex::new(None),
+            mac_address: Mutex::new(None),
+            last_auto_sync: Mutex::new(HashMap::new()),
+        };
+        assert!(resolve_trusted_peer_endpoint(&inner, "unknown-node").is_err());
     }
 }

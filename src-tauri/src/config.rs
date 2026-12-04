@@ -100,19 +100,22 @@ pub struct StreamingQuality {
 impl Default for StreamingQuality {
     fn default() -> Self {
         Self {
-            resolution: "1920x1080".to_string(),
-            fps: 60,
-            bitrate_kbps: 40000,
+            resolution: "auto".to_string(),
+            fps: 0,
+            bitrate_kbps: 0,
         }
     }
 }
 
-/// Subset of AppConfig synchronized across mutually trusted BigScreen peers.
+/// Subset of AppConfig synchronized across mutually trusted BigScreen peers over mTLS.
 /// Hardware/machine-specific fields (display_settings, tools, custom_games,
 /// launch_mode, host_enabled, auto_sync_config) remain strictly local.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SharedConfig {
+    pub media_servers: Vec<MediaServer>,
+    pub network_shares: Vec<NetworkShare>,
+    pub tmdb_api_key: Option<String>,
     pub ui_sounds: bool,
     pub theme: String,
     pub home_layout: String,
@@ -122,6 +125,9 @@ pub struct SharedConfig {
 impl Default for SharedConfig {
     fn default() -> Self {
         Self {
+            media_servers: Vec::new(),
+            network_shares: Vec::new(),
+            tmdb_api_key: None,
             ui_sounds: true,
             theme: "default".to_string(),
             home_layout: "ps5".to_string(),
@@ -170,7 +176,7 @@ impl Default for AppConfig {
             streaming_quality: StreamingQuality::default(),
             launch_mode: "tv".to_string(),
             host_enabled: false,
-            auto_sync_config: false,
+            auto_sync_config: true,
             shared_config_rev: 0,
             shared_config_updated_at: 0,
         }
@@ -187,6 +193,9 @@ fn now_unix_ms() -> i64 {
 impl AppConfig {
     pub fn shared_profile(&self) -> SharedConfig {
         SharedConfig {
+            media_servers: self.media_servers.clone(),
+            network_shares: self.network_shares.clone(),
+            tmdb_api_key: self.tmdb_api_key.clone(),
             ui_sounds: self.ui_sounds,
             theme: self.theme.clone(),
             home_layout: self.home_layout.clone(),
@@ -205,6 +214,9 @@ impl AppConfig {
 
     pub fn apply_shared_profile(&mut self, shared: &SharedConfig, rev: u64, updated_at: i64) -> bool {
         let changed = self.shared_profile() != *shared;
+        self.media_servers = shared.media_servers.clone();
+        self.network_shares = shared.network_shares.clone();
+        self.tmdb_api_key = shared.tmdb_api_key.clone();
         self.ui_sounds = shared.ui_sounds;
         self.theme = shared.theme.clone();
         self.home_layout = shared.home_layout.clone();
@@ -375,32 +387,35 @@ mod tests {
     }
 
     #[test]
-    fn applying_shared_profile_preserves_local_only_settings() {
+    fn applying_shared_profile_syncs_media_and_preserves_local_only_settings() {
         let mut local = AppConfig::default();
         local.launch_mode = "tray".into();
         local.host_enabled = true;
         local.display_settings.tv_monitor_name = Some("DISPLAY2".into());
         local.tools.moonlight_path = Some("C:\\Moonlight.exe".into());
 
-        let mut remote_shared: SharedConfig = serde_json::from_value(serde_json::json!({
-            "tmdb_api_key": "ignored", "network_shares": [], "media_servers": [], "tools": {}
-        })).unwrap();
-        local.tmdb_api_key = Some("secret-key".into());
+        let mut remote_shared = SharedConfig::default();
+        remote_shared.tmdb_api_key = Some("shared-tmdb-key".into());
+        remote_shared.network_shares.push(NetworkShare {
+            id: "share".into(),
+            kind: NetworkShareKind::Smb,
+            name: "NAS Media".into(),
+            path: "\\\\192.168.1.2\\movies".into(),
+            username: Some("media".into()),
+            password: Some("secret".into()),
+        });
         remote_shared.home_layout = "shelves".into();
         remote_shared.streaming_quality.fps = 120;
 
-        local.network_shares.push(NetworkShare {
-            id: "share".into(), kind: NetworkShareKind::Smb, name: "Media".into(),
-            path: "local-path".into(), username: None, password: Some("local-only".into()),
-        });
         let fields = serde_json::to_value(local.shared_profile()).unwrap();
-        for key in ["media_servers", "network_shares", "tmdb_api_key", "tools", "custom_games"] {
+        for key in ["tools", "custom_games", "display_settings", "launch_mode", "host_enabled"] {
             assert!(fields.get(key).is_none());
         }
         let changed = local.apply_shared_profile(&remote_shared, 5, 1_700_000_000_000);
         assert!(changed);
-        assert_eq!(local.tmdb_api_key.as_deref(), Some("secret-key"));
-        assert_eq!(local.network_shares[0].password.as_deref(), Some("local-only"));
+        assert_eq!(local.tmdb_api_key.as_deref(), Some("shared-tmdb-key"));
+        assert_eq!(local.network_shares.len(), 1);
+        assert_eq!(local.network_shares[0].path, "\\\\192.168.1.2\\movies");
         assert_eq!(local.home_layout, "shelves");
         assert_eq!(local.streaming_quality.fps, 120);
         assert_eq!(local.shared_config_rev, 5);
