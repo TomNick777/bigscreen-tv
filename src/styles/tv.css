@@ -82,6 +82,21 @@ textarea {
   padding: 22px var(--page-gutter) 12px;
 }
 
+.tv-topbar-primary {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  min-width: 0;
+}
+
+.tv-brand-logo {
+  width: 48px;
+  height: 48px;
+  flex: 0 0 auto;
+  object-fit: contain;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.38));
+}
+
 .tv-nav-pills {
   display: flex;
   align-items: center;

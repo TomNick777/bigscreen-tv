@@ -316,22 +316,25 @@ export const App: React.FC = () => {
       <div className="tv-backdrop-vignette" />
 
       <header className="tv-topbar">
-        <nav className="tv-nav-pills" aria-label="主导航">
-          {TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              className={`tv-nav-pill ${activeTab === tab.id ? "active" : ""}`}
-              aria-current={activeTab === tab.id ? "page" : undefined}
-              onClick={() => {
-                tvSound.nav(config.ui_sounds);
-                switchTab(tab.id);
-              }}
-            >
-              <span>{tab.label}</span>
-            </button>
-          ))}
-        </nav>
+        <div className="tv-topbar-primary">
+          <img className="tv-brand-logo" src="/bigscreen-tv-cinema.svg" alt="BigScreen TV" />
+          <nav className="tv-nav-pills" aria-label="主导航">
+            {TABS.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className={`tv-nav-pill ${activeTab === tab.id ? "active" : ""}`}
+                aria-current={activeTab === tab.id ? "page" : undefined}
+                onClick={() => {
+                  tvSound.nav(config.ui_sounds);
+                  switchTab(tab.id);
+                }}
+              >
+                <span>{tab.label}</span>
+              </button>
+            ))}
+          </nav>
+        </div>
 
         <div className="tv-status-cluster">
           <span className="tv-status-badge">

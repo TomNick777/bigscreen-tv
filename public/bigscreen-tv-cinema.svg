@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+ <title>BigScreen TV – Cinema</title>
+ <defs>
+  <linearGradient id="tile" x1="64" y1="48" x2="426" y2="472" gradientUnits="userSpaceOnUse">
+   <stop stop-color="#312641"/><stop offset="1" stop-color="#17151f"/>
+  </linearGradient>
+  <linearGradient id="rim" x1="60" y1="44" x2="444" y2="477" gradientUnits="userSpaceOnUse">
+   <stop stop-color="#695473"/><stop offset="1" stop-color="#2b2338"/>
+  </linearGradient>
+  <linearGradient id="lit" x1="113" y1="330" x2="395" y2="135" gradientUnits="userSpaceOnUse">
+   <stop stop-color="#ff7967"/><stop offset=".55" stop-color="#ffad81"/><stop offset="1" stop-color="#ffdead"/>
+  </linearGradient>
+  <clipPath id="panel"><path d="M92 138Q92 119 112 116Q256 94 400 116Q420 119 420 138V306Q420 326 400 328Q256 352 112 328Q92 325 92 306Z"/></clipPath>
+ </defs>
+ <rect x="18" y="18" width="476" height="476" rx="118" fill="url(#tile)" stroke="url(#rim)" stroke-width="4"/>
+ <path d="M92 138Q92 119 112 116Q256 94 400 116Q420 119 420 138V306Q420 326 400 328Q256 352 112 328Q92 325 92 306Z" fill="url(#lit)"/>
+ <path clip-path="url(#panel)" d="M90 298C152 294 215 263 269 214C322 166 368 156 422 156V348H90Z" fill="#ef775f" opacity=".54"/>
+ <path clip-path="url(#panel)" d="M90 328C165 337 233 314 294 264C337 228 371 212 423 207V350H90Z" fill="#723a56" opacity=".64"/>
+ <path d="M202 388H310" stroke="#f9b28e" stroke-width="21" stroke-linecap="round"/>
+</svg>
