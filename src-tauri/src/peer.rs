@@ -203,6 +203,7 @@ struct PeerInner {
     discovered: Mutex<BTreeMap<String, DiscoveredPeer>>,
     fullname_to_node: Mutex<HashMap<String, String>>,
     inbound_trust: Mutex<HashMap<String, InboundTrustEntry>>,
+    revoked_peers: Mutex<std::collections::HashSet<String>>,
     last_auto_sync: Mutex<HashMap<String, i64>>,
     control_port: Mutex<u16>,
     lan_ip: Mutex<Option<Ipv4Addr>>,
@@ -323,6 +324,7 @@ impl PeerState {
                 discovered: Mutex::new(BTreeMap::new()),
                 fullname_to_node: Mutex::new(HashMap::new()),
                 inbound_trust: Mutex::new(HashMap::new()),
+                revoked_peers: Mutex::new(std::collections::HashSet::new()),
                 last_auto_sync: Mutex::new(HashMap::new()),
                 control_port: Mutex::new(0),
                 lan_ip: Mutex::new(lan_ip),
@@ -351,14 +353,18 @@ impl PeerState {
     pub fn list_views(&self) -> Vec<PeerView> {
         let store = self.inner.store.lock().unwrap();
         let discovered = self.inner.discovered.lock().unwrap();
+        let revoked = self.inner.revoked_peers.lock().unwrap();
         let mut by_id: BTreeMap<String, PeerView> = BTreeMap::new();
 
         for peer in &store.trusted_peers {
             let live = discovered.get(&peer.node_id);
             let host_enabled = live.map(|d| d.host_enabled).unwrap_or(false);
             let pinned_trust = !peer.cert_fingerprint.trim().is_empty();
-            let (stream_authorized, stream_block_reason) =
-                stream_access(pinned_trust, live.is_some(), host_enabled);
+            let (stream_authorized, stream_block_reason) = if revoked.contains(&peer.node_id) {
+                (false, "对方已拒绝互信访问".to_string())
+            } else {
+                stream_access(pinned_trust, live.is_some(), host_enabled)
+            };
             by_id.insert(
                 peer.node_id.clone(),
                 PeerView {
@@ -1608,6 +1614,7 @@ pub(crate) async fn request_peer_trust_with_state(
                             store.trusted_peers.push(trusted_peer.clone());
                             store.clone()
                         };
+                        inner.revoked_peers.lock().unwrap().remove(&node_id);
                         let _ = save_store(&inner.store_path, &snapshot);
                         let _ = poll_app.emit(
                             "peer:trust-result",
@@ -1712,7 +1719,7 @@ pub(crate) fn respond_peer_trust_with_state(
                 .trusted_peers
                 .retain(|p| p.node_id != req.from_node_id);
             store.trusted_peers.push(TrustedPeer {
-                node_id: req.from_node_id,
+                node_id: req.from_node_id.clone(),
                 device_name: req.from_device_name,
                 last_ip: req.from_ip,
                 last_port: req.from_port,
@@ -1725,6 +1732,12 @@ pub(crate) fn respond_peer_trust_with_state(
             });
             store.clone()
         };
+        peer_state
+            .inner
+            .revoked_peers
+            .lock()
+            .unwrap()
+            .remove(&req.from_node_id);
         save_store(&peer_state.inner.store_path, &snapshot)?;
     }
 
@@ -1753,6 +1766,7 @@ pub fn remove_trusted_peer(
         store.trusted_peers.retain(|p| p.node_id != node_id);
         store.clone()
     };
+    peer_state.inner.revoked_peers.lock().unwrap().remove(&node_id);
     save_store(&peer_state.inner.store_path, &snapshot)?;
     let _ = app.emit("peer:updated", ());
     Ok(())
@@ -1819,6 +1833,7 @@ fn generate_four_digit_pin() -> String {
 }
 
 async fn ensure_peer_ready_and_paired(
+    app: &AppHandle,
     inner: &PeerInner,
     node_id: &str,
     moonlight: &str,
@@ -1833,13 +1848,22 @@ async fn ensure_peer_ready_and_paired(
     let ping = pinned_client.get(format!("{base}/ping"))
         .bearer_auth(&peer.outbound_token).send().await.map_err(|e| e.to_string())?;
     if ping.status() == StatusCode::UNAUTHORIZED || ping.status() == StatusCode::FORBIDDEN {
+        inner.revoked_peers.lock().unwrap().insert(node_id.to_string());
+        let _ = app.emit("peer:updated", ());
         return Err("对方已拒绝互信访问".into());
     }
     ping.error_for_status().map_err(|e| e.to_string())?;
+    inner.revoked_peers.lock().unwrap().remove(node_id);
     let info = pinned_client.get(format!("{base}/info")).send().await
         .and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?
         .json::<LocalPeerInfo>().await.map_err(|e| e.to_string())?;
     if !info.host_enabled {
+        if let Ok(mut discovered) = inner.discovered.lock() {
+            if let Some(entry) = discovered.get_mut(node_id) {
+                entry.host_enabled = false;
+            }
+        }
+        let _ = app.emit("peer:updated", ());
         return Err("对方尚未开启“允许被串流”".into());
     }
     match streaming::list_apps(moonlight, &ip).await {
@@ -1973,7 +1997,7 @@ async fn ensure_peer_ready_and_paired(
                 let _ = child.wait().await;
                 let detail = other.ok().and_then(Result::err)
                     .unwrap_or_else(|| "等待 Moonlight 保存配对超时".into());
-                return Err(format!("未能确认与 {} 的串流配对：{detail}", peer.device_name));
+                return Err(format!("未能确认与 {} 的串流配对：{detail}{}", peer.device_name, format_stderr(&stderr_tail)));
             }
         }
     }
@@ -1991,7 +2015,7 @@ pub(crate) async fn fetch_peer_stream_apps_for_app(
         .0
         .try_lock()
         .map_err(|_| "请先结束当前串流或配对".to_string())?;
-    let (_, apps) = ensure_peer_ready_and_paired(&peer_state.inner, node_id, &moonlight).await?;
+    let (_, apps) = ensure_peer_ready_and_paired(app, &peer_state.inner, node_id, &moonlight).await?;
     Ok(apps)
 }
 
@@ -2019,7 +2043,7 @@ pub(crate) async fn connect_peer_stream_for_app(
             .0
             .try_lock()
             .map_err(|_| "已有串流或配对正在运行，请先结束当前会话".to_string())?;
-        let (ip, _) = ensure_peer_ready_and_paired(&peer_state.inner, node_id, &moonlight).await?;
+        let (ip, _) = ensure_peer_ready_and_paired(app, &peer_state.inner, node_id, &moonlight).await?;
         ip
     };
 
@@ -2220,6 +2244,7 @@ mod tests {
             discovered: Mutex::new(BTreeMap::new()),
             fullname_to_node: Mutex::new(HashMap::new()),
             inbound_trust: Mutex::new(HashMap::new()),
+            revoked_peers: Mutex::new(std::collections::HashSet::new()),
             mdns: Mutex::new(None),
             control_port: Mutex::new(0),
             lan_ip: Mutex::new(None),
@@ -2320,6 +2345,7 @@ mod tests {
             discovered: Mutex::new(BTreeMap::new()),
             fullname_to_node: Mutex::new(HashMap::new()),
             inbound_trust: Mutex::new(HashMap::new()),
+            revoked_peers: Mutex::new(std::collections::HashSet::new()),
             mdns: Mutex::new(None),
             control_port: Mutex::new(0),
             lan_ip: Mutex::new(None),
@@ -2327,5 +2353,62 @@ mod tests {
             last_auto_sync: Mutex::new(HashMap::new()),
         };
         assert!(resolve_trusted_peer_endpoint(&inner, "unknown-node").is_err());
+    }
+
+    #[test]
+    fn revoked_peer_blocks_stream_authorized_in_list_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = PeerIdentity::load_or_create(&dir.path().join("id.json"), "node-a").unwrap();
+        let mut discovered_map = BTreeMap::new();
+        discovered_map.insert(
+            "node-b".to_string(),
+            DiscoveredPeer {
+                node_id: "node-b".into(),
+                device_name: "Node B".into(),
+                ip: "192.168.1.20".into(),
+                port: 47890,
+                mac: None,
+                host_enabled: true,
+                version: "0.1.9".into(),
+                shared_rev: 1,
+                shared_updated_at: 1,
+                last_seen: 1,
+            },
+        );
+        let state = PeerState {
+            inner: Arc::new(PeerInner {
+                store_path: dir.path().join("store.json"),
+                identity: id,
+                store: Mutex::new(PeerStore {
+                    node_id: "node-a".into(),
+                    device_name: "Node A".into(),
+                    trusted_peers: vec![TrustedPeer {
+                        node_id: "node-b".into(),
+                        device_name: "Node B".into(),
+                        last_ip: "192.168.1.20".into(),
+                        last_port: 47890,
+                        mac: None,
+                        cert_fingerprint: "fp-b".into(),
+                        outbound_token: "tok-out".into(),
+                        inbound_token: "tok-in".into(),
+                        trusted_at: 1,
+                        last_synced_at: None,
+                    }],
+                }),
+                discovered: Mutex::new(discovered_map),
+                fullname_to_node: Mutex::new(HashMap::new()),
+                inbound_trust: Mutex::new(HashMap::new()),
+                revoked_peers: Mutex::new(std::collections::HashSet::from(["node-b".to_string()])),
+                last_auto_sync: Mutex::new(HashMap::new()),
+                control_port: Mutex::new(0),
+                lan_ip: Mutex::new(None),
+                mac_address: Mutex::new(None),
+                mdns: Mutex::new(None),
+            }),
+        };
+        let views = state.list_views();
+        assert_eq!(views.len(), 1);
+        assert!(!views[0].stream_authorized);
+        assert_eq!(views[0].stream_block_reason, "对方已拒绝互信访问");
     }
 }

@@ -379,6 +379,22 @@ async fn handle_stream_stop(
     Json(serde_json::json!({ "stopped": true, "pid": pid })).into_response()
 }
 
+async fn handle_shutdown(
+    AxumState(state): AxumState<ControlState>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let app = state.app.clone();
+    tauri::async_runtime::spawn(async move {
+        app.state::<HostEngineState>().stop().await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        crate::windows_sys::exit_to_desktop(app);
+    });
+    Json(serde_json::json!({ "shutting_down": true })).into_response()
+}
+
 pub fn start_streaming_control_server(app: AppHandle) {
     let Some(dir) = directory() else {
         return;
@@ -431,6 +447,7 @@ pub fn start_streaming_control_server(app: AppHandle) {
             .route("/control/v1/stream/apps", post(handle_stream_apps))
             .route("/control/v1/stream/start", post(handle_stream_start))
             .route("/control/v1/stream/stop", post(handle_stream_stop))
+            .route("/control/v1/shutdown", post(handle_shutdown))
             .with_state(control_state);
 
         let _ = axum::serve(listener, router).await;

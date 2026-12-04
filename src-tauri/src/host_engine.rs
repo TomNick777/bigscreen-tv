@@ -273,7 +273,7 @@ impl HostEngineState {
             #[cfg(windows)]
             init_cmd.creation_flags(CREATE_NO_WINDOW);
             init_cmd.kill_on_drop(true);
-            let status = tokio::time::timeout(Duration::from_secs(10), init_cmd.status())
+            let status = tokio::time::timeout(Duration::from_secs(30), init_cmd.status())
                 .await.map_err(|_| "初始化主机凭据超时".to_string())?
                 .map_err(|e| format!("无法初始化主机凭据：{e}"))?;
             if !status.success() || !state_path.is_file() {

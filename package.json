@@ -6,6 +6,7 @@
   "scripts": {
     "acceptance:desktop": "pwsh -NoProfile -File scripts/acceptance-desktop.ps1",
     "acceptance:streaming": "pwsh -NoProfile -File scripts/acceptance-streaming-loopback.ps1",
+    "acceptance:streaming:lan": "pwsh -NoProfile -File scripts/acceptance-streaming-lan.ps1",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "prepare:player": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-player.ps1",

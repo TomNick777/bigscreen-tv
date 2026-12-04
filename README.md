@@ -207,3 +207,12 @@ pwsh -NoProfile -File scripts/test-acceptance-desktop.ps1 -Exe .\src-tauri\targe
 pnpm acceptance:streaming
 pwsh -NoProfile -File scripts/acceptance-streaming-loopback.ps1 -Exe .\src-tauri\target\release\bigscreen-tv.exe -ArtifactsDir .\tmp-streaming-artifacts
 ```
+
+### 跨机局域网真机串流验收（本机 + Ramas）
+
+当远端主机（默认 `~/.ssh/config` 中的 `ramas`）已开机、登录并解锁桌面且 SSH 免密可达时，可一键由本机发起跨局域网真机 GPU 编码串流验收（加 `-Deploy` 可自动同步安装本机最新 NSIS 安装包）：
+
+```powershell
+pnpm acceptance:streaming:lan
+pwsh -NoProfile -File scripts/acceptance-streaming-lan.ps1 -Deploy -ArtifactsDir .\tmp-lan-artifacts
+```
