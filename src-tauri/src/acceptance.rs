@@ -351,7 +351,7 @@ async fn handle_stream_start(
     let app = state.app.clone();
     let last_err = state.last_stream_error.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = connect_peer_stream_for_app(&app, &payload.node_id, payload.app_name).await
+        if let Err(e) = connect_peer_stream_for_app(&app, &payload.node_id, payload.app_name, None).await
         {
             if let Ok(mut guard) = last_err.lock() {
                 *guard = Some(e);
@@ -407,8 +407,13 @@ pub fn start_streaming_control_server(app: AppHandle) {
     let events_sink = stream_events.clone();
     app.listen("stream:status", move |event| {
         if let Ok(parsed) = serde_json::from_str::<StreamStatusEvent>(event.payload()) {
-            if let Ok(mut list) = events_sink.lock() {
-                list.push(parsed);
+            if matches!(
+                parsed.stage.as_str(),
+                "launching" | "waiting_video" | "window_ready" | "exited" | "failed"
+            ) {
+                if let Ok(mut list) = events_sink.lock() {
+                    list.push(parsed);
+                }
             }
         }
     });

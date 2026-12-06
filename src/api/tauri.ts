@@ -3,6 +3,7 @@ import type {
   ActiveAppInfo,
   AppConfig,
   AudioDeviceInfo,
+  CustomGame,
   DisplayInfo,
   FileEpisodeDetails,
   GameEntry,
@@ -43,6 +44,7 @@ const defaultConfig: AppConfig = {
     apollo_path: null,
   },
   custom_games: [],
+  favorite_games: [],
   streaming_hosts: [],
   media_servers: [],
   network_shares: [],
@@ -69,16 +71,29 @@ async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>, fallba
 
 export type BiliFeed = "popular" | "recommended" | "following";
 export interface BiliVideo { bvid: string; title: string; pic: string; owner: { name: string }; duration: number; publishedAt: number }
+export interface BiliFeedResult { videos: BiliVideo[]; needsLogin: boolean; offset: string | null }
 
+const CACHE_TTL_MS = 60_000;
 const smbLibraries = new Map<string, { request: Promise<MediaItem[]>; expires: number }>();
+const mediaServerLibraries = new Map<string, { request: Promise<MediaItem[]>; expires: number }>();
+let biliFollowingCache: { request: Promise<BiliFeedResult>; expires: number } | null = null;
+
+export function clearBiliFeedCache() {
+  biliFollowingCache = null;
+}
 
 export function clearMediaLibraryCache() {
   smbLibraries.clear();
+  mediaServerLibraries.clear();
+  clearBiliFeedCache();
 }
 
 function mediaAssetUrl(path: string | null | undefined) {
   if (!path) return null;
-  return /^https?:\/\//i.test(path) ? path : convertFileSrc(path);
+  const trimmed = path.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|data:|asset:|blob:)/i.test(trimmed)) return trimmed;
+  return isTauriEnv() ? convertFileSrc(trimmed) : trimmed;
 }
 
 function fileMediaTarget(sourceId: string, item: MediaItem, series: boolean) {
@@ -105,9 +120,49 @@ function fetchSmbMedia(shareId: string, refresh = false) {
   );
   const entry = { request, expires: Infinity };
   smbLibraries.set(shareId, entry);
-  request.then(() => { entry.expires = Date.now() + 60_000; }, () => {
+  request.then(() => { entry.expires = Date.now() + CACHE_TTL_MS; }, () => {
     if (smbLibraries.get(shareId) === entry) smbLibraries.delete(shareId);
   });
+  return request;
+}
+
+function fetchMediaItemsCached(serverId: string, catalog = false) {
+  const cacheKey = `${serverId}:${catalog ? 1 : 0}`;
+  const cached = mediaServerLibraries.get(cacheKey);
+  if (cached && cached.expires > Date.now()) return cached.request;
+  const request = safeInvoke<MediaItem[]>("fetch_media_items", { serverId, catalog }, []);
+  const entry = { request, expires: Infinity };
+  mediaServerLibraries.set(cacheKey, entry);
+  request.then(() => { entry.expires = Date.now() + CACHE_TTL_MS; }, () => {
+    if (mediaServerLibraries.get(cacheKey) === entry) mediaServerLibraries.delete(cacheKey);
+  });
+  return request;
+}
+
+function fetchBiliFeed(feed: BiliFeed, page: number, offset: string): Promise<BiliFeedResult> {
+  const isCacheableFollowing = feed === "following" && page === 1 && !offset;
+  if (isCacheableFollowing && biliFollowingCache && biliFollowingCache.expires > Date.now()) {
+    return biliFollowingCache.request;
+  }
+  const request = safeInvoke<BiliFeedResult>(
+    "bilibili_feed",
+    { feed, page, offset },
+    { videos: [], needsLogin: false, offset: null }
+  );
+  if (isCacheableFollowing) {
+    const entry = { request, expires: Infinity };
+    biliFollowingCache = entry;
+    request.then(
+      (res) => {
+        if (biliFollowingCache === entry) {
+          entry.expires = res.needsLogin ? 0 : Date.now() + CACHE_TTL_MS;
+        }
+      },
+      () => {
+        if (biliFollowingCache === entry) biliFollowingCache = null;
+      }
+    );
+  }
   return request;
 }
 
@@ -118,8 +173,8 @@ export const api = {
     clearMediaLibraryCache();
     return saved;
   },
-  startMobileSettings: () => safeInvoke<{ url: string; expiresAt: number }>("start_mobile_settings"),
-  stopMobileSettings: (url: string) => safeInvoke<void>("stop_mobile_settings", { token: new URL(url).hash.slice(1) }),
+  startMobileRemote: () => safeInvoke<{ url: string; expiresAt: number }>("start_mobile_remote"),
+  stopMobileRemote: (url: string) => safeInvoke<void>("stop_mobile_remote", { token: new URL(url).hash.slice(1) }),
 
   getDisplays: () => safeInvoke<DisplayInfo[]>("get_displays", undefined, []),
   getAudioDevices: () => safeInvoke<AudioDeviceInfo[]>("get_audio_devices", undefined, []),
@@ -144,20 +199,55 @@ export const api = {
   commitVirtualKeyboardText: (text: string, pressEnter: boolean) =>
     safeInvoke<void>("commit_virtual_keyboard_text", { text, pressEnter }),
 
-  biliFeed: (feed: BiliFeed, page: number, offset: string) => safeInvoke<{ videos: BiliVideo[]; needsLogin: boolean; offset: string | null }>("bilibili_feed", { feed, page, offset }),
-  openBilibiliLogin: () => safeInvoke<void>("open_bilibili_login"),
+  biliFeed: fetchBiliFeed,
+  biliSearch: (query: string, page = 1) =>
+    safeInvoke<BiliFeedResult>(
+      "bili_search",
+      { query, page },
+      { videos: [], needsLogin: false, offset: null }
+    ),
+  openBilibiliLogin: () => {
+    clearBiliFeedCache();
+    return safeInvoke<void>("open_bilibili_login");
+  },
   openBilibili: (bvid: string) => safeInvoke<void>("open_bilibili", { bvid }),
   closeWebViewer: () => safeInvoke<void>("close_web_viewer"),
 
-  scanSteamGames: () => safeInvoke<GameEntry[]>("scan_steam_games", undefined, []),
-  addCustomGame: (name: string, exePath: string, args?: string, coverUrl?: string) =>
-    safeInvoke("add_custom_game", {
+  scanSteamGames: async () => {
+    const games = await safeInvoke<GameEntry[]>("scan_steam_games", undefined, []);
+    return games.map((game) => ({
+      ...game,
+      cover_url: mediaAssetUrl(game.cover_url),
+    }));
+  },
+  addCustomGame: async (name: string, exePath: string, args?: string, coverUrl?: string) => {
+    const game = await safeInvoke<CustomGame>("add_custom_game", {
       name,
       exePath,
       args: args || null,
       coverUrl: coverUrl || null,
-    }),
+    });
+    return { ...game, cover_url: mediaAssetUrl(game.cover_url) };
+  },
+  updateCustomGame: async (
+    id: string,
+    name: string,
+    exePath: string,
+    args?: string | null,
+    coverUrl?: string | null
+  ) => {
+    const game = await safeInvoke<CustomGame>("update_custom_game", {
+      id,
+      name,
+      exePath,
+      args: args || null,
+      coverUrl: coverUrl || null,
+    });
+    return { ...game, cover_url: mediaAssetUrl(game.cover_url) };
+  },
   removeCustomGame: (id: string) => safeInvoke<void>("remove_custom_game", { id }),
+  toggleFavoriteGame: (gameId: string) =>
+    safeInvoke<string[]>("toggle_favorite_game", { gameId }, []),
   launchGame: (name: string, source: string, launchTarget: string, args?: string | null) =>
     safeInvoke<void>("launch_game", {
       name,
@@ -176,14 +266,15 @@ export const api = {
   pairMoonlightHost: (host: string, pin: string) =>
     safeInvoke<void>("pair_moonlight_host", { host, pin }),
   openMoonlightPairing: (host: string) => safeInvoke<string[]>("open_moonlight_pairing", { host }, []),
-  launchMoonlightStream: (host: string, appName?: string) =>
+  launchMoonlightStream: (host: string, appName: string, attemptId: number) =>
     safeInvoke<boolean>("launch_moonlight_stream", {
       host,
       appName: appName || null,
+      attemptId,
     }),
+  cancelStreamAttempt: () => safeInvoke<void>("cancel_stream_attempt"),
 
-  fetchMediaItems: (serverId: string, catalog = false) =>
-    safeInvoke<MediaItem[]>("fetch_media_items", { serverId, catalog }, []),
+  fetchMediaItems: fetchMediaItemsCached,
   fetchMediaDetails: (serverId: string, itemId: string, series: boolean) =>
     safeInvoke<{ info: MediaMetadata; episodes: MediaItem[] | null; item: MediaItem | null }>("fetch_media_details", { serverId, itemId, series }),
   fetchMediaSegments: (serverId: string, itemId: string) =>
@@ -239,6 +330,8 @@ export const api = {
     safeInvoke<void>("media_player_select_track", { kind, trackId, defaultForAll }),
   mediaPlayerControl: (action: MediaPlayerAction, value?: number) =>
     safeInvoke<string | null>("media_player_control", { action, value: value ?? null }),
+  mediaPlayerSetRate: (rate: number) =>
+    safeInvoke<number>("media_player_set_rate", { rate }, rate),
   mediaPlayerClose: () => safeInvoke<void>("media_player_close"),
 
   detectTools: () => safeInvoke<ToolStatus[]>("detect_tools", undefined, []),
@@ -268,10 +361,11 @@ export const api = {
     safeInvoke<PeerSyncResult>("sync_peer_config", { nodeId }),
   fetchPeerStreamApps: (nodeId: string) =>
     safeInvoke<string[]>("fetch_peer_stream_apps", { nodeId }, []),
-  connectPeerStream: (nodeId: string, appName?: string) =>
+  connectPeerStream: (nodeId: string, appName: string, attemptId: number) =>
     safeInvoke<boolean>("connect_peer_stream", {
       nodeId,
       appName: appName || null,
+      attemptId,
     }),
   getHostEngineStatus: () =>
     safeInvoke<HostEngineStatus | null>("get_host_engine_status", undefined, null),

@@ -1,6 +1,17 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, PhysicalPosition};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
+
+static OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_overlay_visible() -> bool {
+    OVERLAY_VISIBLE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn sync_overlay_visible(visible: bool) {
+    OVERLAY_VISIBLE.store(visible, Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplayInfo {
@@ -24,6 +35,43 @@ pub struct AudioDeviceInfo {
 pub struct SystemBackupState {
     pub original_primary_display: Mutex<Option<String>>,
     pub original_audio_device_id: Mutex<Option<String>>,
+}
+
+impl SystemBackupState {
+    pub(crate) fn capture_if_empty(
+        &self,
+        primary_display: Option<String>,
+        default_audio: Option<String>,
+    ) {
+        if let Some(mon) = primary_display {
+            if let Ok(mut g) = self.original_primary_display.lock() {
+                if g.is_none() {
+                    *g = Some(mon);
+                }
+            }
+        }
+        if let Some(audio) = default_audio {
+            if let Ok(mut g) = self.original_audio_device_id.lock() {
+                if g.is_none() {
+                    *g = Some(audio);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_backup(&self) -> (Option<String>, Option<String>) {
+        let display = self
+            .original_primary_display
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let audio = self
+            .original_audio_device_id
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        (display, audio)
+    }
 }
 
 #[cfg(windows)]
@@ -294,11 +342,100 @@ mod win_impl {
     }
 
     pub fn shutdown_system() -> Result<(), String> {
-        unsafe {
-            ExitWindowsEx(EWX_POWEROFF, SHTDN_REASON_MAJOR_APPLICATION)
-                .map_err(|e| e.to_string())?;
+        enable_shutdown_privilege();
+        let exit_res = unsafe {
+            ExitWindowsEx(EWX_POWEROFF, SHTDN_REASON_MAJOR_APPLICATION).map_err(|e| e.to_string())
+        };
+        if exit_res.is_ok() {
+            return Ok(());
         }
-        Ok(())
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status = std::process::Command::new("shutdown")
+            .args(["/s", "/t", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("关机失败：{e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            exit_res
+        }
+    }
+
+    fn enable_shutdown_privilege() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+        const TOKEN_QUERY: u32 = 0x0008;
+        const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+
+        #[repr(C)]
+        struct LuidAndAttributes {
+            luid: LUID,
+            attributes: u32,
+        }
+
+        #[repr(C)]
+        struct TokenPrivileges {
+            privilege_count: u32,
+            privileges: [LuidAndAttributes; 1],
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn OpenProcessToken(
+                process_handle: HANDLE,
+                desired_access: u32,
+                token_handle: *mut HANDLE,
+            ) -> i32;
+            fn LookupPrivilegeValueW(
+                lp_system_name: PCWSTR,
+                lp_name: PCWSTR,
+                lp_luid: *mut LUID,
+            ) -> i32;
+            fn AdjustTokenPrivileges(
+                token_handle: HANDLE,
+                disable_all_privileges: i32,
+                new_state: *const TokenPrivileges,
+                buffer_length: u32,
+                previous_state: *mut TokenPrivileges,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            ) == 0
+            {
+                return;
+            }
+            let name: Vec<u16> = "SeShutdownPrivilege\0".encode_utf16().collect();
+            let mut luid = LUID::default();
+            if LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(name.as_ptr()), &mut luid) != 0 {
+                let tp = TokenPrivileges {
+                    privilege_count: 1,
+                    privileges: [LuidAndAttributes {
+                        luid,
+                        attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &tp,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+            let _ = CloseHandle(token);
+        }
     }
 }
 
@@ -352,24 +489,48 @@ pub fn move_window_to_monitor(
     .map_err(|err| err.to_string())
 }
 
-pub fn apply_tv_environment_on_startup(app: &AppHandle) {
-    if crate::acceptance::directory().is_some() { return; }
-    let cfg_state = app.state::<crate::config::ConfigState>();
+fn capture_desktop_backup_if_empty(app: &AppHandle) {
     let backup = app.state::<SystemBackupState>();
+    let needs_display = backup
+        .original_primary_display
+        .lock()
+        .map(|g| g.is_none())
+        .unwrap_or(false);
+    let needs_audio = backup
+        .original_audio_device_id
+        .lock()
+        .map(|g| g.is_none())
+        .unwrap_or(false);
+    if !needs_display && !needs_audio {
+        return;
+    }
+    let orig_display = if needs_display {
+        win_impl::list_displays()
+            .into_iter()
+            .find(|d| d.is_primary)
+            .map(|d| d.name)
+    } else {
+        None
+    };
+    let orig_audio = if needs_audio {
+        win_impl::list_audio_devices()
+            .into_iter()
+            .find(|a| a.is_default)
+            .map(|a| a.id)
+    } else {
+        None
+    };
+    backup.capture_if_empty(orig_display, orig_audio);
+}
+
+pub fn apply_tv_environment_on_startup(app: &AppHandle) {
+    if crate::acceptance::directory().is_some() {
+        return;
+    }
+    let cfg_state = app.state::<crate::config::ConfigState>();
     let cfg = cfg_state.0.lock().map(|g| g.clone()).unwrap_or_default();
 
-    let displays = win_impl::list_displays();
-    if let Some(orig) = displays.iter().find(|d| d.is_primary) {
-        if let Ok(mut g) = backup.original_primary_display.lock() {
-            *g = Some(orig.name.clone());
-        }
-    }
-    let audio_devs = win_impl::list_audio_devices();
-    if let Some(orig_audio) = audio_devs.iter().find(|a| a.is_default) {
-        if let Ok(mut g) = backup.original_audio_device_id.lock() {
-            *g = Some(orig_audio.id.clone());
-        }
-    }
+    capture_desktop_backup_if_empty(app);
 
     if cfg.display_settings.auto_switch_on_launch {
         if let Some(ref tv_mon) = cfg.display_settings.tv_monitor_name {
@@ -383,10 +544,35 @@ pub fn apply_tv_environment_on_startup(app: &AppHandle) {
     }
 }
 
-pub fn restore_environment_on_exit(app: &AppHandle) {
-    if crate::acceptance::directory().is_some() { return; }
-    let cfg_state = app.state::<crate::config::ConfigState>();
+fn restore_environment_now(app: &AppHandle) -> Result<(), String> {
+    if crate::acceptance::directory().is_some() {
+        return Ok(());
+    }
     let backup = app.state::<SystemBackupState>();
+    let (orig_mon, orig_audio) = backup.take_backup();
+    let mut errors = Vec::new();
+    if let Some(orig_mon) = orig_mon {
+        if let Err(err) = win_impl::set_primary_display(&orig_mon) {
+            errors.push(err);
+        }
+    }
+    if let Some(orig_audio) = orig_audio {
+        if let Err(err) = win_impl::set_default_audio_device(&orig_audio) {
+            errors.push(err);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+pub fn restore_environment_on_exit(app: &AppHandle) {
+    if crate::acceptance::directory().is_some() {
+        return;
+    }
+    let cfg_state = app.state::<crate::config::ConfigState>();
     let should_restore = cfg_state
         .0
         .lock()
@@ -396,17 +582,7 @@ pub fn restore_environment_on_exit(app: &AppHandle) {
     if !should_restore {
         return;
     }
-
-    if let Ok(g) = backup.original_primary_display.lock() {
-        if let Some(ref orig_mon) = *g {
-            let _ = win_impl::set_primary_display(orig_mon);
-        }
-    }
-    if let Ok(g) = backup.original_audio_device_id.lock() {
-        if let Some(ref orig_audio) = *g {
-            let _ = win_impl::set_default_audio_device(orig_audio);
-        }
-    };
+    let _ = restore_environment_now(app);
 }
 
 #[tauri::command]
@@ -425,6 +601,7 @@ pub fn switch_to_tv_environment(
     monitor_name: Option<String>,
     audio_device_id: Option<String>,
 ) -> Result<(), String> {
+    capture_desktop_backup_if_empty(&app);
     if let Some(ref mon) = monitor_name {
         win_impl::set_primary_display(mon)?;
         move_window_to_monitor(&app, "main", Some(mon))?;
@@ -438,8 +615,7 @@ pub fn switch_to_tv_environment(
 
 #[tauri::command]
 pub fn restore_desktop_environment(app: AppHandle) -> Result<(), String> {
-    restore_environment_on_exit(&app);
-    Ok(())
+    restore_environment_now(&app)
 }
 
 #[tauri::command]
@@ -477,9 +653,14 @@ pub fn show_main_window(app: &AppHandle) {
 
 #[tauri::command]
 pub fn hide_to_tray(app: AppHandle) {
+    OVERLAY_VISIBLE.store(false, Ordering::Relaxed);
+    let _ = app.emit_to("overlay", "overlay:visibility", false);
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.hide();
     }
+    crate::mobile_remote::stop_if_active(&app);
+    crate::media_player::close_for_tray(&app);
+    crate::web_viewer::close_if_open(&app);
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.hide();
     }
@@ -495,6 +676,8 @@ pub fn system_sleep(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn system_shutdown(app: AppHandle) -> Result<(), String> {
+    crate::host_engine::stop_managed_blocking(&app);
+    crate::media_player::remember_before_exit(&app);
     restore_environment_on_exit(&app);
     win_impl::shutdown_system()
 }
@@ -530,5 +713,32 @@ pub fn toggle_overlay(app: AppHandle, show: Option<bool>) -> Result<bool, String
             let _ = main.set_focus();
         }
     }
+    OVERLAY_VISIBLE.store(next_visible, Ordering::Relaxed);
+    let _ = app.emit_to("overlay", "overlay:visibility", next_visible);
     Ok(next_visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_state_captures_once_and_clears_after_restore() {
+        let backup = SystemBackupState::default();
+        backup.capture_if_empty(Some("DISPLAY1".into()), Some("audio-desktop".into()));
+        // Repeated show_main_window while already on TV must not overwrite desktop backup
+        backup.capture_if_empty(Some("DISPLAY2".into()), Some("audio-tv".into()));
+
+        assert_eq!(
+            backup.take_backup(),
+            (Some("DISPLAY1".into()), Some("audio-desktop".into()))
+        );
+        // After restore, slots are empty and ready to capture fresh state
+        assert_eq!(backup.take_backup(), (None, None));
+        backup.capture_if_empty(Some("DISPLAY3".into()), Some("audio-new".into()));
+        assert_eq!(
+            backup.take_backup(),
+            (Some("DISPLAY3".into()), Some("audio-new".into()))
+        );
+    }
 }

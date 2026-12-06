@@ -44,6 +44,7 @@ export function FeaturePage({
         </nav>
         {actions && <div className="feature-actions">{actions}</div>}
       </div>
+      {description && <p className="tv-page-desc">{description}</p>}
       <div className="feature-content">{children}</div>
     </section>
   );

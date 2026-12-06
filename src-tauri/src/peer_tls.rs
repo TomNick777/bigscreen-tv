@@ -40,6 +40,7 @@ struct StoredIdentity {
 pub struct PeerIdentity {
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
+    #[cfg(test)]
     fingerprint: String,
 }
 
@@ -54,10 +55,12 @@ impl PeerIdentity {
                         BASE64.decode(&stored.key_der_b64),
                     ) {
                         if !cert_der.is_empty() && !key_der.is_empty() {
+                            #[cfg(test)]
                             let fingerprint = cert_fingerprint_hex(&cert_der);
                             return Ok(Self {
                                 cert_der,
                                 key_der,
+                                #[cfg(test)]
                                 fingerprint,
                             });
                         }
@@ -93,14 +96,17 @@ impl PeerIdentity {
         }
         write_json_atomic(path, &stored).map_err(|e| format!("保存本机加密身份失败：{e}"))?;
 
+        #[cfg(test)]
         let fingerprint = cert_fingerprint_hex(&cert_der);
         Ok(Self {
             cert_der,
             key_der,
+            #[cfg(test)]
             fingerprint,
         })
     }
 
+    #[cfg(test)]
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }

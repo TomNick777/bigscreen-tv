@@ -1,7 +1,7 @@
-import { ArrowLeft, AudioLines, Check, FastForward, ListVideo, Pause, Play, Rewind, SkipForward, Subtitles } from "lucide-react";
+import { ArrowLeft, AudioLines, Check, FastForward, Gauge, ListVideo, Pause, Play, Rewind, SkipForward, Subtitles } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, MouseEvent } from "react";
 import { api, isTauriEnv } from "../api/tauri";
 import type {
   MediaItem, MediaPlayerAction, MediaPlayerOptions, MediaPlayerStatus, MediaSegment,
@@ -19,15 +19,18 @@ interface Props {
   onSwitch: (item: MediaItem) => void;
 }
 
-type PlayerInput = MediaTrackKind | "pause" | "close" | "up" | "down" | "episodes" | "skip" | "autoplay"
-  | "seek_back" | "seek_forward" | "seek_back_hold" | "seek_forward_hold" | "seek_commit" | "jump_back" | "jump_forward";
+type PlayerInput = MediaTrackKind | "pause" | "play_pause" | "close" | "up" | "down" | "episodes" | "skip" | "autoplay"
+  | "seek_back" | "seek_forward" | "seek_back_hold" | "seek_forward_hold" | "seek_commit" | "jump_back" | "jump_forward" | "speed";
 type Panel = MediaTrackKind | "episodes";
 type SeekDraft = { kind: "slider" | "hold"; seconds: number; repeats: number };
 
 const autoplayKey = "bigscreen.media.autoplay";
 const menuLabel: Record<Panel, string> = { audio: "音轨", subtitles: "字幕", episodes: "选集" };
+const playbackRates = [0.75, 1, 1.25, 1.5, 2] as const;
 const chapterEmpty: MediaPlayerOptions["chapters"] = [];
 const languageNames = new Intl.DisplayNames(["zh-CN"], { type: "language", fallback: "none" });
+const CHROME_IDLE_MS = 3500;
+const OSD_TIMEOUT_MS = 2500;
 
 function trackLanguage(track: MediaTrack) {
   if (!track.language) return;
@@ -58,6 +61,15 @@ function readAutoplay() {
   catch { return true; }
 }
 
+function statusEqual(a: MediaPlayerStatus | null, b: MediaPlayerStatus) {
+  if (!a) return false;
+  return a.phase === b.phase
+    && a.seekable === b.seekable
+    && a.duration === b.duration
+    && (a.playback_rate ?? 1) === (b.playback_rate ?? 1)
+    && Math.floor((a.seconds ?? -1) * 2) === Math.floor((b.seconds ?? -1) * 2);
+}
+
 export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }: Props) {
   const root = useRef<HTMLElement>(null);
   const surface = useRef<HTMLDivElement>(null);
@@ -66,14 +78,23 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
   const closing = useRef(false);
   const selectingTrack = useRef(false);
   const optionsVersion = useRef(0);
+  const optionsSettled = useRef(false);
+  const readySince = useRef<number | null>(null);
   const cancelAdvance = useRef(false);
   const seekDraft = useRef<SeekDraft>();
+  const pendingKeyTap = useRef<1 | -1 | null>(null);
+  const chromeTimer = useRef<number>();
+  const osdTimer = useRef<number>();
+  const lastMouseMove = useRef(0);
+
   const [status, setStatus] = useState<MediaPlayerStatus | null>(null);
   const [options, setOptions] = useState<MediaPlayerOptions | null>(null);
   const [remoteSegments, setRemoteSegments] = useState<MediaSegment[]>([]);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [osd, setOsd] = useState<string | null>(null);
   const [draft, setDraft] = useState<number | null>(null);
+  const [rate, setRate] = useState(1);
+  const [chromeVisible, setChromeVisible] = useState(true);
   const [episodeList, setEpisodeList] = useState<MediaItem[]>();
   const [episodeError, setEpisodeError] = useState(false);
   const [selectedSeason, setSelectedSeason] = useState(selection.item.season_number ?? null);
@@ -82,6 +103,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
   const [autoplay, setAutoplay] = useState(readAutoplay);
   const [cancelled, setCancelled] = useState(false);
   const [countdown, setCountdown] = useState<number | null>(null);
+
   const ended = status?.phase === "ended";
   const ready = status?.phase === "playing" || status?.phase === "paused";
   const isSeriesEpisode = isEpisode(selection.item);
@@ -106,6 +128,66 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     ? segments.find(segment => actual >= segment.start && actual < segment.end - 0.15) : undefined;
   const sourceKind = source?.kind;
   const sourcePath = source?.path;
+  const currentRate = status?.playback_rate ?? rate;
+
+  const canAutoHide = status?.phase === "playing" && !panel && draft === null && !skip && !error && !switching && !osd;
+  const chromeHidden = canAutoHide && !chromeVisible;
+
+  const revealChrome = useCallback(() => {
+    setChromeVisible(true);
+    window.clearTimeout(chromeTimer.current);
+    chromeTimer.current = window.setTimeout(() => setChromeVisible(false), CHROME_IDLE_MS);
+  }, []);
+
+  const showOsd = useCallback((message: string) => {
+    setOsd(message);
+    revealChrome();
+    window.clearTimeout(osdTimer.current);
+    osdTimer.current = window.setTimeout(() => setOsd(null), OSD_TIMEOUT_MS);
+  }, [revealChrome]);
+
+  useEffect(() => {
+    if (!canAutoHide) {
+      window.clearTimeout(chromeTimer.current);
+      setChromeVisible(true);
+      return;
+    }
+    window.clearTimeout(chromeTimer.current);
+    chromeTimer.current = window.setTimeout(() => setChromeVisible(false), CHROME_IDLE_MS);
+    return () => window.clearTimeout(chromeTimer.current);
+  }, [canAutoHide]);
+
+  useEffect(() => () => {
+    window.clearTimeout(chromeTimer.current);
+    window.clearTimeout(osdTimer.current);
+  }, []);
+
+  // Ensure native HWND resizes immediately after chrome collapses or expands.
+  useEffect(() => {
+    const viewport = surface.current;
+    if (!viewport) return;
+    const frame = requestAnimationFrame(() => {
+      void api.mediaPlayerResize(videoBounds(viewport)).catch(() => {});
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [chromeHidden]);
+
+  const blurButton = (event: MouseEvent<HTMLButtonElement>) => {
+    event.currentTarget.blur();
+    root.current?.focus({ preventScroll: true });
+  };
+
+  const refreshOptions = useCallback(() => {
+    const version = optionsVersion.current;
+    void api.mediaPlayerOptions().then(data => {
+      if (data && !selectingTrack.current && version === optionsVersion.current) {
+        setOptions(data);
+        if (data.audio.items.length > 0 && readySince.current !== null && performance.now() - readySince.current >= 5000) {
+          optionsSettled.current = true;
+        }
+      }
+    }).catch(() => {});
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -128,19 +210,32 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     let active = true;
     let timer: number | undefined;
     let lastOptions = -Infinity;
+    optionsSettled.current = false;
+    readySince.current = null;
     const resize = () => { void api.mediaPlayerResize(videoBounds(viewport)).catch(() => {}); };
     const observer = new ResizeObserver(resize);
     const poll = async () => {
       try {
         const result = await api.mediaPlayerStatus();
         if (!active) return;
-        if (result) setStatus(result);
-        if ((result?.phase === "playing" || result?.phase === "paused") && performance.now() - lastOptions >= 1100) {
-          lastOptions = performance.now();
-          const version = optionsVersion.current;
-          void api.mediaPlayerOptions().then(data => {
-            if (active && data && !selectingTrack.current && version === optionsVersion.current) setOptions(data);
-          }).catch(() => {});
+        if (result) {
+          setStatus(prev => (statusEqual(prev, result) ? prev : result));
+          if (result.playback_rate) setRate(result.playback_rate);
+          const isReady = result.phase === "playing" || result.phase === "paused";
+          if (isReady && readySince.current === null) {
+            readySince.current = performance.now();
+          }
+          if (isReady && !optionsSettled.current && performance.now() - lastOptions >= 1100) {
+            lastOptions = performance.now();
+            const version = optionsVersion.current;
+            void api.mediaPlayerOptions().then(data => {
+              if (!active || !data || selectingTrack.current || version !== optionsVersion.current) return;
+              setOptions(data);
+              if (data.audio.items.length > 0 && readySince.current !== null && performance.now() - readySince.current >= 5000) {
+                optionsSettled.current = true;
+              }
+            }).catch(() => {});
+          }
         }
       } catch (failure) {
         if (active) setError(String(failure));
@@ -174,7 +269,20 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
   };
 
   const control = (action: MediaPlayerAction, value?: number) => {
-    if (!closing.current) void api.mediaPlayerControl(action, value).catch(failure => setNotice(String(failure)));
+    if (!closing.current) void api.mediaPlayerControl(action, value).catch(failure => showOsd(String(failure)));
+  };
+
+  const cycleRate = async () => {
+    if (!ready || closing.current) return;
+    const currentIndex = playbackRates.findIndex(r => Math.abs(r - currentRate) < 0.05);
+    const nextRate = playbackRates[(currentIndex + 1) % playbackRates.length];
+    try {
+      const applied = await api.mediaPlayerSetRate(nextRate);
+      setRate(applied);
+      showOsd(`播放倍速 · ${applied}x`);
+    } catch (failure) {
+      showOsd(String(failure));
+    }
   };
 
   const switchEpisode = async (item: MediaItem, endedOnly: boolean) => {
@@ -193,7 +301,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     } catch (failure) {
       closing.current = false;
       setSwitching(false);
-      setNotice(String(failure));
+      showOsd(String(failure));
     }
   };
   const playNext = () => {
@@ -223,11 +331,14 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
   }, [ended, panel, closePanel]);
   useEffect(() => {
     if (!panel) return;
+    if (panel === "audio" || panel === "subtitles") {
+      refreshOptions();
+    }
     const list = panelElement.current;
     (list?.querySelector<HTMLButtonElement>("[data-player-row][aria-current=true]")
       ?? list?.querySelector<HTMLButtonElement>("[data-player-row]"))?.focus();
     list?.querySelector("[data-player-season][aria-pressed=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [panel, visibleSeason]);
+  }, [panel, visibleSeason, refreshOptions]);
 
   const toggleAutoplay = () => {
     const enabled = !autoplay;
@@ -235,6 +346,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     cancelAdvance.current = !enabled;
     if (enabled) setCancelled(false);
     setAutoplay(enabled);
+    showOsd(enabled ? "自动连播 · 开" : "自动连播 · 关");
   };
 
   const changeDraft = (kind: SeekDraft["kind"], seconds: number, repeats = 0) => {
@@ -252,7 +364,10 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     if (seekDraft.current?.kind !== kind) return;
     const { seconds } = seekDraft.current;
     clearDraft();
-    if (ready && status?.seekable) control("seek", seconds);
+    if (ready && status?.seekable) {
+      control("seek", seconds);
+      showOsd(`跳转至 ${timeLabel(seconds)}`);
+    }
   };
 
   const holdSeek = (direction: 1 | -1) => {
@@ -270,6 +385,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
       control("skip_credits", skip.end);
     } else {
       control("seek", skip.end);
+      showOsd(skip.kind === "intro" ? "已跳过片头" : "已跳过片尾");
     }
   };
 
@@ -280,10 +396,10 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     try {
       await api.mediaPlayerSelectTrack(kind, track.id, defaultForAll);
       setOptions(previous => previous && { ...previous, [kind]: { ...previous[kind], selected: track.id } });
-      setNotice(defaultForAll ? `已设为默认${menuLabel[kind]} · ${track.name}` : `${menuLabel[kind]} · ${track.name}`);
+      showOsd(defaultForAll ? `已设为默认${menuLabel[kind]} · ${track.name}` : `${menuLabel[kind]} · ${track.name}`);
       closePanel();
     } catch (failure) {
-      setNotice(String(failure));
+      showOsd(String(failure));
       closePanel();
     } finally {
       selectingTrack.current = false;
@@ -315,9 +431,25 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     else close();
   };
 
+  const adjustVolume = (delta: number) => {
+    void api.adjustMasterVolume(delta)
+      .then(() => api.getMasterVolume())
+      .then(vol => showOsd(`音量 ${Math.round(vol * 100)}%`))
+      .catch(() => {});
+  };
+
   const input = (action: PlayerInput) => {
     if (switching) return;
+    revealChrome();
     if (action === "close") { back(); return; }
+    if (action === "play_pause") {
+      if (ended) playNext();
+      else if (ready) {
+        control("pause");
+        showOsd(status?.phase === "paused" ? "继续播放" : "已暂停");
+      }
+      return;
+    }
     if (action === "audio" || action === "subtitles" || action === "episodes") {
       if (action === "episodes" ? !isSeriesEpisode || (!ready && !ended) : !ready) return;
       if (panel === action) closePanel();
@@ -340,21 +472,31 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     switch (action) {
       case "pause":
         if (ended) playNext();
-        else if (ready) control("pause");
+        else if (ready) {
+          control("pause");
+          showOsd(status?.phase === "paused" ? "继续播放" : "已暂停");
+        }
         break;
-      case "seek_back": if (ready && status?.seekable) control("seek_relative", -15); break;
-      case "seek_forward": if (ready && status?.seekable) control("seek_relative", 15); break;
+      case "seek_back":
+        if (ready && status?.seekable) { control("seek_relative", -15); showOsd("快退 15 秒"); }
+        break;
+      case "seek_forward":
+        if (ready && status?.seekable) { control("seek_relative", 15); showOsd("快进 15 秒"); }
+        break;
       case "seek_back_hold": holdSeek(-1); break;
       case "seek_forward_hold": holdSeek(1); break;
       case "seek_commit": commitSeek("hold"); break;
-      case "jump_back": if (ready && status?.seekable) control("seek_relative", -60); break;
-      case "jump_forward": if (ready && status?.seekable) control("seek_relative", 60); break;
+      case "jump_back":
+        if (ready && status?.seekable) { control("seek_relative", -60); showOsd("快退 1 分钟"); }
+        break;
+      case "jump_forward":
+        if (ready && status?.seekable) { control("seek_relative", 60); showOsd("快进 1 分钟"); }
+        break;
       case "skip": skipSection(); break;
       case "autoplay": toggleAutoplay(); break;
-      case "up":
-      case "down":
-        void api.adjustMasterVolume(action === "up" ? 0.05 : -0.05).catch(() => {});
-        break;
+      case "speed": void cycleRate(); break;
+      case "up": adjustVolume(0.05); break;
+      case "down": adjustVolume(-0.05); break;
     }
   };
 
@@ -381,15 +523,44 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
     const clickKey = event.key === " " || event.key === "Enter";
     const target = event.target as HTMLElement;
     if (panel && clickKey) return;
-    if (target instanceof HTMLInputElement || (target instanceof HTMLButtonElement && clickKey)) return;
+    if (target instanceof HTMLInputElement || (target instanceof HTMLButtonElement && clickKey && panel !== null)) return;
+
+    // Defer tap-seek on ArrowLeft/Right until keyUp if no repeat/hold occurred, preventing premature double-jump.
+    if (!panel && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      const dir: 1 | -1 = event.key === "ArrowRight" ? 1 : -1;
+      if (!event.repeat) {
+        pendingKeyTap.current = dir;
+        revealChrome();
+      } else {
+        pendingKeyTap.current = null;
+        input(dir > 0 ? "seek_forward_hold" : "seek_back_hold");
+      }
+      return;
+    }
+
     const action: PlayerInput | undefined = {
-      " ": "pause", enter: "pause", arrowleft: event.repeat ? "seek_back_hold" : "seek_back",
-      arrowright: event.repeat ? "seek_forward_hold" : "seek_forward", arrowup: "up", arrowdown: "down",
-      x: "subtitles", y: "audio", c: "episodes", s: "skip", l: "autoplay",
+      " ": "pause", enter: "pause",
+      arrowleft: event.repeat ? "seek_back_hold" : "seek_back",
+      arrowright: event.repeat ? "seek_forward_hold" : "seek_forward",
+      arrowup: "up", arrowdown: "down",
+      x: "subtitles", y: "audio", c: "episodes", s: "skip", l: "autoplay", r: "speed",
     }[event.key.toLowerCase()] as PlayerInput | undefined;
     if (action) {
       event.preventDefault();
       if (!event.repeat || action.endsWith("_hold") || action === "up" || action === "down") input(action);
+    }
+  };
+
+  const keyUp = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const tap = pendingKeyTap.current;
+      pendingKeyTap.current = null;
+      if (seekDraft.current?.kind === "hold") {
+        commitSeek("hold");
+      } else if (tap !== null && !panel) {
+        input(tap > 0 ? "seek_forward" : "seek_back");
+      }
     }
   };
 
@@ -398,26 +569,37 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
   const finishTime = remainingSec > 0
     ? new Date(Date.now() + remainingSec * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
     : null;
-  const message = error || (switching ? "正在切换剧集…" : status?.phase === "error" ? "无法播放此视频"
-    : notice || (ended ? "播放结束" : !ready ? "正在读取影片…" : ""));
+  const statusText = error || (switching ? "正在切换剧集…" : status?.phase === "error" ? "无法播放此视频"
+    : ended ? "播放结束" : !ready ? "正在读取影片…" : "");
   const trackList = panel && panel !== "episodes" ? options?.[panel] : undefined;
   const selectedTrack = trackList?.items.find(track => track.id === trackList.selected);
 
-  return <section className="nas-player" tabIndex={-1} ref={root} aria-label="视频播放"
-    onKeyDown={keyDown} onKeyUp={event => { if (["ArrowLeft", "ArrowRight"].includes(event.key)) commitSeek("hold"); }}
+  return <section className={`nas-player${chromeHidden ? " chrome-hidden" : ""}`} tabIndex={-1} ref={root} aria-label="视频播放"
+    onKeyDown={keyDown}
+    onKeyUp={keyUp}
+    onMouseMove={() => {
+      const now = performance.now();
+      if (now - lastMouseMove.current > 200) {
+        lastMouseMove.current = now;
+        revealChrome();
+      }
+    }}
+    onPointerDown={revealChrome}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) commitSeek("hold"); }}
     onMouseUp={event => { if (event.button === 3) back(); }}>
+    {osd && <div className="nas-player-osd" role="status">{osd}</div>}
     <header className="nas-player-header">
       <div className="nas-player-header-left">
-        <button type="button" className="tv-btn" onClick={close}><ArrowLeft size={18} /> 返回</button>
+        <button type="button" className="tv-btn" onClick={e => { blurButton(e); close(); }}><ArrowLeft size={18} /> 返回</button>
         <h2>{selection.item.title}</h2>
-        {message && <span role={error || status?.phase === "error" ? "alert" : "status"}>{message}</span>}
+        {statusText && <span role={error || status?.phase === "error" ? "alert" : "status"}>{statusText}</span>}
       </div>
       <div className="nas-player-header-right">
+        {currentRate !== 1 && <span>{currentRate}x</span>}
         {finishTime && <span>预计 {finishTime} 结束 · 剩余 {remainingMin} 分钟</span>}
       </div>
     </header>
-    <div className="nas-player-surface" ref={surface} />
+    <div className="nas-player-surface nas-player-stage" ref={surface} />
     <footer className="nas-player-controls">
       {panel && <div className="nas-player-panel" ref={panelElement} role="group" aria-label={menuLabel[panel]}>
         <strong>{menuLabel[panel]}</strong>
@@ -454,7 +636,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
       </div>}
       {autoAdvancing && countdown !== null && <div className="nas-player-next" role="status">
         <span>{countdown} 秒后自动播放下一集 · {nextEpisode?.episode_title || nextEpisode?.title}</span>
-        <button type="button" className="tv-btn" onClick={cancelAutoplay}>取消 (B / Esc)</button>
+        <button type="button" className="tv-btn" onClick={e => { blurButton(e); cancelAutoplay(); }}>取消 (B / Esc)</button>
       </div>}
       <div className="nas-player-timeline">
         <span>{draft !== null ? "跳转至 " : ""}{timeLabel(position)}</span>
@@ -467,24 +649,25 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
       </div>
       <div className="nas-player-buttons">
         <div className="nas-player-btn-group">
-          <button type="button" className="tv-btn" disabled={!ready || !status?.seekable} onClick={() => input("seek_back")}><Rewind size={17} /> 15s</button>
-          {ended && nextEpisode ? <button type="button" className="tv-btn primary" onClick={playNext}>
+          <button type="button" className="tv-btn" disabled={!ready || !status?.seekable} onClick={e => { blurButton(e); input("seek_back"); }}><Rewind size={17} /> 15s</button>
+          {ended && nextEpisode ? <button type="button" className="tv-btn primary" onClick={e => { blurButton(e); playNext(); }}>
             <SkipForward size={18} /> 播放下一集 (A / Enter)
-          </button> : <button type="button" className="tv-btn primary nas-player-play-btn" aria-label={status?.phase === "paused" ? "播放" : "暂停"} disabled={!ready} onClick={() => control("pause")}>
+          </button> : <button type="button" className="tv-btn primary nas-player-play-btn" aria-label={status?.phase === "paused" ? "播放" : "暂停"} disabled={!ready} onClick={e => { blurButton(e); input("play_pause"); }}>
             {status?.phase === "paused" ? <Play size={20} /> : <Pause size={20} />}
           </button>}
-          <button type="button" className="tv-btn" disabled={!ready || !status?.seekable} onClick={() => input("seek_forward")}>15s <FastForward size={17} /></button>
-          {skip && <button type="button" className="tv-btn primary" onClick={skipSection}>
+          <button type="button" className="tv-btn" disabled={!ready || !status?.seekable} onClick={e => { blurButton(e); input("seek_forward"); }}>15s <FastForward size={17} /></button>
+          {skip && <button type="button" className="tv-btn primary" onClick={e => { blurButton(e); skipSection(); }}>
             <SkipForward size={18} /> {skip.kind === "intro" ? "跳过片头" : "跳过片尾"} (RT / S)
           </button>}
         </div>
         <div className="nas-player-btn-group">
-          <button type="button" className="tv-btn" disabled={!ready} aria-expanded={panel === "subtitles"} onClick={() => input("subtitles")}><Subtitles size={16} /> 字幕 (X)</button>
-          <button type="button" className="tv-btn" disabled={!ready} aria-expanded={panel === "audio"} onClick={() => input("audio")}><AudioLines size={16} /> 音轨 (Y)</button>
+          <button type="button" className="tv-btn" disabled={!ready} onClick={e => { blurButton(e); void cycleRate(); }}><Gauge size={16} /> {currentRate}x (R)</button>
+          <button type="button" className="tv-btn" disabled={!ready} aria-expanded={panel === "subtitles"} onClick={e => { blurButton(e); input("subtitles"); }}><Subtitles size={16} /> 字幕 (X)</button>
+          <button type="button" className="tv-btn" disabled={!ready} aria-expanded={panel === "audio"} onClick={e => { blurButton(e); input("audio"); }}><AudioLines size={16} /> 音轨 (Y)</button>
           {isSeriesEpisode && <button type="button" className="tv-btn" disabled={switching || (!ready && !ended)} aria-expanded={panel === "episodes"}
-            onClick={() => input("episodes")}><ListVideo size={16} /> 选集 (LT / C)</button>}
+            onClick={e => { blurButton(e); input("episodes"); }}><ListVideo size={16} /> 选集 (LT / C)</button>}
           {isSeriesEpisode && <button type="button" className="tv-btn" aria-pressed={autoplay}
-            onClick={toggleAutoplay}>自动连播 {autoplay ? "开" : "关"} (L3 / L)</button>}
+            onClick={e => { blurButton(e); toggleAutoplay(); }}>自动连播 {autoplay ? "开" : "关"} (L3 / L)</button>}
         </div>
       </div>
     </footer>

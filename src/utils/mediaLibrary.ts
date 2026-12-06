@@ -17,19 +17,56 @@ export const seriesKey = (item: MediaItem) => isSeries(item) || item.series_titl
   ? item.series_id || (isSeries(item) ? item.id : JSON.stringify([item.series_title, item.poster_year]))
   : null;
 
+const releaseTagPattern = /[ ._-]+(?:4320p|2160p|1440p|1080p|1080i|720p|480p|4k|uhd|bluray|blu-ray|web-dl|webrip|remux|hdr10|dv|hevc|x265|x264|h265|h264)\b.*/i;
+const bracketYearPattern = /[\[(（]\s*((?:19|20)\d\d)\s*[\])）]/g;
+const standaloneYearPattern = /(?:[\s._-]+)((?:19|20)\d\d)(?:[\s._-]|$)/g;
+const episodePattern = /(?:S(\d{1,3})[ ._-]*E(\d{1,4})|第\s*(\d{1,4})\s*[集话話])/i;
+
+function parseTitleYear(raw: string): { title: string; year: string | null } {
+  const bracketMatches = [...raw.matchAll(bracketYearPattern)].filter(m => (m.index ?? 0) > 0);
+  const standaloneMatches = [...raw.matchAll(standaloneYearPattern)].filter(m => (m.index ?? 0) > 0);
+  const chosen = bracketMatches[bracketMatches.length - 1]
+    ?? standaloneMatches[standaloneMatches.length - 1];
+  const sliced = chosen?.index !== undefined ? raw.slice(0, chosen.index) : raw;
+  const cleaned = sliced
+    .replace(releaseTagPattern, "")
+    .replace(/\./g, " ")
+    .replace(/^[\s\-_]+|[\s\-_]+$/g, "");
+  if (!cleaned) {
+    return { title: raw.replace(/\./g, " ").replace(/^[\s\-_]+|[\s\-_]+$/g, ""), year: null };
+  }
+  return { title: cleaned, year: chosen?.[1] ?? null };
+}
+
 export function webdavVideo(entry: ShareEntry): MediaItem {
   const stem = entry.name.replace(/\.[^.]+$/, "");
-  const episode = stem.match(/^(.*?)[ ._-]+S(\d{1,3})[ ._-]*E(\d{1,4})(.*)$/i);
-  const label = episode?.[1] || stem;
-  const year = label.match(/\s*[（([]((?:19|20)\d{2})[）)\]]\s*$/);
-  const title = (year?.index === undefined ? label : label.slice(0, year.index)).trim();
+  const ep = episodePattern.exec(stem);
+  const isEp = Boolean(ep);
+  const rawBase = ep ? stem.slice(0, ep.index) : stem;
+  const { title, year } = parseTitleYear(rawBase || stem);
+  const seasonNum = ep ? (ep[1] ? Number(ep[1]) : 1) : null;
+  const episodeNum = ep ? Number(ep[2] || ep[3]) : null;
+  const epSuffix = ep ? stem.slice(ep.index + ep[0].length) : "";
+  const cleanedEpTitle = epSuffix
+    .replace(releaseTagPattern, "")
+    .replace(/\./g, " ")
+    .replace(/^[\s\-_[\]]+|[\s\-_[\]]+$/g, "");
   return {
-    id: entry.full_path, title: episode ? stem : title, stream_url: entry.stream_url || "",
-    item_type: episode ? "Episode" : "Movie", overview: null, poster_url: null, backdrop_url: null,
-    resume_seconds: 0, updated_at: 0, series_title: episode ? title : null, poster_title: title,
-    poster_year: year?.[1] ?? null, season_number: episode ? Number(episode[2]) : null,
-    episode_number: episode ? Number(episode[3]) : null,
-    episode_title: episode?.[4].replace(/^[ ._-]+/, "").trim() || (episode ? `第 ${Number(episode[3])} 集` : null),
+    id: entry.full_path,
+    title: isEp ? stem : title,
+    stream_url: entry.stream_url || "",
+    item_type: isEp ? "Episode" : "Movie",
+    overview: null,
+    poster_url: null,
+    backdrop_url: null,
+    resume_seconds: 0,
+    updated_at: 0,
+    series_title: isEp ? title : null,
+    poster_title: title,
+    poster_year: year,
+    season_number: seasonNum,
+    episode_number: episodeNum,
+    episode_title: isEp ? (cleanedEpTitle || (episodeNum != null ? `第 ${episodeNum} 集` : stem)) : null,
   };
 }
 
@@ -79,7 +116,7 @@ function webdavDirectory(itemId: string) {
   return new URL(".", itemId).href;
 }
 
-const seasonDirectory = /^(?:(?:season|s)[ ._-]*\d{1,3}|第\s*\d{1,3}\s*季|specials?|特别篇)$/i;
+const seasonDirectory = /^(?:(?:season|s)[ ._-]*\d{1,3}|第\s*(?:\d{1,3}|[零〇一二三四五六七八九十两兩]+)\s*季|specials?|特别篇|特別篇|番外)$/i;
 
 function webdavSeasonParent(source: MediaSource, directory: string) {
   if (!source.path) return;

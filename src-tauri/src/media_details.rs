@@ -11,6 +11,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use tauri::State;
 
+const MAX_CAST_MEMBERS: usize = 15;
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MediaMetadata {
     pub title: Option<String>,
@@ -28,7 +30,7 @@ pub struct MediaMetadata {
     pub scrape_status: Option<ScrapeStatus>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrapeStatus {
     Pending,
@@ -155,6 +157,7 @@ fn read_nfo(root: &Path, path: &Path, content_tag: &str) -> Option<MediaMetadata
                     image_url: child_text(actor, "thumb").and_then(online_image),
                 })
             })
+            .take(MAX_CAST_MEMBERS)
             .collect(),
         poster_url: nodes("thumb")
             .filter(|thumb| {
@@ -173,6 +176,10 @@ fn read_nfo(root: &Path, path: &Path, content_tag: &str) -> Option<MediaMetadata
             .and_then(|id| id.parse().ok()),
         ..MediaMetadata::default()
     })
+}
+
+pub(crate) fn read_nfo_file(root: &Path, path: &Path, series: bool) -> Option<MediaMetadata> {
+    read_nfo(root, path, if series { "tvshow" } else { "movie" })
 }
 
 pub(crate) fn local_nfo(root: &Path, file: &str, series: bool) -> Option<MediaMetadata> {
@@ -243,18 +250,20 @@ async fn tmdb_response(request: reqwest::RequestBuilder) -> Result<Option<Value>
         .map_err(|_| "TMDB 返回了无法读取的资料".to_owned())
 }
 
-fn lookup_title(title: &str) -> &str {
-    let Some((localized, alternate)) = title.split_once(char::is_whitespace) else {
-        return title;
+/// Splits bilingual names like "盗梦空间 Inception" -> ("Inception", Some("盗梦空间")).
+fn lookup_titles(title: &str) -> (&str, Option<&str>) {
+    let trimmed = title.trim();
+    let Some((localized, alternate)) = trimmed.split_once(char::is_whitespace) else {
+        return (trimmed, None);
     };
     let alternate = alternate.trim();
     if !localized.is_ascii()
         && alternate.is_ascii()
         && alternate.starts_with(|ch: char| ch.is_ascii_alphabetic())
     {
-        return alternate;
+        return (alternate, Some(localized.trim()));
     }
-    title
+    (trimmed, None)
 }
 
 #[derive(Serialize)]
@@ -263,6 +272,8 @@ pub(crate) struct TitleQuery {
     year: Option<String>,
     series: bool,
     id: Option<u64>,
+    #[serde(skip)]
+    fallback_title: Option<String>,
 }
 
 impl TitleQuery {
@@ -272,13 +283,16 @@ impl TitleQuery {
         year: Option<&str>,
         series: bool,
     ) -> Self {
+        let base = local.title.as_deref().unwrap_or(title);
+        let (primary, fallback) = lookup_titles(base);
         Self {
-            title: lookup_title(local.title.as_deref().unwrap_or(title))
-                .trim()
-                .to_owned(),
+            title: primary.to_owned(),
             year: local.year.clone().or_else(|| year.map(str::to_owned)),
             series,
             id: local.tmdb_id,
+            fallback_title: fallback
+                .filter(|f| !f.is_empty() && *f != primary)
+                .map(str::to_owned),
         }
     }
 
@@ -324,13 +338,21 @@ impl FileMediaTarget {
 
     fn source(&self, state: &ConfigState) -> Result<(NetworkShare, Option<String>), String> {
         let cfg = state.0.lock().map_err(|e| e.to_string())?;
-        let share = cfg.network_shares.iter().find(|share| share.id == self.source_id)
-            .cloned().ok_or("找不到影视共享")?;
+        let share = cfg
+            .network_shares
+            .iter()
+            .find(|share| share.id == self.source_id)
+            .cloned()
+            .ok_or("找不到影视共享")?;
         let key = cfg.tmdb_api_key.clone().filter(|key| !key.trim().is_empty());
         Ok((share, key))
     }
 
-    async fn local_metadata(&self, share: NetworkShare, validate_path: bool) -> Result<MediaMetadata, String> {
+    async fn local_metadata(
+        &self,
+        share: NetworkShare,
+        validate_path: bool,
+    ) -> Result<MediaMetadata, String> {
         if share.kind == NetworkShareKind::WebDav {
             if validate_path && !is_video_file(webdav_target(&share, &self.path)?.path()) {
                 return Err("请选择 WebDAV 共享中的视频".into());
@@ -349,8 +371,13 @@ impl FileMediaTarget {
                     return Err("请选择 SMB 共享中的视频".to_owned());
                 }
             }
-            Ok(root.ok().and_then(|root| local_nfo(&root, &path, series)).unwrap_or_default())
-        }).await.map_err(|e| e.to_string())?
+            Ok(root
+                .ok()
+                .and_then(|root| local_nfo(&root, &path, series))
+                .unwrap_or_default())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -381,19 +408,24 @@ pub async fn search_manual_media(
     } else {
         ("movie", "title", "original_title", "release_date")
     };
-    let request = tmdb_request(&CLIENT, key.trim(), &format!("search/{kind}"))
-        .query(&[("language", "zh-CN"), ("query", query), ("include_adult", "false")]);
+    let request = tmdb_request(&CLIENT, key.trim(), &format!("search/{kind}")).query(&[
+        ("language", "zh-CN"),
+        ("query", query),
+        ("include_adult", "false"),
+    ]);
     let data = tmdb_response(request).await?.ok_or("TMDB 暂时无法搜索")?;
-    Ok(rows(&data["results"]).filter_map(|item| {
-        Some(TmdbSearchResult {
-            id: item["id"].as_u64()?,
-            title: text(&item[title]).or_else(|| text(&item[original]))?,
-            original_title: text(&item[original]),
-            release_date: text(&item[date]),
-            overview: text(&item["overview"]),
-            poster_url: tmdb_image(&item["poster_path"], "w185"),
+    Ok(rows(&data["results"])
+        .filter_map(|item| {
+            Some(TmdbSearchResult {
+                id: item["id"].as_u64()?,
+                title: text(&item[title]).or_else(|| text(&item[original]))?,
+                original_title: text(&item[original]),
+                release_date: text(&item[date]),
+                overview: text(&item["overview"]),
+                poster_url: tmdb_image(&item["poster_path"], "w185"),
+            })
         })
-    }).collect())
+        .collect())
 }
 
 #[tauri::command]
@@ -406,7 +438,8 @@ pub async fn apply_manual_media_match(
     let (share, key) = target.source(&state)?;
     let key = key.ok_or("请先在设置中配置 TMDB API Key")?;
     let local = target.local_metadata(share, true).await?;
-    let info = scrape_title_by_id(&key, tmdb_id, target.series).await?
+    let info = scrape_title_by_id(&key, tmdb_id, target.series)
+        .await?
         .ok_or("TMDB 中找不到所选条目")?;
     scraper.save_manual_match(&target, info.clone())?;
     Ok(manual_metadata(info, local))
@@ -440,7 +473,12 @@ pub async fn fetch_file_details(
         },
         None => {
             let cached = scraper.title(&query);
-            (cached.0, ScrapeStatus::NeedsKey)
+            let status = if cached.0.is_some() {
+                ScrapeStatus::Matched
+            } else {
+                ScrapeStatus::NeedsKey
+            };
+            (cached.0, status)
         }
     };
     let mut info = merge_metadata(local, remote.unwrap_or_default());
@@ -483,6 +521,36 @@ fn merge_metadata(local: MediaMetadata, remote: MediaMetadata) -> MediaMetadata 
     }
 }
 
+async fn match_tmdb_title_with_year_flex(
+    key: &str,
+    title: &str,
+    year: Option<&str>,
+    series: bool,
+) -> Result<Option<Value>, String> {
+    let mut row = tmdb_match(&CLIENT, key, title, year, series).await?;
+    if let Some(year_num) = year
+        .and_then(|year| year.parse::<u32>().ok())
+        .filter(|_| row.is_none())
+    {
+        // The file may use a festival or regional release year. Still require a unique/clear match.
+        let date = if series {
+            "first_air_date"
+        } else {
+            "release_date"
+        };
+        row = tmdb_match(&CLIENT, key, title, None, series)
+            .await?
+            .filter(|row| {
+                row[date]
+                    .as_str()
+                    .and_then(|date| date.split('-').next())
+                    .and_then(|year| year.parse::<u32>().ok())
+                    .is_some_and(|listed_year| listed_year.abs_diff(year_num) == 1)
+            });
+    }
+    Ok(row)
+}
+
 pub(crate) async fn scrape_title(
     query: &TitleQuery,
     key: &str,
@@ -492,26 +560,11 @@ pub(crate) async fn scrape_title(
         Some(id) => Some(id),
         None => {
             let year = query.year.as_deref();
-            let mut row = tmdb_match(&CLIENT, key, &query.title, year, series).await?;
-            if let Some(year) = year
-                .and_then(|year| year.parse::<u32>().ok())
-                .filter(|_| row.is_none())
-            {
-                // The file may use a festival or regional release year. Still require a unique title.
-                let date = if series {
-                    "first_air_date"
-                } else {
-                    "release_date"
-                };
-                row = tmdb_match(&CLIENT, key, &query.title, None, series)
-                    .await?
-                    .filter(|row| {
-                        row[date]
-                            .as_str()
-                            .and_then(|date| date.split('-').next())
-                            .and_then(|year| year.parse::<u32>().ok())
-                            .is_some_and(|listed_year| listed_year.abs_diff(year) == 1)
-                    });
+            let mut row = match_tmdb_title_with_year_flex(key, &query.title, year, series).await?;
+            if row.is_none() {
+                if let Some(fallback) = query.fallback_title.as_deref() {
+                    row = match_tmdb_title_with_year_flex(key, fallback, year, series).await?;
+                }
             }
             row.and_then(|row| row["id"].as_u64())
         }
@@ -522,7 +575,11 @@ pub(crate) async fn scrape_title(
     }
 }
 
-async fn scrape_title_by_id(key: &str, id: u64, series: bool) -> Result<Option<MediaMetadata>, String> {
+async fn scrape_title_by_id(
+    key: &str,
+    id: u64,
+    series: bool,
+) -> Result<Option<MediaMetadata>, String> {
     let kind = if series { "tv" } else { "movie" };
     let credits_field = if series {
         "aggregate_credits"
@@ -537,7 +594,11 @@ async fn scrape_title_by_id(key: &str, id: u64, series: bool) -> Result<Option<M
         tmdb_id: Some(id),
         title: text(&row[if series { "name" } else { "title" }]),
         overview: text(&row["overview"]),
-        year: release_year(&row[if series { "first_air_date" } else { "release_date" }]),
+        year: release_year(&row[if series {
+            "first_air_date"
+        } else {
+            "release_date"
+        }]),
         duration_seconds: duration(&row["runtime"]),
         rating: row["vote_average"].as_f64().filter(|rating| *rating > 0.0),
         poster_url: tmdb_image(&row["poster_path"], "w780"),
@@ -562,6 +623,7 @@ async fn scrape_title_by_id(key: &str, id: u64, series: bool) -> Result<Option<M
                     image_url: tmdb_image(&actor["profile_path"], "w185"),
                 })
             })
+            .take(MAX_CAST_MEMBERS)
             .collect(),
         ..MediaMetadata::default()
     }))
@@ -636,7 +698,11 @@ pub async fn fetch_file_episodes(
         if share_id.is_some() {
             let (episodes, status) = scraper.season(id, season);
             let status = if key.is_none() && matches!(status, ScrapeStatus::Pending) {
-                ScrapeStatus::NeedsKey
+                if episodes.is_empty() {
+                    ScrapeStatus::NeedsKey
+                } else {
+                    ScrapeStatus::Matched
+                }
             } else {
                 status
             };
@@ -673,4 +739,22 @@ pub async fn fetch_file_episodes(
         );
     }
     Ok(FileEpisodeDetails { episodes, status })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilingual_title_keeps_localized_fallback() {
+        assert_eq!(lookup_titles("盗梦空间 Inception"), ("Inception", Some("盗梦空间")));
+        assert_eq!(
+            lookup_titles("复仇者联盟4 Endgame"),
+            ("Endgame", Some("复仇者联盟4"))
+        );
+        assert_eq!(lookup_titles("流浪地球 2"), ("流浪地球 2", None));
+        let query = TitleQuery::new(&MediaMetadata::default(), "复仇者联盟4 Endgame", Some("2019"), false);
+        assert_eq!(query.title, "Endgame");
+        assert_eq!(query.fallback_title.as_deref(), Some("复仇者联盟4"));
+    }
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,7 +297,9 @@ pub async fn download_tool(
 ) -> Result<String, String> {
     let (repos, target_exe): (&[&str], &str) = match tool.as_str() {
         "moonlight" => (&["moonlight-stream/moonlight-qt"], "Moonlight.exe"),
-        "apollo" => return Err("请从 github.com/ClassicOldSong/Apollo/releases 手动安装。".into()),
+        "apollo" => {
+            return Err("请使用串流页的「一键完成本机准备」或从 github.com/ClassicOldSong/Apollo/releases 安装。".into())
+        }
         _ => return Err(format!("Unsupported tool: {tool}")),
     };
 
@@ -331,20 +333,24 @@ pub async fn download_tool(
     let mut stream = resp.bytes_stream();
     let mut file = fs::File::create(&archive_path).map_err(|e| e.to_string())?;
     let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("下载中断：{}", e.without_url()))?;
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         downloaded += bytes.len() as u64;
-        let _ = app.emit(
-            "tool:download-progress",
-            DownloadProgress {
-                tool: tool.clone(),
-                downloaded,
-                total,
-                stage: "downloading".to_string(),
-            },
-        );
+        if last_emit.elapsed() >= Duration::from_millis(100) || total.is_some_and(|t| downloaded >= t) {
+            last_emit = Instant::now();
+            let _ = app.emit(
+                "tool:download-progress",
+                DownloadProgress {
+                    tool: tool.clone(),
+                    downloaded,
+                    total,
+                    stage: "downloading".to_string(),
+                },
+            );
+        }
     }
     drop(file);
 
@@ -372,6 +378,7 @@ pub async fn download_tool(
         fs::create_dir_all(&tools_dir).map_err(|e| e.to_string())?;
         let installed = tools_dir.join(uuid::Uuid::new_v4().to_string());
         fs::rename(&payload, &installed).map_err(|e| e.to_string())?;
+        prune_old_tool_dirs(&tools_dir, &installed);
         Ok::<_, String>(installed.join(relative).to_string_lossy().into_owned())
     }).await.map_err(|e| e.to_string())??;
 
@@ -396,6 +403,18 @@ pub async fn download_tool(
     );
 
     Ok(exe_path)
+}
+
+fn prune_old_tool_dirs(tools_dir: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(tools_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path != keep && path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -451,5 +470,21 @@ mod tests {
             assets[0].1,
             "https://github.com/LizardByte/Sunshine/releases/download/v2026/Sunshine-Windows-AMD64-lite.zip"
         );
+    }
+
+    #[test]
+    fn prunes_previous_tool_install_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old-version");
+        let keep = dir.path().join("new-version");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(old.join("stale.bin"), b"old").unwrap();
+        fs::write(keep.join("fresh.bin"), b"new").unwrap();
+
+        prune_old_tool_dirs(dir.path(), &keep);
+
+        assert!(!old.exists());
+        assert!(keep.join("fresh.bin").is_file());
     }
 }

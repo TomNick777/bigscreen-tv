@@ -57,10 +57,25 @@ function lookup(title: string, year: string | null, episode: boolean, excludedUr
   });
 }
 
-export function MediaPoster({ item, landscape = false, eager = false }: { item: MediaItem; landscape?: boolean; eager?: boolean }) {
+export function MediaPoster({
+  item,
+  landscape = false,
+  eager = false,
+  skipOnlineLookup = false,
+}: {
+  item: MediaItem;
+  landscape?: boolean;
+  eager?: boolean;
+  skipOnlineLookup?: boolean;
+}) {
   const anchor = useRef<HTMLSpanElement>(null);
   const [poster, setPoster] = useState<string | null>((landscape && item.backdrop_url) || item.poster_url);
   const [failed, setFailed] = useState<string[]>([]);
+
+  useEffect(() => {
+    setFailed([]);
+  }, [item.id]);
+
   useEffect(() => {
     let disposed = false;
     const sourceImage = (landscape ? [item.backdrop_url, item.poster_url] : [item.poster_url])
@@ -73,11 +88,13 @@ export function MediaPoster({ item, landscape = false, eager = false }: { item: 
       if (!entries.some(entry => entry.isIntersecting)) return;
       observer.disconnect();
       void (async () => {
-        const episode = ["episode", "series", "show"].includes(item.item_type.toLowerCase());
-        const excluded = failed.filter(url => url !== item.poster_url && url !== item.backdrop_url && url.startsWith("https://"));
-        const url = await lookup(title, item.poster_year, episode, excluded).catch(() => null);
-        if (disposed) return;
-        if (url && !failed.includes(url)) { setPoster(url); return; }
+        if (!skipOnlineLookup) {
+          const episode = ["episode", "series", "show"].includes(item.item_type.toLowerCase());
+          const excluded = failed.filter(url => url !== item.poster_url && url !== item.backdrop_url && url.startsWith("https://"));
+          const url = await lookup(title, item.poster_year, episode, excluded).catch(() => null);
+          if (disposed) return;
+          if (url && !failed.includes(url)) { setPoster(url); return; }
+        }
         if (/^https?:\/\//i.test(item.stream_url)) return;
         const frame = await scheduled("frame:" + item.id, () => api.mediaFrame(item.stream_url)).catch(() => null);
         if (!disposed && frame && !failed.includes(frame)) setPoster(frame);
@@ -85,9 +102,9 @@ export function MediaPoster({ item, landscape = false, eager = false }: { item: 
     }, { rootMargin: "200px" });
     observer.observe(anchor.current);
     return () => { disposed = true; observer.disconnect(); };
-  }, [item.id, item.poster_url, item.backdrop_url, item.poster_title, item.poster_year, item.item_type, item.stream_url, landscape, failed]);
+  }, [item.id, item.poster_url, item.backdrop_url, item.poster_title, item.poster_year, item.item_type, item.stream_url, landscape, failed, skipOnlineLookup]);
   return <span ref={anchor} className="media-artwork">
-    {poster ? <img loading={eager ? "eager" : "lazy"} referrerPolicy="no-referrer" src={poster} alt="" onError={() => { setFailed(prev => [...prev, poster]); setPoster(null); }} />
+    {poster ? <img loading={eager ? "eager" : "lazy"} decoding="async" referrerPolicy="no-referrer" src={poster} alt="" onError={() => { setFailed(prev => [...prev, poster]); setPoster(null); }} />
       : <Film size={40} color="#94a3b8" />}
   </span>;
 }

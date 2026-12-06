@@ -1,11 +1,11 @@
-use crate::config::{write_json_atomic, ConfigState, NetworkShareKind};
+use crate::config::{write_json_atomic, ConfigState, MediaServer, NetworkShareKind};
 use crate::gamepad::{GamepadState, InputMode};
 use crate::games::{ActiveAppInfo, ProcessTracker};
 use crate::libvlc_engine::{
-    LibVlc, Player, PlayerChapter, PlayerPhase, PlayerStatus, PlayerTrack, PlayerTrackList,
-    TrackKind,
+    path_to_file_uri, LibVlc, Player, PlayerChapter, PlayerPhase, PlayerStatus, PlayerTrack,
+    PlayerTrackList, TrackKind,
 };
-use crate::nas_media::{is_video_file, webdav_playback, webdav_target};
+use crate::nas_media::{is_subtitle_file, is_video_file, webdav_playback_with_subtitles, webdav_target};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -122,10 +122,66 @@ pub struct PlaybackRequest {
     bounds: VideoBounds,
 }
 
+struct ServerPlaybackTarget {
+    server: MediaServer,
+    item_id: String,
+    last_reported: Instant,
+}
+
 struct VideoSource {
     target: String,
     local: bool,
     relay: Option<JoinHandle<()>>,
+    external_subtitles: Vec<String>,
+    server: Option<MediaServer>,
+}
+
+fn find_local_subtitles(video_path: &Path) -> Vec<String> {
+    let Some(parent) = video_path.parent() else {
+        return Vec::new();
+    };
+    let stem = video_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    let mut scan_dir = |dir: &Path, match_any: bool| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if !is_subtitle_file(&name) {
+                continue;
+            }
+            let matches_stem = !stem.is_empty()
+                && (name.starts_with(&stem)
+                    || path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_lowercase().contains(&stem))
+                        .unwrap_or(false));
+            if matches_stem || match_any {
+                if let Some(uri) = path_to_file_uri(&path) {
+                    if !found.contains(&uri) {
+                        found.push(uri);
+                    }
+                }
+            }
+        }
+    };
+    scan_dir(parent, false);
+    for sub_dir in ["Subs", "Subtitles", "subs", "subtitles"] {
+        let candidate = parent.join(sub_dir);
+        if candidate.is_dir() {
+            scan_dir(&candidate, true);
+        }
+    }
+    found.truncate(12);
+    found
 }
 
 impl VideoSource {
@@ -141,7 +197,7 @@ impl VideoSource {
                 .media_servers
                 .iter()
                 .find(|s| s.id == request.source_id)
-                .map(|s| s.url.clone());
+                .cloned();
             (share, server)
         };
         if let Some(share) = share {
@@ -150,41 +206,53 @@ impl VideoSource {
                 if !is_video_file(url.path()) {
                     return Err("请选择 WebDAV 共享中的视频".into());
                 }
-                let (target, relay) = webdav_playback(url, share.username, share.password).await?;
+                let (target, external_subtitles, relay) =
+                    webdav_playback_with_subtitles(url, share.username, share.password).await?;
                 return Ok(Self {
                     target,
                     local: false,
                     relay: Some(relay),
+                    external_subtitles,
+                    server: None,
                 });
             }
-            let root = tokio::task::spawn_blocking(move || {
+            let req_path = request.path.clone();
+            let (path, external_subtitles) = tokio::task::spawn_blocking(move || {
                 crate::smb_connection::connect(&share)?;
-                std::fs::canonicalize(&share.path).map_err(|_| "无法读取 SMB 共享".to_owned())
+                let root =
+                    std::fs::canonicalize(&share.path).map_err(|_| "无法读取 SMB 共享".to_owned())?;
+                let path =
+                    std::fs::canonicalize(&req_path).map_err(|_| "无法读取影片文件".to_owned())?;
+                if !path.starts_with(&root) || !is_video_file(&req_path) || !path.is_file() {
+                    return Err("请选择 SMB 共享中的视频".to_owned());
+                }
+                let subs = find_local_subtitles(&path);
+                Ok::<_, String>((path, subs))
             })
-                .await
-                .map_err(|error| error.to_string())??;
-            let path = tokio::fs::canonicalize(&request.path)
-                .await
-                .map_err(|_| "无法读取影片文件")?;
-            if !path.starts_with(root) || !is_video_file(&request.path) || !path.is_file() {
-                return Err("请选择 SMB 共享中的视频".into());
-            }
+            .await
+            .map_err(|error| error.to_string())??;
             return Ok(Self {
                 target: vlc_path(&path),
                 local: true,
                 relay: None,
+                external_subtitles,
+                server: None,
             });
         }
         let server = server.ok_or("找不到影视来源")?;
-        let base = reqwest::Url::parse(&server).map_err(|_| "无效的媒体服务器地址")?;
+        let base = reqwest::Url::parse(&server.url).map_err(|_| "无效的媒体服务器地址")?;
         let url = reqwest::Url::parse(&request.path).map_err(|_| "无效的视频地址")?;
         if !matches!(url.scheme(), "http" | "https") || url.origin() != base.origin() {
             return Err("视频地址与媒体服务器不同源".into());
         }
+        let external_subtitles =
+            crate::media_server::external_subtitles(&server, &request.item_id).await;
         Ok(Self {
             target: url.into(),
             local: false,
             relay: None,
+            external_subtitles,
+            server: Some(server),
         })
     }
 }
@@ -203,6 +271,15 @@ fn vlc_path(path: &Path) -> String {
         return format!(r"\\{unc}");
     }
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+}
+
+pub(crate) fn is_near_completion(position: f64, duration: Option<f64>) -> bool {
+    duration.is_some_and(|d| {
+        d.is_finite()
+            && position.is_finite()
+            && d >= 120.0
+            && (position / d >= 0.92 || (d - position) <= 90.0)
+    })
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -404,16 +481,32 @@ struct PlaybackSession {
     key: String,
     is_episode: Option<bool>,
     position: Option<f64>,
+    duration: Option<f64>,
     last_saved: Instant,
     ended: bool,
     completion_saved: bool,
     track_key: String,
     pending_tracks: [Vec<TrackPreference>; 2],
+    pending_subtitles: Vec<String>,
+    server_report: Option<ServerPlaybackTarget>,
 }
 
 impl PlaybackSession {
+    fn attach_pending_subtitles(&mut self) {
+        if self.pending_subtitles.is_empty() {
+            return;
+        }
+        let uris = std::mem::take(&mut self.pending_subtitles);
+        for uri in uris {
+            let _ = self.player.add_subtitle_uri(&uri, false);
+        }
+    }
+
     fn poll(&mut self) -> PlayerStatus {
         let mut status = self.player.status();
+        if let Some(duration) = status.duration.filter(|&d| d > 0.0) {
+            self.duration = Some(duration);
+        }
         if self.ended {
             status.phase = PlayerPhase::Ended;
             return status;
@@ -421,6 +514,7 @@ impl PlaybackSession {
         match status.phase {
             PlayerPhase::Ended => self.ended = true,
             PlayerPhase::Playing | PlayerPhase::Paused => {
+                self.attach_pending_subtitles();
                 if let Some(seconds) = status.seconds.filter(|&seconds| seconds > 0.0) {
                     self.position = Some(seconds);
                 }
@@ -430,8 +524,16 @@ impl PlaybackSession {
         status
     }
 
-    fn remember(&self, history: &WatchHistory) -> Result<(), String> {
-        if self.ended {
+    fn is_completed(&self, allow_near_end: bool) -> bool {
+        self.ended
+            || (allow_near_end
+                && self
+                    .position
+                    .is_some_and(|pos| is_near_completion(pos, self.duration)))
+    }
+
+    fn remember(&self, history: &WatchHistory, allow_near_end: bool) -> Result<(), String> {
+        if self.is_completed(allow_near_end) {
             history.save(&self.key, 0.0, true, self.is_episode)?;
         } else if let Some(position) = self.position {
             history.save(&self.key, position, false, self.is_episode)?;
@@ -439,8 +541,32 @@ impl PlaybackSession {
         Ok(())
     }
 
-    fn tracks(&mut self, kind: TrackKind) -> PlayerTrackList {
-        let mut list = self.player.tracks(kind);
+    fn dispatch_server_report(&mut self, paused: bool, stopped: bool, allow_near_end: bool) {
+        let finished = self.is_completed(allow_near_end);
+        let position = if finished {
+            self.duration.or(self.position).unwrap_or(0.0)
+        } else {
+            self.position.unwrap_or(0.0)
+        };
+        let duration = self.duration;
+        let Some(report) = self.server_report.as_mut() else {
+            return;
+        };
+        if !stopped && !finished && report.last_reported.elapsed() < Duration::from_secs(15) {
+            return;
+        }
+        report.last_reported = Instant::now();
+        let server = report.server.clone();
+        let item_id = report.item_id.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::media_server::report_playback_progress(
+                server, item_id, position, duration, paused, finished, stopped,
+            )
+            .await;
+        });
+    }
+
+    fn apply_track_preference(&mut self, kind: TrackKind, list: &mut PlayerTrackList) {
         let pending = &mut self.pending_tracks[kind.index()];
         if let Some(id) = pending
             .iter()
@@ -451,7 +577,14 @@ impl PlaybackSession {
                 pending.clear();
             }
         }
-        list
+    }
+
+    fn tracks_both(&mut self) -> (PlayerTrackList, PlayerTrackList) {
+        self.attach_pending_subtitles();
+        let (mut audio, mut subtitles) = self.player.tracks_both();
+        self.apply_track_preference(TrackKind::Audio, &mut audio);
+        self.apply_track_preference(TrackKind::Subtitles, &mut subtitles);
+        (audio, subtitles)
     }
 }
 
@@ -554,7 +687,7 @@ pub async fn media_player_open(app: AppHandle, request: PlaybackRequest) -> Resu
             (None, None) => {}
         }
     }
-    let source = VideoSource::resolve(&request, &app.state::<ConfigState>()).await?;
+    let mut source = VideoSource::resolve(&request, &app.state::<ConfigState>()).await?;
     let key = serde_json::to_string(&("media", &request.source_id, &request.item_id))
         .map_err(|e| e.to_string())?;
     let track_key = serde_json::to_string(&(
@@ -576,14 +709,25 @@ pub async fn media_player_open(app: AppHandle, request: PlaybackRequest) -> Resu
                 .collect()
         })
     };
-    let resume = state
-        .history
-        .entries
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&key)
-        .map_or(request.resume_seconds, |progress| progress.seconds)
-        .max(0.0);
+    let resume = {
+        let entries = state.history.entries.lock().map_err(|e| e.to_string())?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        match entries.get(&key) {
+            Some(progress)
+                if source.server.is_some()
+                    && request.resume_seconds > progress.seconds + 15.0
+                    && now_ms.saturating_sub(progress.updated_at) > 60_000 =>
+            {
+                request.resume_seconds
+            }
+            Some(progress) => progress.seconds,
+            None => request.resume_seconds,
+        }
+        .max(0.0)
+    };
     let library = app
         .path()
         .resource_dir()
@@ -594,7 +738,8 @@ pub async fn media_player_open(app: AppHandle, request: PlaybackRequest) -> Resu
         let mut current = state.session.lock().map_err(|e| e.to_string())?;
         if let Some(current) = current.as_mut() {
             let status = current.poll();
-            current.remember(&state.history)?;
+            current.remember(&state.history, true)?;
+            current.dispatch_server_report(true, true, true);
             let was_playing = status.phase == PlayerPhase::Playing;
             if was_playing {
                 current.player.set_paused(true);
@@ -604,6 +749,12 @@ pub async fn media_player_open(app: AppHandle, request: PlaybackRequest) -> Resu
             false
         }
     };
+    let pending_subtitles = std::mem::take(&mut source.external_subtitles);
+    let server_report = source.server.take().map(|server| ServerPlaybackTarget {
+        server,
+        item_id: request.item_id.clone(),
+        last_reported: Instant::now() - Duration::from_secs(15),
+    });
     let opened = tauri::async_runtime::spawn_blocking(move || {
         let lib = LIBVLC
             .get_or_init(|| LibVlc::load(&library))
@@ -617,11 +768,14 @@ pub async fn media_player_open(app: AppHandle, request: PlaybackRequest) -> Resu
             key,
             is_episode: request.is_episode,
             position: None,
+            duration: None,
             last_saved: Instant::now(),
             ended: false,
             completion_saved: false,
             track_key,
             pending_tracks,
+            pending_subtitles,
+            server_report,
         })
     })
     .await
@@ -688,12 +842,38 @@ pub fn media_player_status(
         || (!session.ended && session.last_saved.elapsed() >= Duration::from_secs(5))
     {
         session.last_saved = Instant::now();
-        match session.remember(&state.history) {
+        match session.remember(&state.history, false) {
             Ok(()) => session.completion_saved = session.ended,
             Err(error) => eprintln!("{error}"),
         }
     }
+    if matches!(
+        status.phase,
+        PlayerPhase::Playing | PlayerPhase::Paused | PlayerPhase::Ended
+    ) {
+        session.dispatch_server_report(
+            status.phase == PlayerPhase::Paused,
+            session.ended,
+            session.ended,
+        );
+    }
     Ok(Some(status))
+}
+
+#[tauri::command]
+pub fn media_player_set_rate(
+    state: State<'_, MediaPlayerState>,
+    rate: f32,
+) -> Result<f32, String> {
+    if !rate.is_finite() {
+        return Err("无效的播放倍速".into());
+    }
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let session = session
+        .as_mut()
+        .filter(|session| !session.ended)
+        .ok_or("影片尚未开始播放")?;
+    session.player.set_rate(rate)
 }
 
 #[derive(Serialize)]
@@ -711,10 +891,13 @@ pub fn media_player_options(
     Ok(session
         .as_mut()
         .filter(|session| !session.ended)
-        .map(|session| PlayerOptions {
-            audio: session.tracks(TrackKind::Audio),
-            subtitles: session.tracks(TrackKind::Subtitles),
-            chapters: session.player.chapters(),
+        .map(|session| {
+            let (audio, subtitles) = session.tracks_both();
+            PlayerOptions {
+                audio,
+                subtitles,
+                chapters: session.player.chapters(),
+            }
         }))
 }
 
@@ -811,7 +994,8 @@ pub fn media_player_control(
             }
             session.player.set_paused(true);
             session.ended = true;
-            session.remember(&state.history)?;
+            session.remember(&state.history, true)?;
+            session.dispatch_server_report(true, true, true);
             session.completion_saved = true;
         }
     }
@@ -825,7 +1009,8 @@ pub async fn media_player_close(app: AppHandle) -> Result<(), String> {
     let session = state.session.lock().map_err(|e| e.to_string())?.take();
     let result = if let Some(mut session) = session {
         session.poll();
-        let result = session.remember(&state.history);
+        let result = session.remember(&state.history, true);
+        session.dispatch_server_report(true, true, true);
         tauri::async_runtime::spawn_blocking(move || drop(session))
             .await
             .map_err(|e| e.to_string())?;
@@ -851,14 +1036,44 @@ pub async fn media_player_close(app: AppHandle) -> Result<(), String> {
     result
 }
 
+/// Synchronously closes an active player session when hiding BigScreen to the system tray.
+pub fn close_for_tray(app: &AppHandle) {
+    let state = app.state::<MediaPlayerState>();
+    let taken = state.session.lock().ok().and_then(|mut s| s.take());
+    let Some(mut session) = taken else {
+        return;
+    };
+    session.poll();
+    if let Err(error) = session.remember(&state.history, true) {
+        eprintln!("{error}");
+    }
+    session.dispatch_server_report(true, true, true);
+    tauri::async_runtime::spawn_blocking(move || drop(session));
+    if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
+        if *mode == InputMode::MediaPlayer {
+            *mode = InputMode::UiNav;
+        }
+    }
+    if let Ok(mut active) = app.state::<ProcessTracker>().active.lock() {
+        if active
+            .as_ref()
+            .is_some_and(|info| info.kind == "media-player")
+        {
+            *active = None;
+        }
+    }
+    let _ = app.emit_to("main", "media:closed", ());
+}
+
 pub fn remember_before_exit(app: &AppHandle) {
     let state = app.state::<MediaPlayerState>();
     if let Ok(mut session) = state.session.lock() {
         if let Some(session) = session.as_mut() {
             session.poll();
-            if let Err(error) = session.remember(&state.history) {
+            if let Err(error) = session.remember(&state.history, true) {
                 eprintln!("{error}");
             }
+            session.dispatch_server_report(true, true, true);
         }
     };
 }
@@ -956,6 +1171,15 @@ mod tests {
         let replay = WatchHistory::new(dir.path()).entries.lock().unwrap()[key];
         assert_eq!(replay.seconds, 32.0);
         assert!(replay.played);
+    }
+
+    #[test]
+    fn auto_marks_watched_near_end_only_for_long_videos() {
+        assert!(!is_near_completion(50.0, Some(60.0)));
+        assert!(!is_near_completion(1000.0, Some(3600.0)));
+        assert!(is_near_completion(3320.0, Some(3600.0))); // > 92%
+        assert!(is_near_completion(1420.0, Some(1500.0))); // <= 90s remaining
+        assert!(!is_near_completion(100.0, None));
     }
 
     #[test]

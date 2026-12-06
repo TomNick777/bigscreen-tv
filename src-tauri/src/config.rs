@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -142,6 +142,8 @@ pub struct AppConfig {
     pub display_settings: DisplaySettings,
     pub tools: ToolPaths,
     pub custom_games: Vec<CustomGame>,
+    #[serde(default)]
+    pub favorite_games: Vec<String>,
     pub streaming_hosts: Vec<StreamingHost>,
     pub media_servers: Vec<MediaServer>,
     pub network_shares: Vec<NetworkShare>,
@@ -166,6 +168,7 @@ impl Default for AppConfig {
             display_settings: DisplaySettings::default(),
             tools: ToolPaths::default(),
             custom_games: Vec::new(),
+            favorite_games: Vec::new(),
             streaming_hosts: Vec::new(),
             media_servers: Vec::new(),
             network_shares: Vec::new(),
@@ -329,18 +332,6 @@ pub fn save_config(
             config.shared_config_updated_at,
         );
     }
-    if host_changed {
-        let host_enabled = config.host_enabled;
-        let engine_app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let engine = engine_app.state::<crate::host_engine::HostEngineState>();
-            if host_enabled {
-                let _ = engine.ensure_running(&engine_app).await;
-            } else {
-                engine.stop().await;
-            }
-        });
-    }
     if shared_changed && config.auto_sync_config {
         peer_state.push_shared_config_to_peers(app);
     }
@@ -424,5 +415,17 @@ mod tests {
         assert!(local.host_enabled);
         assert_eq!(local.display_settings.tv_monitor_name.as_deref(), Some("DISPLAY2"));
         assert_eq!(local.tools.moonlight_path.as_deref(), Some("C:\\Moonlight.exe"));
+    }
+
+    #[test]
+    fn favorite_games_defaults_empty_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.favorite_games.is_empty());
+
+        let mut cfg = AppConfig::default();
+        cfg.favorite_games = vec!["steam_1091500".into(), "custom_1".into()];
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.favorite_games, vec!["steam_1091500", "custom_1"]);
     }
 }

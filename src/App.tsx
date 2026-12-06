@@ -1,13 +1,13 @@
 import { gameKey, mediaKey, recordActivity } from "./utils/activity";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Film, Gamepad2, Home, Monitor, Settings, Tv, Wifi } from "lucide-react";
+import { Download, Film, Gamepad2, Home, Monitor, Settings, Smartphone, Tv, Wifi } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api, clearMediaLibraryCache, isTauriEnv } from "./api/tauri";
 import { dispatchBackAction, stepSecondaryNav } from "./hooks/useSecondaryNav";
 import { useTvInput } from "./hooks/useTvInput";
 import { useStreaming } from "./hooks/useStreaming";
-import type { AppConfig, ConfigSyncedEvent, GameEntry, MediaItem, PendingTrustRequest, PlaybackSelection, StreamingHost, TabId, TrustResultEvent, TvAction, WatchProgress } from "./types";
+import type { AppConfig, ConfigSyncedEvent, GameEntry, MediaItem, PendingTrustRequest, PlaybackSelection, RemoteNavigation, StreamingHost, TabId, TrustResultEvent, TvAction, WatchProgress } from "./types";
 import { findNextFocusable } from "./utils/spatialNav";
 import { mediaSources } from "./utils/mediaLibrary";
 import { tvSound } from "./utils/sound";
@@ -18,6 +18,7 @@ import { MediaView } from "./views/MediaView";
 import { NasPlayer } from "./views/NasPlayer";
 import { clearPosterCache } from "./views/MediaPoster";
 import { SettingsView } from "./views/SettingsView";
+import { useMobileRemote } from "./views/MobilePairing";
 import { StreamingView } from "./views/StreamingView";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 
@@ -29,6 +30,9 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: "video", label: "在线视频", icon: <Tv size={18} /> },
   { id: "settings", label: "设置", icon: <Settings size={18} /> },
 ];
+const streamRetryIndex = 1000000;
+const streamDetailsIndex = streamRetryIndex + 1;
+const streamDismissIndex = streamRetryIndex + 2;
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>("home");
@@ -49,7 +53,10 @@ export const App: React.FC = () => {
   const trustResponseInFlight = useRef(false);
   const [playback, setPlayback] = useState<(PlaybackSelection & { alreadyOpen?: boolean }) | null>(null);
   const [watchProgress, setWatchProgress] = useState<WatchProgress>({});
+  const [remoteSearch, setRemoteSearch] = useState<{ query: string } | null>(null);
+  const remote = useMobileRemote();
   const content = useRef<HTMLElement>(null);
+  const lastFocusScrollAt = useRef(0);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -68,11 +75,17 @@ export const App: React.FC = () => {
   useEffect(() => {
     refreshWatchProgress();
     if (!isTauriEnv()) return;
-    const subscription = listen("media:closed", () => {
+    const subClosed = listen("media:closed", () => {
       refreshWatchProgress();
       setPlayback(null);
     });
-    return () => { void subscription.then(unlisten => unlisten()); };
+    const subProgress = listen("media:progress-updated", () => {
+      refreshWatchProgress();
+    });
+    return () => {
+      void subClosed.then(unlisten => unlisten());
+      void subProgress.then(unlisten => unlisten());
+    };
   }, [refreshWatchProgress]);
 
   useEffect(() => {
@@ -116,14 +129,15 @@ export const App: React.FC = () => {
     };
     updateClock();
     const timer = setInterval(updateClock, 15000);
-    const refreshPads = () => api.getGamepadCount().then(setGamepadCount).catch((error) => {
+    void api.getGamepadCount().then(setGamepadCount).catch((error) => {
       console.warn("Could not read gamepad count", error);
     });
-    void refreshPads();
-    const padTimer = setInterval(refreshPads, 3000);
+    const padSub = isTauriEnv()
+      ? listen<number>("gamepad:count", (event) => setGamepadCount(event.payload))
+      : null;
     return () => {
       clearInterval(timer);
-      clearInterval(padTimer);
+      if (padSub) void padSub.then((unlisten) => unlisten());
     };
   }, [loadConfig, notify]);
 
@@ -186,7 +200,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     const el = document.querySelector(`[data-tv-idx="${bodyFocusIdx}"]`);
     if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+      const now = performance.now();
+      const behavior = now - lastFocusScrollAt.current < 220 ? "auto" : "smooth";
+      lastFocusScrollAt.current = now;
+      el.scrollIntoView({ behavior, block: "nearest", inline: "center" });
     }
   }, [bodyFocusIdx, activeTab]);
 
@@ -195,7 +212,27 @@ export const App: React.FC = () => {
     setActiveTab(tab);
     setBodyFocusIdx(0);
     setBackdropUrl(null);
+    if (tab !== "media") setRemoteSearch(null);
   }, []);
+
+  const saveStreamingHost = useCallback(async (host: StreamingHost) => {
+    const current = await api.getConfig();
+    const savedHost = current.streaming_hosts.find(existing => existing.id === host.id);
+    const hosts = savedHost
+      ? current.streaming_hosts.map(existing => existing.id === host.id ? { ...existing, apps: host.apps } : existing)
+      : [...current.streaming_hosts, host];
+    if (savedHost && JSON.stringify(savedHost.apps) === JSON.stringify(host.apps)) return;
+    setConfig(await api.saveConfig({ ...current, streaming_hosts: hosts }, current));
+  }, []);
+  const streaming = useStreaming(saveStreamingHost);
+  const streamStatus = streaming.status;
+  const [streamMessage, streamLog] = streamStatus?.message.split(" [Moonlight: ") ?? [];
+  const streamFailed = !!streamStatus && !streamStatus.pending;
+  useEffect(() => {
+    if (streamFailed) {
+      setBodyFocusIdx(streamStatus?.retry ? streamRetryIndex : streamDismissIndex);
+    }
+  }, [streamFailed, streamStatus?.retry]);
 
   const handleAction = useCallback(
     (action: TvAction) => {
@@ -232,7 +269,7 @@ export const App: React.FC = () => {
       }
       if (action === "menu") {
         tvSound.confirm(soundOn);
-        api.toggleOverlay(true);
+        void api.toggleOverlay(true);
         return;
       }
       if (action === "tab_prev" || action === "tab_next") {
@@ -271,6 +308,20 @@ export const App: React.FC = () => {
         return;
       }
       if (action === "back") {
+        if (streamStatus) {
+          if (streamStatus.pending && streamStatus.cancelable) {
+            tvSound.back(soundOn);
+            setBodyFocusIdx(0);
+            streaming.cancel();
+            return;
+          }
+          if (streamFailed) {
+            tvSound.back(soundOn);
+            setBodyFocusIdx(0);
+            streaming.dismiss();
+            return;
+          }
+        }
         if (dispatchBackAction()) {
           tvSound.back(soundOn);
           return;
@@ -299,21 +350,42 @@ export const App: React.FC = () => {
         currentEl?.click();
       }
     },
-    [activeTab, bodyFocusIdx, config?.ui_sounds, handleRespondTrust, notify, playback, showShortcuts, switchTab, trustModalAcceptFocus, trustRequests]
+    [activeTab, bodyFocusIdx, config?.ui_sounds, handleRespondTrust, notify, playback, showShortcuts, streamFailed, streamStatus, streaming, switchTab, trustModalAcceptFocus, trustRequests]
   );
 
   useTvInput(handleAction, !playback);
 
-  const saveStreamingHost = useCallback(async (host: StreamingHost) => {
-    const current = await api.getConfig();
-    const savedHost = current.streaming_hosts.find(existing => existing.id === host.id);
-    const hosts = savedHost
-      ? current.streaming_hosts.map(existing => existing.id === host.id ? { ...existing, apps: host.apps } : existing)
-      : [...current.streaming_hosts, host];
-    if (savedHost && JSON.stringify(savedHost.apps) === JSON.stringify(host.apps)) return;
-    setConfig(await api.saveConfig({ ...current, streaming_hosts: hosts }, current));
+  const remoteNavigation = useRef<(command: RemoteNavigation) => void>(() => {});
+  remoteNavigation.current = command => {
+    if (!config || playback || trustRequests.length) return;
+    if (showShortcuts) {
+      if (command.action === "back") {
+        tvSound.back(config.ui_sounds);
+        setShowShortcuts(false);
+      }
+      return;
+    }
+    if (command.action === "search") {
+      tvSound.nav(config.ui_sounds);
+      switchTab("media");
+      setRemoteSearch({ query: command.query });
+      return;
+    }
+    const { action } = command;
+    if (action === "home" || action === "games" || action === "streaming" || action === "media" || action === "video") {
+      tvSound.nav(config.ui_sounds);
+      if (action !== activeTab) switchTab(action);
+    } else if (activeTab === "settings" && action !== "back") {
+      notify("设置页暂不支持手机遥控，请先在手机上切换至首页、游戏、串流、影视或视频");
+    } else {
+      handleAction(action);
+    }
+  };
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    const subscription = listen<RemoteNavigation>("remote:action", event => remoteNavigation.current(event.payload));
+    return () => { void subscription.then(unlisten => unlisten()); };
   }, []);
-  const streaming = useStreaming(saveStreamingHost);
 
   const handleSaveConfig = async (next: AppConfig, previous = config) => {
     try {
@@ -381,6 +453,24 @@ export const App: React.FC = () => {
         </div>
 
         <div className="tv-status-cluster">
+          {remote.pairing && (
+            <button
+              type="button"
+              className="tv-topbar-badge is-active"
+              onClick={() => switchTab("settings")}
+            >
+              <Smartphone size={14} /> 手机遥控中
+            </button>
+          )}
+          {appUpdate.availableVersion && (
+            <button
+              type="button"
+              className="tv-topbar-badge"
+              onClick={() => switchTab("settings")}
+            >
+              <Download size={14} /> 新版本 v{appUpdate.availableVersion}
+            </button>
+          )}
           <span className="tv-status-badge">
             <Gamepad2 size={16} color={gamepadCount > 0 ? "#34d399" : "#94a3b8"} />
             {gamepadCount > 0 ? `${gamepadCount} 手柄已连接` : "未连接手柄 · 键鼠模式"}
@@ -394,22 +484,44 @@ export const App: React.FC = () => {
       </header>
 
       <main className="tv-content" ref={content}>
-        {streaming.status && (
-          <div className="tv-panel tv-page-heading stream-progress">
-            <span role="status">{streaming.status.message}</span>
-            {(streaming.status.cancelable || streaming.status.retry) && (
-              <button type="button" data-tv-idx={1000000}
-                className={`tv-btn ${bodyFocusIdx === 1000000 ? "focused" : ""}`}
-                onMouseEnter={() => setBodyFocusIdx(1000000)}
-                onFocus={() => setBodyFocusIdx(1000000)}
-                onClick={() => {
-                  setBodyFocusIdx(0);
-                  (streaming.status?.retry ?? streaming.cancel)();
-                }}>
-                {streaming.status.pending ? "取消连接" : "重试串流"}
-              </button>
+        {streamStatus && (
+          <section className="tv-panel stream-progress" aria-label="串流连接诊断">
+            <div className="stream-progress-header">
+              <strong>{streamStatus.target}</strong>
+              <span>{streamFailed ? `连接失败 · ${streamStatus.phase}` : streamStatus.phase}</span>
+            </div>
+            <p role={streamFailed ? "alert" : "status"}>{streamMessage}</p>
+            {streamStatus.hint && <p>{streamStatus.hint}</p>}
+            {streamStatus.steps.length > 1 && <p className="stream-progress-path">{streamStatus.steps.join(" → ")}</p>}
+            {streamFailed && streamLog && (
+              <details className="stream-progress-details">
+                <summary data-tv-idx={streamDetailsIndex} tabIndex={0}
+                  className={`tv-btn ${bodyFocusIdx === streamDetailsIndex ? "focused" : ""}`}
+                  onMouseEnter={() => setBodyFocusIdx(streamDetailsIndex)}
+                  onFocus={() => setBodyFocusIdx(streamDetailsIndex)}>Moonlight 日志</summary>
+                <pre>{streamLog.replace(/\]$/, "").split(" | ").join("\n")}</pre>
+              </details>
             )}
-          </div>
+            <div className="tv-page-actions">
+              {(streamStatus.cancelable || streamStatus.retry) && (
+                <button type="button" data-tv-idx={streamRetryIndex}
+                  className={`tv-btn ${bodyFocusIdx === streamRetryIndex ? "focused" : ""}`}
+                  onMouseEnter={() => setBodyFocusIdx(streamRetryIndex)}
+                  onFocus={() => setBodyFocusIdx(streamRetryIndex)}
+                  onClick={() => {
+                    setBodyFocusIdx(0);
+                    (streamStatus.retry ?? streaming.cancel)();
+                  }}>
+                  {streamStatus.pending ? "取消连接" : "重试串流"}
+                </button>
+              )}
+              {streamFailed && <button type="button" data-tv-idx={streamDismissIndex}
+                className={`tv-btn ${bodyFocusIdx === streamDismissIndex ? "focused" : ""}`}
+                onMouseEnter={() => setBodyFocusIdx(streamDismissIndex)}
+                onFocus={() => setBodyFocusIdx(streamDismissIndex)}
+                onClick={() => { setBodyFocusIdx(0); streaming.dismiss(); }}>关闭诊断</button>}
+            </div>
+          </section>
         )}
         {activeTab === "home" && (
           <HomeView
@@ -430,6 +542,7 @@ export const App: React.FC = () => {
           <GamesView
             focusIndex={bodyFocusIdx}
             games={games}
+            favoriteGameIds={config.favorite_games ?? []}
             onFocus={setBodyFocusIdx}
             onScanSteam={async () => {
               const scanned = await api.scanSteamGames();
@@ -437,15 +550,50 @@ export const App: React.FC = () => {
               notify(`已扫描到 ${scanned.length} 款游戏`);
             }}
             onLaunchGame={handleLaunchGame}
-            onAddCustomGame={async (name, exePath, args) => {
-              await api.addCustomGame(name, exePath, args);
-              const scanned = await api.scanSteamGames();
-              setGames(scanned);
-              notify(`已添加游戏：${name}`);
+            onAddCustomGame={async (name, exePath, args, coverUrl) => {
+              const added = await api.addCustomGame(name, exePath, args, coverUrl);
+              setGames((prev) =>
+                [
+                  ...prev,
+                  {
+                    id: added.id,
+                    name: added.name,
+                    source: "custom" as const,
+                    launch_target: added.exe_path,
+                    args: added.args,
+                    cover_url: added.cover_url,
+                  },
+                ].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+              );
+              notify(`已添加游戏：${added.name}`);
+            }}
+            onUpdateCustomGame={async (id, name, exePath, args, coverUrl) => {
+              const updated = await api.updateCustomGame(id, name, exePath, args, coverUrl);
+              setGames((prev) =>
+                prev
+                  .map((g) =>
+                    g.id === id
+                      ? {
+                          ...g,
+                          name: updated.name,
+                          launch_target: updated.exe_path,
+                          args: updated.args,
+                          cover_url: updated.cover_url,
+                        }
+                      : g
+                  )
+                  .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+              );
+              notify(`已更新游戏：${updated.name}`);
             }}
             onRemoveCustomGame={async (id) => {
               await api.removeCustomGame(id);
-              setGames(await api.scanSteamGames());
+              setGames((prev) => prev.filter((g) => g.id !== id));
+              notify("已移除自定义游戏");
+            }}
+            onToggleFavoriteGame={async (gameId) => {
+              const favorites = await api.toggleFavoriteGame(gameId);
+              setConfig((prev) => (prev ? { ...prev, favorite_games: favorites } : prev));
             }}
             onBackdropChange={setBackdropUrl}
           />
@@ -467,6 +615,7 @@ export const App: React.FC = () => {
             focusIndex={bodyFocusIdx}
             config={config}
             watchProgress={watchProgress}
+            remoteSearch={remoteSearch}
             onFocus={setBodyFocusIdx}
             onBackdropChange={setBackdropUrl}
             onPlayMedia={playMedia}
@@ -484,6 +633,7 @@ export const App: React.FC = () => {
         {activeTab === "settings" && (
           <SettingsView
             appUpdate={appUpdate}
+            remote={remote}
             focusIndex={bodyFocusIdx}
             config={config}
             onFocus={setBodyFocusIdx}

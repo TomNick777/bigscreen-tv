@@ -88,6 +88,7 @@ export interface AppConfig {
   display_settings: DisplaySettings;
   tools: ToolPaths;
   custom_games: CustomGame[];
+  favorite_games?: string[];
   streaming_hosts: StreamingHost[];
   media_servers: MediaServer[];
   network_shares: NetworkShare[];
@@ -180,6 +181,7 @@ export interface MediaPlayerStatus {
   seconds: number | null;
   duration: number | null;
   seekable: boolean;
+  playback_rate?: number;
 }
 
 export type MediaPlayerAction = "pause" | "seek" | "seek_relative" | "subtitles" | "audio" | "skip_credits";
@@ -234,6 +236,7 @@ export interface TmdbSearchResult {
 }
 
 export interface MediaScrapeProgress {
+  share_id?: string;
   files: number;
   total: number;
   completed: number;
@@ -360,9 +363,14 @@ export interface TrustResultEvent {
 }
 
 export interface StreamStatusEvent {
+  attempt_id: number | null;
   host: string;
   app_name: string | null;
-  stage: "launching" | "window_ready" | "exited" | "failed";
+  stage: "tools" | "host_check" | "app_list" | "pairing" | "launching" | "waiting_video" | "window_ready" | "exited" | "failed";
   message: string;
   window_ready: boolean;
 }
+
+export type RemoteNavigation =
+  | { action: "up" | "down" | "left" | "right" | "confirm" | "back" | "home" | "games" | "streaming" | "media" | "video" }
+  | { action: "search"; query: string };

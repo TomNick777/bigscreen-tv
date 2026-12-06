@@ -17,7 +17,7 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, "index.html"),
         overlay: resolve(__dirname, "overlay.html"),
-        mobileSettings: resolve(__dirname, "mobile-settings.html"),
+        mobileRemote: resolve(__dirname, "mobile-remote.html"),
       },
     },
   },

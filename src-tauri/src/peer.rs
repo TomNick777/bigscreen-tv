@@ -13,20 +13,23 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const PEER_SERVICE_TYPE: &str = "_bigscreen._tcp.local.";
+const NVSTREAM_SERVICE_TYPE: &str = "_nvstream._tcp.local.";
 const DEFAULT_PEER_PORT: u16 = 47890;
 const TRUST_REQUEST_TTL_SECS: i64 = 120;
 
@@ -188,6 +191,7 @@ pub struct PeerSyncResult {
 #[derive(Debug, Clone)]
 enum TrustDecision {
     Pending,
+    Preparing,
     Accepted { peer_token: String },
     Rejected,
 }
@@ -217,6 +221,9 @@ struct PeerInner {
     lan_ip: Mutex<Option<Ipv4Addr>>,
     mac_address: Mutex<Option<String>>,
     mdns: Mutex<Option<ServiceDaemon>>,
+    nvstream_hosts: Mutex<BTreeMap<Ipv4Addr, streaming::DiscoveredHost>>,
+    nvstream_fullname_to_ips: Mutex<HashMap<String, Vec<Ipv4Addr>>>,
+    nvstream_browsing: AtomicBool,
 }
 
 fn now_unix() -> i64 {
@@ -338,8 +345,23 @@ impl PeerState {
                 lan_ip: Mutex::new(lan_ip),
                 mac_address: Mutex::new(mac_address),
                 mdns: Mutex::new(None),
+                nvstream_hosts: Mutex::new(BTreeMap::new()),
+                nvstream_fullname_to_ips: Mutex::new(HashMap::new()),
+                nvstream_browsing: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub fn is_nvstream_browsing(&self) -> bool {
+        self.inner.nvstream_browsing.load(Ordering::Acquire)
+    }
+
+    pub fn discovered_streaming_hosts(&self) -> Vec<streaming::DiscoveredHost> {
+        self.inner
+            .nvstream_hosts
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn local_info(&self, host_enabled: bool) -> LocalPeerInfo {
@@ -437,7 +459,10 @@ impl PeerState {
     pub fn pending_requests(&self) -> Vec<PendingTrustRequest> {
         let now = now_unix();
         let mut map = self.inner.inbound_trust.lock().unwrap();
-        map.retain(|_, entry| now - entry.request.created_at <= TRUST_REQUEST_TTL_SECS);
+        map.retain(|_, entry| {
+            matches!(entry.decision, TrustDecision::Preparing)
+                || now - entry.request.created_at <= TRUST_REQUEST_TTL_SECS
+        });
         let mut items: Vec<PendingTrustRequest> = map
             .values()
             .filter(|e| matches!(e.decision, TrustDecision::Pending))
@@ -584,7 +609,7 @@ fn merge_media_extras(
         let _ = app.emit("settings:changed", ());
     }
     if progress_changed {
-        let _ = app.emit("media:closed", ());
+        let _ = app.emit("media:progress-updated", ());
     }
     Ok((manual_changed || scrape_changed, progress_changed))
 }
@@ -909,7 +934,10 @@ async fn handle_trust_request(
     {
         let mut map = state.inner.inbound_trust.lock().unwrap();
         let now = now_unix();
-        map.retain(|_, entry| now - entry.request.created_at <= TRUST_REQUEST_TTL_SECS);
+        map.retain(|_, entry| {
+            matches!(entry.decision, TrustDecision::Preparing)
+                || now - entry.request.created_at <= TRUST_REQUEST_TTL_SECS
+        });
         if map.contains_key(&payload.request_id) || map.len() >= 32 {
             return (StatusCode::TOO_MANY_REQUESTS, "too many device requests").into_response();
         }
@@ -979,7 +1007,9 @@ async fn handle_trust_status(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if now_unix() - entry.request.created_at > TRUST_REQUEST_TTL_SECS {
+    if !matches!(entry.decision, TrustDecision::Preparing)
+        && now_unix() - entry.request.created_at > TRUST_REQUEST_TTL_SECS
+    {
         map.remove(&request_id);
         return StatusCode::GONE.into_response();
     }
@@ -987,6 +1017,12 @@ async fn handle_trust_status(
     let resp = match &entry.decision {
         TrustDecision::Pending => TrustStatusResponse {
             status: "pending".to_string(),
+            peer_token: None,
+            device_name: None,
+            mac: None,
+        },
+        TrustDecision::Preparing => TrustStatusResponse {
+            status: "preparing".to_string(),
             peer_token: None,
             device_name: None,
             mac: None,
@@ -1170,6 +1206,17 @@ async fn handle_prepare_stream_pair(
         return (StatusCode::FORBIDDEN, "对方尚未开启“允许被串流”").into_response();
     }
     let engine = state.app.state::<crate::host_engine::HostEngineState>();
+    let status = match engine.ensure_running(&state.app).await {
+        Ok(st) => st,
+        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
+    };
+    if !status.managed_by_us {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "检测到系统级 Apollo/Sunshine 服务占用了 47990 端口，无法使用本机托管凭据自动配对。请在串流页点击「接管串流服务」。",
+        )
+            .into_response();
+    }
     engine
         .clear_pending_pairings_for_ip(&state.app, &conn.addr.ip().to_string())
         .await;
@@ -1459,6 +1506,94 @@ pub fn start(app: AppHandle) {
                     }
                 });
             }
+
+            if let Ok(nv_receiver) = daemon.browse(NVSTREAM_SERVICE_TYPE) {
+                inner.nvstream_browsing.store(true, Ordering::Release);
+                let nv_inner = inner.clone();
+                let nv_app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    while let Ok(event) = nv_receiver.recv_async().await {
+                        match event {
+                            ServiceEvent::ServiceResolved(service) => {
+                                let local_addresses: HashSet<IpAddr> = if_addrs::get_if_addrs()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|iface| iface.ip())
+                                    .collect();
+                                let name = service
+                                    .fullname
+                                    .strip_suffix(NVSTREAM_SERVICE_TYPE)
+                                    .unwrap_or(&service.fullname)
+                                    .trim_end_matches('.')
+                                    .to_string();
+                                let mut added_ips = Vec::new();
+                                let mut changed = false;
+                                let snapshot = {
+                                    let mut hosts = nv_inner.nvstream_hosts.lock().unwrap();
+                                    for ip in service.get_addresses_v4() {
+                                        if !ip.is_loopback()
+                                            && !local_addresses.contains(&IpAddr::V4(ip))
+                                        {
+                                            added_ips.push(ip);
+                                            let entry = streaming::DiscoveredHost {
+                                                name: name.clone(),
+                                                ip: ip.to_string(),
+                                            };
+                                            if hosts.get(&ip) != Some(&entry) {
+                                                hosts.insert(ip, entry);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    if changed {
+                                        Some(hosts.values().cloned().collect::<Vec<_>>())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if !added_ips.is_empty() {
+                                    nv_inner
+                                        .nvstream_fullname_to_ips
+                                        .lock()
+                                        .unwrap()
+                                        .insert(service.fullname.clone(), added_ips);
+                                }
+                                if let Some(list) = snapshot {
+                                    let _ = nv_app.emit("streaming:hosts-updated", list);
+                                }
+                            }
+                            ServiceEvent::ServiceRemoved(_, fullname) => {
+                                let removed_ips = nv_inner
+                                    .nvstream_fullname_to_ips
+                                    .lock()
+                                    .unwrap()
+                                    .remove(&fullname);
+                                if let Some(ips) = removed_ips {
+                                    let snapshot = {
+                                        let mut hosts = nv_inner.nvstream_hosts.lock().unwrap();
+                                        let mut changed = false;
+                                        for ip in ips {
+                                            if hosts.remove(&ip).is_some() {
+                                                changed = true;
+                                            }
+                                        }
+                                        if changed {
+                                            Some(hosts.values().cloned().collect::<Vec<_>>())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(list) = snapshot {
+                                        let _ = nv_app.emit("streaming:hosts-updated", list);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    nv_inner.nvstream_browsing.store(false, Ordering::Release);
+                });
+            }
         }
 
         let server_state = HttpServerState {
@@ -1612,7 +1747,10 @@ pub(crate) async fn request_peer_trust_with_state(
     let status_url = format!("https://{ip}:{port}/peer/v1/trust/status/{request_id}");
     let result_request_id = request_id.clone();
     tauri::async_runtime::spawn(async move {
-        for _ in 0..60 {
+        let mut remaining_polls: u32 = 60;
+        let mut preparing_extended = false;
+        while remaining_polls > 0 {
+            remaining_polls -= 1;
             tokio::time::sleep(Duration::from_secs(2)).await;
             let resp = match pinned_client
                 .get(&status_url)
@@ -1621,12 +1759,31 @@ pub(crate) async fn request_peer_trust_with_state(
                 .await
             {
                 Ok(r) if r.status().is_success() => r,
+                Ok(r) if r.status() == StatusCode::NOT_FOUND || r.status() == StatusCode::GONE => {
+                    let _ = poll_app.emit(
+                        "peer:trust-result",
+                        TrustResultEvent {
+                            request_id: result_request_id,
+                            node_id,
+                            device_name: device_name.clone(),
+                            accepted: false,
+                            message: format!("{device_name} 的连接邀请已过期或取消，请重试"),
+                        },
+                    );
+                    return;
+                }
                 _ => continue,
             };
             let Ok(body) = resp.json::<serde_json::Value>().await else {
                 continue;
             };
             match body["status"].as_str() {
+                Some("preparing") => {
+                    if !preparing_extended {
+                        preparing_extended = true;
+                        remaining_polls = remaining_polls.max(90);
+                    }
+                }
                 Some("accepted") => {
                     if let Some(peer_token) = body["peer_token"].as_str() {
                         let remote_name = body["device_name"]
@@ -1751,8 +1908,9 @@ pub(crate) fn respond_peer_trust_with_state(
     {
         let mut map = peer_state.inner.inbound_trust.lock().map_err(|e| e.to_string())?;
         let entry = map.get_mut(&request_id).ok_or("该连接邀请已过期或不存在")?;
-        if now_unix() - entry.request.created_at > TRUST_REQUEST_TTL_SECS
-            || !matches!(entry.decision, TrustDecision::Pending)
+        let is_preparing = matches!(entry.decision, TrustDecision::Preparing);
+        if (!is_preparing && now_unix() - entry.request.created_at > TRUST_REQUEST_TTL_SECS)
+            || !(matches!(entry.decision, TrustDecision::Pending) || is_preparing)
         {
             return Err("该连接邀请已处理或过期".to_string());
         }
@@ -1799,7 +1957,26 @@ pub(crate) async fn respond_peer_trust_for_app(
         .find(|req| req.request_id == request_id)
         .ok_or("该连接邀请已处理或过期")?;
     if accept && request.stream_only {
-        crate::host_engine::prepare_host_for_stream_request(app).await?;
+        {
+            let mut map = peer_state.inner.inbound_trust.lock().map_err(|e| e.to_string())?;
+            if let Some(entry) = map.get_mut(&request_id) {
+                entry.decision = TrustDecision::Preparing;
+            }
+        }
+        if let Err(err) = crate::host_engine::prepare_host_for_stream_request(app).await {
+            if let Ok(mut map) = peer_state.inner.inbound_trust.lock() {
+                if let Some(entry) = map.get_mut(&request_id) {
+                    entry.decision = TrustDecision::Pending;
+                    entry.request.created_at = now_unix();
+                }
+            }
+            return Err(err);
+        }
+        if let Ok(mut map) = peer_state.inner.inbound_trust.lock() {
+            if let Some(entry) = map.get_mut(&request_id) {
+                entry.request.created_at = now_unix();
+            }
+        }
     }
     respond_peer_trust_with_state(app, request_id, accept, &peer_state)
 }
@@ -1890,11 +2067,38 @@ fn generate_four_digit_pin() -> String {
     format!("{num:04}")
 }
 
+fn format_peer_connect_error(device_name: &str, err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("fingerprint mismatch") || lower.contains("invalidcertificate") {
+        return format!(
+            "对方设备（{device_name}）的加密证书已变更，请先解除互信后重新连接"
+        );
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return format!(
+            "连接 {device_name} 超时，请确认两台电脑在同一局域网且防火墙未拦截"
+        );
+    }
+    if lower.contains("connection refused")
+        || lower.contains("connect error")
+        || lower.contains("host unreachable")
+        || lower.contains("network unreachable")
+    {
+        return format!(
+            "无法连接 {device_name}，请确认对方已打开 BigScreen TV 且在同一局域网"
+        );
+    }
+    format!("连接 {device_name} 失败：{raw}")
+}
+
 async fn ensure_peer_ready_and_paired(
     app: &AppHandle,
     inner: &PeerInner,
     node_id: &str,
     moonlight: &str,
+    mut cancel_rx: Option<&mut watch::Receiver<u64>>,
+    on_stage: impl Fn(&str, &str),
 ) -> Result<(String, Vec<String>), String> {
     let (peer, ip, port) = resolve_trusted_peer_endpoint(inner, node_id)?;
     let pinned_client = inner
@@ -1903,18 +2107,29 @@ async fn ensure_peer_ready_and_paired(
     // A cached Moonlight pairing can outlive BigScreen trust and host permission.
     // Check both on the pinned peer before using even an existing pairing.
     let base = format!("https://{ip}:{port}/peer/v1");
-    let ping = pinned_client.get(format!("{base}/ping"))
-        .bearer_auth(&peer.outbound_token).send().await.map_err(|e| e.to_string())?;
+    let ping = pinned_client
+        .get(format!("{base}/ping"))
+        .bearer_auth(&peer.outbound_token)
+        .send()
+        .await
+        .map_err(|e| format_peer_connect_error(&peer.device_name, e))?;
     if ping.status() == StatusCode::UNAUTHORIZED || ping.status() == StatusCode::FORBIDDEN {
         inner.revoked_peers.lock().unwrap().insert(node_id.to_string());
         let _ = app.emit("peer:updated", ());
         return Err("对方已拒绝互信访问".into());
     }
-    ping.error_for_status().map_err(|e| e.to_string())?;
+    ping.error_for_status()
+        .map_err(|e| format_peer_connect_error(&peer.device_name, e))?;
     inner.revoked_peers.lock().unwrap().remove(node_id);
-    let info = pinned_client.get(format!("{base}/info")).send().await
-        .and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?
-        .json::<LocalPeerInfo>().await.map_err(|e| e.to_string())?;
+    let info = pinned_client
+        .get(format!("{base}/info"))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format_peer_connect_error(&peer.device_name, e))?
+        .json::<LocalPeerInfo>()
+        .await
+        .map_err(|e| format_peer_connect_error(&peer.device_name, e))?;
     if !info.host_enabled {
         if let Ok(mut discovered) = inner.discovered.lock() {
             if let Some(entry) = discovered.get_mut(node_id) {
@@ -1924,26 +2139,60 @@ async fn ensure_peer_ready_and_paired(
         let _ = app.emit("peer:updated", ());
         return Err("对方尚未开启“允许被串流”".into());
     }
-    match streaming::list_apps(moonlight, &ip).await {
+    if cancel_rx.as_ref().is_some_and(|rx| rx.has_changed().unwrap_or(false)) {
+        return Err("已取消串流连接".into());
+    }
+    // If host Apollo/Sunshine ports aren't listening yet, ask the host peer to ensure its
+    // managed engine is running before waiting up to 25s on Moonlight CLI `list`.
+    let prepare_url = format!("https://{ip}:{port}/peer/v1/stream/prepare-pair");
+    if !streaming::is_host_stream_reachable(&ip).await {
+        let prep = pinned_client
+            .post(&prepare_url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", peer.outbound_token))
+            .send()
+            .await
+            .map_err(|e| format_peer_connect_error(&peer.device_name, e))?;
+        if !prep.status().is_success() {
+            let status = prep.status();
+            let text = prep.text().await.unwrap_or_default();
+            if !text.trim().is_empty() {
+                return Err(text.trim().to_string());
+            }
+            return Err(format!("{} 的主机串流服务未就绪（{}）", peer.device_name, status));
+        }
+    }
+    on_stage("app_list", "主机已授权，正在读取串流应用…");
+    match streaming::list_apps_cancelable(moonlight, &ip, cancel_rx.as_deref_mut()).await {
         Ok(apps) => return Ok((ip, apps)),
+        Err(err) if err == "已取消串流连接" => return Err(err),
         Err(err) if err.contains("超时") => {
-            if let Ok(apps) = streaming::list_apps(moonlight, &ip).await {
-                return Ok((ip, apps));
+            match streaming::list_apps_cancelable(moonlight, &ip, cancel_rx.as_deref_mut()).await {
+                Ok(apps) => return Ok((ip, apps)),
+                Err(e) if e == "已取消串流连接" => return Err(e),
+                Err(_) => {}
             }
         }
         Err(_) => {}
     }
 
     // Automatically complete Moonlight <-> Apollo/Sunshine pairing over the pinned mTLS channel.
+    on_stage("pairing", "正在为 Moonlight 和主机配对…");
     let pin = generate_four_digit_pin();
 
     // Clear any stale pending pairing session from an earlier failed attempt (Error 409).
-    let prepare_url = format!("https://{ip}:{port}/peer/v1/stream/prepare-pair");
-    let _ = pinned_client
+    if let Ok(prep) = pinned_client
         .post(&prepare_url)
         .header(header::AUTHORIZATION, format!("Bearer {}", peer.outbound_token))
         .send()
-        .await;
+        .await
+    {
+        if prep.status() == StatusCode::BAD_GATEWAY {
+            let text = prep.text().await.unwrap_or_default();
+            if !text.trim().is_empty() {
+                return Err(text.trim().to_string());
+            }
+        }
+    }
 
     let mut pair_cmd = tokio::process::Command::new(moonlight);
     pair_cmd
@@ -1995,7 +2244,18 @@ async fn ensure_peer_ready_and_paired(
     let mut last_submit_err = String::new();
     let mut submitted = false;
     for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        if let Some(rx) = cancel_rx.as_deref_mut() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                _ = rx.changed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err("已取消串流连接".into());
+                }
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
         if let Ok(Some(status)) = child.try_wait() {
             last_submit_err = format!("Moonlight 配对进程提前退出（退出码 {status}）");
             break;
@@ -2040,13 +2300,33 @@ async fn ensure_peer_ready_and_paired(
     // a separate CLI process can read the saved pairing and list actual apps.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        let result = tokio::time::timeout_at(deadline, streaming::list_apps(moonlight, &ip)).await;
+        if let Some(rx) = cancel_rx.as_deref_mut() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                _ = rx.changed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err("已取消串流连接".into());
+                }
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
+        let result = tokio::time::timeout_at(
+            deadline,
+            streaming::list_apps_cancelable(moonlight, &ip, cancel_rx.as_deref_mut()),
+        )
+        .await;
         match result {
             Ok(Ok(apps)) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Ok((ip, apps));
+            }
+            Ok(Err(e)) if e == "已取消串流连接" => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(e);
             }
             Ok(Err(_)) if tokio::time::Instant::now() < deadline
                 && child.try_wait().map_err(|e| e.to_string())?.is_none() => continue,
@@ -2068,12 +2348,21 @@ pub(crate) async fn fetch_peer_stream_apps_for_app(
     let peer_state = app.state::<PeerState>();
     let cfg_state = app.state::<ConfigState>();
     let session = app.state::<StreamSession>();
-    let moonlight = crate::tools_manager::resolve_moonlight_exe(&cfg_state)?;
     let _guard = session
         .0
         .try_lock()
         .map_err(|_| "请先结束当前串流或配对".to_string())?;
-    let (_, apps) = ensure_peer_ready_and_paired(app, &peer_state.inner, node_id, &moonlight).await?;
+    let mut cancel_rx = session.subscribe_cancel();
+    let moonlight = crate::tools_manager::resolve_moonlight_exe(&cfg_state)?;
+    let (_, apps) = ensure_peer_ready_and_paired(
+        app,
+        &peer_state.inner,
+        node_id,
+        &moonlight,
+        Some(&mut cancel_rx),
+        |_, _| {},
+    )
+    .await?;
     Ok(apps)
 }
 
@@ -2089,25 +2378,45 @@ pub(crate) async fn connect_peer_stream_for_app(
     app: &AppHandle,
     node_id: &str,
     app_name: Option<String>,
+    attempt_id: Option<u32>,
 ) -> Result<bool, String> {
     let peer_state = app.state::<PeerState>();
     let cfg_state = app.state::<ConfigState>();
     let tracker = app.state::<ProcessTracker>();
     let session = app.state::<StreamSession>();
+    let report = streaming::StreamReport { app, attempt_id };
+    let _guard = session
+        .0
+        .try_lock()
+        .map_err(|_| "已有串流或配对正在运行，请先结束当前会话".to_string())?;
+    let mut cancel_rx = session.subscribe_cancel();
+    report.emit(node_id, &app_name, "tools", "正在检查 Moonlight…", false);
     let moonlight = crate::tools_manager::resolve_moonlight_exe(&cfg_state)?;
 
-    let ip = {
-        let _guard = session
-            .0
-            .try_lock()
-            .map_err(|_| "已有串流或配对正在运行，请先结束当前会话".to_string())?;
-        let (ip, apps) = ensure_peer_ready_and_paired(app, &peer_state.inner, node_id, &moonlight).await?;
-        let _ = app.emit("stream:apps", serde_json::json!({ "node_id": node_id, "apps": apps }));
-        ip
-    };
+    report.emit(node_id, &app_name, "host_check", "正在检查主机授权与串流服务…", false);
+    let (ip, apps) = ensure_peer_ready_and_paired(
+        app,
+        &peer_state.inner,
+        node_id,
+        &moonlight,
+        Some(&mut cancel_rx),
+        |stage, message| report.emit(node_id, &app_name, stage, message, false),
+    )
+    .await?;
+    let _ = app.emit("stream:apps", serde_json::json!({ "node_id": node_id, "apps": apps }));
 
     let target_app = app_name.or_else(|| Some("Desktop".to_string()));
-    streaming::launch_stream_session(&ip, target_app, &cfg_state, &tracker, &session, Some(app)).await
+    streaming::launch_stream_session_locked(
+        &ip,
+        node_id,
+        target_app,
+        &moonlight,
+        &cfg_state,
+        &tracker,
+        report,
+        cancel_rx,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2115,8 +2424,9 @@ pub async fn connect_peer_stream(
     app: AppHandle,
     node_id: String,
     app_name: Option<String>,
+    attempt_id: Option<u32>,
 ) -> Result<bool, String> {
-    connect_peer_stream_for_app(&app, &node_id, app_name).await
+    connect_peer_stream_for_app(&app, &node_id, app_name, attempt_id).await
 }
 
 #[cfg(test)]
@@ -2312,6 +2622,9 @@ mod tests {
             lan_ip: Mutex::new(None),
             mac_address: Mutex::new(None),
             last_auto_sync: Mutex::new(HashMap::new()),
+            nvstream_hosts: Mutex::new(BTreeMap::new()),
+            nvstream_fullname_to_ips: Mutex::new(HashMap::new()),
+            nvstream_browsing: AtomicBool::new(false),
         });
 
         let router_inner = inner_b.clone();
@@ -2413,6 +2726,9 @@ mod tests {
             lan_ip: Mutex::new(None),
             mac_address: Mutex::new(None),
             last_auto_sync: Mutex::new(HashMap::new()),
+            nvstream_hosts: Mutex::new(BTreeMap::new()),
+            nvstream_fullname_to_ips: Mutex::new(HashMap::new()),
+            nvstream_browsing: AtomicBool::new(false),
         };
         assert!(resolve_trusted_peer_endpoint(&inner, "unknown-node").is_err());
     }
@@ -2467,11 +2783,78 @@ mod tests {
                 lan_ip: Mutex::new(None),
                 mac_address: Mutex::new(None),
                 mdns: Mutex::new(None),
+                nvstream_hosts: Mutex::new(BTreeMap::new()),
+                nvstream_fullname_to_ips: Mutex::new(HashMap::new()),
+                nvstream_browsing: AtomicBool::new(false),
             }),
         };
         let views = state.list_views();
         assert_eq!(views.len(), 1);
         assert!(!views[0].stream_authorized);
         assert_eq!(views[0].stream_block_reason, "对方已拒绝互信访问");
+    }
+
+    #[test]
+    fn formats_peer_connection_errors_into_actionable_chinese() {
+        let cert_err = format_peer_connect_error("书房主机", "peer TLS certificate fingerprint mismatch");
+        assert!(cert_err.contains("书房主机"));
+        assert!(cert_err.contains("解除互信"));
+
+        let timeout_err = format_peer_connect_error("书房主机", "operation timed out");
+        assert!(timeout_err.contains("超时"));
+
+        let conn_err = format_peer_connect_error("书房主机", "tcp connect error: connection refused");
+        assert!(conn_err.contains("无法连接"));
+    }
+
+    #[test]
+    fn preparing_trust_request_is_not_expired_by_pending_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = PeerIdentity::load_or_create(&dir.path().join("id.json"), "node-a").unwrap();
+        let mut inbound = HashMap::new();
+        inbound.insert(
+            "req-1".to_string(),
+            InboundTrustEntry {
+                request: PendingTrustRequest {
+                    request_id: "req-1".into(),
+                    from_node_id: "node-b".into(),
+                    from_device_name: "TV".into(),
+                    from_ip: "192.168.1.9".into(),
+                    from_port: 47890,
+                    from_mac: None,
+                    code: String::new(),
+                    created_at: now_unix() - TRUST_REQUEST_TTL_SECS - 30,
+                    stream_only: true,
+                },
+                offered_token: "tok".into(),
+                offered_cert_fingerprint: "fp".into(),
+                decision: TrustDecision::Preparing,
+            },
+        );
+        let state = PeerState {
+            inner: Arc::new(PeerInner {
+                store_path: dir.path().join("store.json"),
+                identity: id,
+                store: Mutex::new(PeerStore {
+                    node_id: "node-a".into(),
+                    device_name: "Host".into(),
+                    trusted_peers: Vec::new(),
+                }),
+                discovered: Mutex::new(BTreeMap::new()),
+                fullname_to_node: Mutex::new(HashMap::new()),
+                inbound_trust: Mutex::new(inbound),
+                revoked_peers: Mutex::new(HashSet::new()),
+                last_auto_sync: Mutex::new(HashMap::new()),
+                control_port: Mutex::new(0),
+                lan_ip: Mutex::new(None),
+                mac_address: Mutex::new(None),
+                mdns: Mutex::new(None),
+                nvstream_hosts: Mutex::new(BTreeMap::new()),
+                nvstream_fullname_to_ips: Mutex::new(HashMap::new()),
+                nvstream_browsing: AtomicBool::new(false),
+            }),
+        };
+        assert!(state.pending_requests().is_empty());
+        assert!(state.inner.inbound_trust.lock().unwrap().contains_key("req-1"));
     }
 }

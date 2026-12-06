@@ -36,8 +36,8 @@ mod input_sim {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F, VK_LEFT,
-        VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_D, VK_DOWN, VK_ESCAPE, VK_F,
+        VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
     };
 
     pub fn mouse_move(dx: i32, dy: i32) {
@@ -249,6 +249,7 @@ mod input_sim {
             "backspace" => send_vk(VK_BACK),
             "space" => send_vk(VK_SPACE),
             "tab" => send_vk(VK_TAB),
+            "d" => send_vk(VK_D),
             "f" => send_vk(VK_F),
             "alt_left" => send_alt_left(),
             _ => {}
@@ -263,6 +264,10 @@ mod input_sim {
     pub fn mouse_wheel(_: i32) {}
     pub fn send_unicode_str(_: &str) {}
     pub fn send_named_key(_: &str) {}
+}
+
+pub(crate) fn send_named_key(key: &str) {
+    input_sim::send_named_key(key);
 }
 
 #[cfg(windows)]
@@ -292,10 +297,10 @@ mod xinput {
     }
 
     impl Fallback {
-        pub fn poll(&mut self) -> (Vec<(Button, bool)>, Vec<(f32, f32, f32)>, [bool; 2]) {
+        pub fn poll(&mut self) -> (Vec<(Button, bool)>, Vec<(f32, f32, f32)>, [bool; 4]) {
             let mut presses = Vec::new();
             let mut sticks = Vec::new();
-            let mut horizontal = [false; 2];
+            let mut dpad = [false; 4];
 
             for (slot, previous) in self.previous_buttons.iter_mut().enumerate() {
                 let mut state = XINPUT_STATE::default();
@@ -307,8 +312,10 @@ mod xinput {
 
                 let pad = state.Gamepad;
                 let buttons = pad.wButtons.0;
-                horizontal[0] |= buttons & XINPUT_GAMEPAD_DPAD_LEFT.0 != 0;
-                horizontal[1] |= buttons & XINPUT_GAMEPAD_DPAD_RIGHT.0 != 0;
+                dpad[0] |= buttons & XINPUT_GAMEPAD_DPAD_UP.0 != 0;
+                dpad[1] |= buttons & XINPUT_GAMEPAD_DPAD_DOWN.0 != 0;
+                dpad[2] |= buttons & XINPUT_GAMEPAD_DPAD_LEFT.0 != 0;
+                dpad[3] |= buttons & XINPUT_GAMEPAD_DPAD_RIGHT.0 != 0;
                 let newly_pressed = buttons & !*previous;
                 *previous = buttons;
                 let overlay_buttons = XINPUT_GAMEPAD_LEFT_SHOULDER.0
@@ -338,9 +345,129 @@ mod xinput {
                     pad.sThumbRY as f32 / 32768.0,
                 ));
             }
-            (presses, sticks, horizontal)
+            (presses, sticks, dpad)
         }
     }
+}
+
+const DPAD_HOLD_DELAY: Duration = Duration::from_millis(350);
+const DPAD_REPEAT_INTERVAL: Duration = Duration::from_millis(130);
+const MEDIA_SEEK_HOLD_DELAY: Duration = Duration::from_millis(420);
+const MEDIA_SEEK_REPEAT_INTERVAL: Duration = Duration::from_millis(165);
+const DPAD_ACTIONS: [&str; 4] = ["up", "down", "left", "right"];
+
+#[derive(Default)]
+struct DpadRepeater {
+    held: [Option<(Instant, Instant)>; 4],
+}
+
+impl DpadRepeater {
+    fn reset(&mut self) {
+        self.held = [None; 4];
+    }
+
+    fn update(&mut self, pressed: [bool; 4], now: Instant) -> Vec<&'static str> {
+        let mut emitted = Vec::new();
+        for (slot, (is_down, action)) in self
+            .held
+            .iter_mut()
+            .zip(pressed.into_iter().zip(DPAD_ACTIONS))
+        {
+            if !is_down {
+                *slot = None;
+                continue;
+            }
+            match slot {
+                None => *slot = Some((now, now)),
+                Some((started, last)) => {
+                    if now.saturating_duration_since(*started) >= DPAD_HOLD_DELAY
+                        && now.saturating_duration_since(*last) >= DPAD_REPEAT_INTERVAL
+                    {
+                        *last = now;
+                        emitted.push(action);
+                    }
+                }
+            }
+        }
+        emitted
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MediaSeekState {
+    tap: &'static str,
+    hold: &'static str,
+    started: Instant,
+    last_repeat: Instant,
+    held: bool,
+}
+
+#[derive(Default)]
+struct MediaSeekTracker {
+    active: Option<MediaSeekState>,
+}
+
+impl MediaSeekTracker {
+    fn update(
+        &mut self,
+        seek: Option<(&'static str, &'static str)>,
+        emit_release_actions: bool,
+        now: Instant,
+    ) -> Vec<&'static str> {
+        let mut emitted = Vec::new();
+        if self.active.map(|s| s.tap) != seek.map(|(tap, _)| tap) {
+            if let Some(prev) = self.active.take() {
+                if emit_release_actions {
+                    emitted.push(if prev.held { "seek_commit" } else { prev.tap });
+                }
+            }
+            if let Some((tap, hold)) = seek {
+                self.active = Some(MediaSeekState {
+                    tap,
+                    hold,
+                    started: now,
+                    last_repeat: now,
+                    held: false,
+                });
+            }
+            return emitted;
+        }
+        if let Some(state) = &mut self.active {
+            if !state.held && now.saturating_duration_since(state.started) >= MEDIA_SEEK_HOLD_DELAY {
+                state.held = true;
+                state.last_repeat = now;
+                emitted.push(state.hold);
+            } else if state.held
+                && now.saturating_duration_since(state.last_repeat) >= MEDIA_SEEK_REPEAT_INTERVAL
+            {
+                state.last_repeat = now;
+                emitted.push(state.hold);
+            }
+        }
+        emitted
+    }
+}
+
+fn check_overlay_visible(app: &AppHandle) -> bool {
+    if !crate::windows_sys::is_overlay_visible() {
+        return false;
+    }
+    let visible = app
+        .get_webview_window("overlay")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if !visible {
+        crate::windows_sys::sync_overlay_visible(false);
+    }
+    visible
+}
+
+fn is_main_window_active(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|w| {
+        w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(false)
+            && w.is_focused().unwrap_or(false)
+    })
 }
 
 pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
@@ -360,12 +487,14 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
         let mut last_overlay_toggle = Instant::now() - Duration::from_secs(2);
         let deadzone = 0.45_f32;
         let repeat_interval = Duration::from_millis(165);
-        let mut media_seek: Option<(&str, Instant, Instant)> = None;
+        let mut dpad_repeater = DpadRepeater::default();
+        let mut media_seek = MediaSeekTracker::default();
+        let mut prev_count: usize = 0;
 
         loop {
             let mut presses = Vec::new();
             let mut sticks = Vec::new();
-            let mut horizontal = [false; 2];
+            let mut dpad = [false; 4];
             if let Some(gilrs) = &mut gilrs {
                 while let Some(ev) = gilrs.next_event() {
                     if let EventType::ButtonPressed(button, _) = ev.event {
@@ -378,8 +507,10 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                 }
                 sticks.extend(gilrs.gamepads().filter(|(_, pad)| pad.is_connected()).map(
                     |(_, pad)| {
-                        horizontal[0] |= pad.is_pressed(Button::DPadLeft);
-                        horizontal[1] |= pad.is_pressed(Button::DPadRight);
+                        dpad[0] |= pad.is_pressed(Button::DPadUp);
+                        dpad[1] |= pad.is_pressed(Button::DPadDown);
+                        dpad[2] |= pad.is_pressed(Button::DPadLeft);
+                        dpad[3] |= pad.is_pressed(Button::DPadRight);
                         (
                             pad.value(Axis::LeftStickX),
                             pad.value(Axis::LeftStickY),
@@ -390,22 +521,28 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
             }
             #[cfg(windows)]
             {
-                let (xinput_presses, xinput_sticks, xinput_horizontal) = fallback.poll();
+                let (xinput_presses, xinput_sticks, xinput_dpad) = fallback.poll();
                 if !xinput_sticks.is_empty() {
                     // Windows may expose the same controller through both APIs.
                     // Retain Guide from GilRs since XInputGetState does not report it.
                     presses.retain(|(button, _)| *button == Button::Mode);
                     presses.extend(xinput_presses);
                     sticks = xinput_sticks;
-                    horizontal = xinput_horizontal;
+                    dpad = xinput_dpad;
                 }
             }
 
+            let count = sticks.len();
+            if count != prev_count {
+                prev_count = count;
+                if let Ok(mut c) = count_ref.lock() {
+                    *c = count;
+                }
+                let _ = app.emit_to("main", "gamepad:count", count);
+            }
+
             for (btn, combo) in presses {
-                let overlay_visible = app
-                    .get_webview_window("overlay")
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false);
+                let overlay_visible = check_overlay_visible(&app);
 
                 let current_mode = if overlay_visible {
                     InputMode::UiNav
@@ -423,6 +560,9 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
 
                 match current_mode {
                     InputMode::UiNav => {
+                        if !overlay_visible && !is_main_window_active(&app) {
+                            continue;
+                        }
                         let action = match btn {
                             Button::DPadUp => Some("up"),
                             Button::DPadDown => Some("down"),
@@ -431,7 +571,7 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                             Button::South => Some("confirm"),
                             Button::East => Some("back"),
                             Button::West => Some("search"),
-                            Button::North => Some("menu"),
+                            Button::North | Button::Start => Some("menu"),
                             Button::LeftTrigger => Some("tab_prev"),
                             Button::RightTrigger => Some("tab_next"),
                             Button::LeftTrigger2 => Some("section_prev"),
@@ -447,11 +587,11 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                         Button::DPadDown => input_sim::send_named_key("down"),
                         Button::DPadLeft => input_sim::send_named_key("left"),
                         Button::DPadRight => input_sim::send_named_key("right"),
-                        Button::South => input_sim::send_named_key("enter"),
+                        Button::South => input_sim::send_named_key("space"),
                         Button::East => {
                             let _ = crate::web_viewer::close_web_viewer(app.clone());
                         }
-                        Button::West => input_sim::send_named_key("space"),
+                        Button::West => input_sim::send_named_key("d"),
                         Button::North => {
                             let _ = crate::windows_sys::toggle_overlay(app.clone(), Some(true));
                             let _ = app.emit_to("overlay", "overlay:open-keyboard", ());
@@ -495,23 +635,27 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                 }
             }
 
-            if let Ok(mut c) = count_ref.lock() {
-                *c = sticks.len();
-            }
-
-            let overlay_visible = app
-                .get_webview_window("overlay")
-                .and_then(|w| w.is_visible().ok())
-                .unwrap_or(false);
+            let now = Instant::now();
+            let overlay_visible = check_overlay_visible(&app);
             let current_mode = if overlay_visible {
                 InputMode::UiNav
             } else {
                 *mode_ref.lock().unwrap_or_else(|e| e.into_inner())
             };
 
+            let ui_active =
+                current_mode == InputMode::UiNav && (overlay_visible || is_main_window_active(&app));
+            if ui_active {
+                for action in dpad_repeater.update(dpad, now) {
+                    emit_ui_action(&app, action, overlay_visible);
+                }
+            } else {
+                dpad_repeater.reset();
+            }
+
             let seek = if current_mode == InputMode::MediaPlayer {
-                let left = horizontal[0] || sticks.iter().any(|(lx, _, _)| *lx < -deadzone);
-                let right = horizontal[1] || sticks.iter().any(|(lx, _, _)| *lx > deadzone);
+                let left = dpad[2] || sticks.iter().any(|(lx, _, _)| *lx < -deadzone);
+                let right = dpad[3] || sticks.iter().any(|(lx, _, _)| *lx > deadzone);
                 match (left, right) {
                     (true, false) => Some(("seek_back", "seek_back_hold")),
                     (false, true) => Some(("seek_forward", "seek_forward_hold")),
@@ -520,25 +664,12 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
             } else {
                 None
             };
-            if media_seek.as_ref().map(|(action, _, _)| *action) != seek.map(|(action, _)| action) {
-                if media_seek.take().is_some() {
-                    let _ = app.emit_to("main", "media:action", "seek_commit");
-                }
-                if let Some((action, _)) = seek {
-                    let now = Instant::now();
-                    media_seek = Some((action, now, now));
-                    let _ = app.emit_to("main", "media:action", action);
-                }
-            } else if let (Some((_, started, last)), Some((_, repeat))) = (&mut media_seek, seek) {
-                if started.elapsed() >= Duration::from_millis(420)
-                    && last.elapsed() >= repeat_interval
-                {
-                    *last = Instant::now();
-                    let _ = app.emit_to("main", "media:action", repeat);
-                }
+            for action in media_seek.update(seek, current_mode == InputMode::MediaPlayer, now) {
+                let _ = app.emit_to("main", "media:action", action);
             }
 
-            for (lx, ly, ry) in sticks {
+            for (lx, ly, ry) in &sticks {
+                let (lx, ly, ry) = (*lx, *ly, *ry);
                 match current_mode {
                     InputMode::VirtualMouse => {
                         let dead = 0.18;
@@ -560,6 +691,9 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                     }
                     InputMode::MediaPlayer | InputMode::PassThrough => {}
                     InputMode::UiNav | InputMode::BiliPlayer => {
+                        if current_mode == InputMode::UiNav && !ui_active {
+                            continue;
+                        }
                         let dirs = [
                             ("up", ly > deadzone),
                             ("down", ly < -deadzone),
@@ -586,7 +720,14 @@ pub fn start_gamepad_loop(app: AppHandle, state: &GamepadState) {
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(16));
+            let sleep_ms = if !sticks.is_empty() {
+                16
+            } else if overlay_visible || is_main_window_active(&app) {
+                120
+            } else {
+                250
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
 }
@@ -634,4 +775,66 @@ pub fn commit_virtual_keyboard_text(app: AppHandle, text: String, press_enter: b
             input_sim::send_named_key("enter");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpad_repeater_waits_for_initial_delay_then_repeats() {
+        let mut rep = DpadRepeater::default();
+        let t0 = Instant::now();
+        assert!(rep.update([false, true, false, false], t0).is_empty());
+        assert!(rep
+            .update([false, true, false, false], t0 + Duration::from_millis(200))
+            .is_empty());
+        assert_eq!(
+            rep.update([false, true, false, false], t0 + Duration::from_millis(360)),
+            vec!["down"]
+        );
+        assert!(rep
+            .update([false, true, false, false], t0 + Duration::from_millis(450))
+            .is_empty());
+        assert_eq!(
+            rep.update([false, true, false, false], t0 + Duration::from_millis(500)),
+            vec!["down"]
+        );
+        assert!(rep
+            .update([false, false, false, false], t0 + Duration::from_millis(550))
+            .is_empty());
+    }
+
+    #[test]
+    fn media_seek_defers_tap_until_release_and_commits_holds() {
+        let mut tracker = MediaSeekTracker::default();
+        let t0 = Instant::now();
+        let right = Some(("seek_forward", "seek_forward_hold"));
+
+        // Quick tap (< 420ms) emits tap action only on release
+        assert!(tracker.update(right, true, t0).is_empty());
+        assert!(tracker
+            .update(right, true, t0 + Duration::from_millis(200))
+            .is_empty());
+        assert_eq!(
+            tracker.update(None, true, t0 + Duration::from_millis(250)),
+            vec!["seek_forward"]
+        );
+
+        // Long hold (>= 420ms) scrubs without initial tap, then commits on release
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(tracker.update(right, true, t1).is_empty());
+        assert_eq!(
+            tracker.update(right, true, t1 + Duration::from_millis(430)),
+            vec!["seek_forward_hold"]
+        );
+        assert_eq!(
+            tracker.update(right, true, t1 + Duration::from_millis(600)),
+            vec!["seek_forward_hold"]
+        );
+        assert_eq!(
+            tracker.update(None, true, t1 + Duration::from_millis(650)),
+            vec!["seek_commit"]
+        );
+    }
 }

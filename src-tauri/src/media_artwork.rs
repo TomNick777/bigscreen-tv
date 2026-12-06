@@ -1,4 +1,5 @@
 use crate::config::ConfigState;
+use futures_util::{stream, StreamExt};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -18,13 +19,6 @@ pub(crate) static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 });
 
 type Lookup = Result<Option<String>, String>;
-
-enum Provider<'a> {
-    Tmdb(&'a str),
-    Bangumi,
-    Tvmaze,
-    Wikipedia,
-}
 
 #[tauri::command]
 pub async fn lookup_media_poster(
@@ -62,21 +56,28 @@ async fn resolve_poster(
         return Ok(None);
     }
 
-    let tmdb = key.map(str::trim).filter(|key| !key.is_empty());
-    let providers = [
-        tmdb.map(Provider::Tmdb),
-        Some(Provider::Bangumi),
-        episode.then_some(Provider::Tvmaze),
-        Some(Provider::Wikipedia),
-    ];
     let mut unavailable = false;
-    for provider in providers.into_iter().flatten() {
-        let result = match provider {
-            Provider::Tmdb(key) => tmdb_poster(&CLIENT, key, title, year, episode).await,
-            Provider::Bangumi => bangumi_poster(&CLIENT, title, year, episode).await,
-            Provider::Tvmaze => tvmaze_poster(&CLIENT, title, year).await,
-            Provider::Wikipedia => wikipedia_poster(&CLIENT, title, year, episode).await,
-        };
+    if let Some(tmdb) = key.map(str::trim).filter(|key| !key.is_empty()) {
+        match tmdb_poster(&CLIENT, tmdb, title, year, episode).await {
+            Ok(Some(url)) if !excluded_urls.contains(&url) => return Ok(Some(url)),
+            Ok(_) => {}
+            Err(_) => unavailable = true,
+        }
+    }
+
+    // Run fallback providers concurrently instead of a slow sequential waterfall.
+    let (bangumi, tvmaze, wikipedia) = tokio::join!(
+        bangumi_poster(&CLIENT, title, year, episode),
+        async {
+            if episode {
+                tvmaze_poster(&CLIENT, title, year).await
+            } else {
+                Ok(None)
+            }
+        },
+        wikipedia_poster(&CLIENT, title, year, episode),
+    );
+    for result in [bangumi, tvmaze, wikipedia] {
         match result {
             Ok(Some(url)) if !excluded_urls.contains(&url) => return Ok(Some(url)),
             Ok(_) => {}
@@ -114,6 +115,37 @@ fn unique_poster(mut matches: impl Iterator<Item = Option<String>>) -> Option<St
         return None;
     }
     first
+}
+
+/// Disambiguates multiple exact-title TMDB candidates when one clearly dominates
+/// by vote count / popularity (e.g., a major feature film vs an obscure short film).
+fn pick_clear_tmdb_winner(mut matches: Vec<&Value>) -> Option<Value> {
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        return Some(matches[0].clone());
+    }
+    matches.sort_by(|a, b| {
+        let va = a["vote_count"].as_u64().unwrap_or(0);
+        let vb = b["vote_count"].as_u64().unwrap_or(0);
+        let pa = a["popularity"].as_f64().unwrap_or(0.0);
+        let pb = b["popularity"].as_f64().unwrap_or(0.0);
+        vb.cmp(&va).then_with(|| pb.total_cmp(&pa))
+    });
+    let top = matches[0];
+    let second = matches[1];
+    let top_votes = top["vote_count"].as_u64().unwrap_or(0);
+    let second_votes = second["vote_count"].as_u64().unwrap_or(0);
+    if top_votes >= 50 && top_votes >= second_votes.saturating_mul(3) {
+        return Some(top.clone());
+    }
+    let top_pop = top["popularity"].as_f64().unwrap_or(0.0);
+    let second_pop = second["popularity"].as_f64().unwrap_or(0.0);
+    if top_votes >= 20 && second_votes == 0 && top_pop >= second_pop * 4.0 {
+        return Some(top.clone());
+    }
+    None
 }
 
 async fn tmdb_poster(
@@ -192,35 +224,62 @@ pub(crate) async fn tmdb_match(
         .map_err(|_| "TMDB 返回了无法读取的结果")?;
     let title = normalized_title(title);
     let rows = json["results"].as_array().ok_or("TMDB 未返回结果列表")?;
-    let candidates = || rows.iter().filter(|row| has_year(&row[date], year));
-    let mut exact = candidates()
-        .filter(|row| same_title(row, name, &title) || same_title(row, original_name, &title));
-    if let Some(first) = exact.next() {
-        return Ok(exact.next().is_none().then(|| first.clone()));
+    let candidates: Vec<&Value> = rows.iter().filter(|row| has_year(&row[date], year)).collect();
+    let exact: Vec<&Value> = candidates
+        .iter()
+        .copied()
+        .filter(|row| same_title(row, name, &title) || same_title(row, original_name, &title))
+        .collect();
+    if !exact.is_empty() {
+        return Ok(pick_clear_tmdb_winner(exact));
     }
 
     let alias_field = if episode { "results" } else { "titles" };
-    let mut matched = None;
-    for row in candidates().take(5) {
-        let Some(id) = row["id"].as_u64() else {
-            continue;
-        };
-        let aliases: Value = tmdb_request(client, key, &format!("{kind}/{id}/alternative_titles"))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| "TMDB 别名请求失败")?
-            .json()
-            .await
-            .map_err(|_| "TMDB 返回了无法读取的别名")?;
-        if matches_alias(&aliases[alias_field], &title) {
-            if matched.is_some() {
-                return Ok(None);
+    let alias_candidates: Vec<(u64, Value)> = candidates
+        .into_iter()
+        .take(5)
+        .filter_map(|row| Some((row["id"].as_u64()?, row.clone())))
+        .collect();
+    if alias_candidates.is_empty() {
+        return Ok(None);
+    }
+    let results: Vec<Result<Option<Value>, ()>> = stream::iter(alias_candidates)
+        .map(|(id, row)| {
+            let title = title.clone();
+            async move {
+                let aliases: Value =
+                    tmdb_request(client, key, &format!("{kind}/{id}/alternative_titles"))
+                        .send()
+                        .await
+                        .and_then(reqwest::Response::error_for_status)
+                        .map_err(|_| ())?
+                        .json()
+                        .await
+                        .map_err(|_| ())?;
+                Ok(matches_alias(&aliases[alias_field], &title).then_some(row))
             }
-            matched = Some(row.clone());
+        })
+        .buffer_unordered(5)
+        .collect()
+        .await;
+    let mut matched_rows = Vec::new();
+    let mut succeeded = 0usize;
+    for res in results {
+        match res {
+            Ok(Some(row)) => {
+                succeeded += 1;
+                matched_rows.push(row);
+            }
+            Ok(None) => {
+                succeeded += 1;
+            }
+            Err(()) => {}
         }
     }
-    Ok(matched)
+    if succeeded == 0 {
+        return Err("TMDB 别名请求失败".into());
+    }
+    Ok(pick_clear_tmdb_winner(matched_rows.iter().collect()))
 }
 
 fn matches_alias(aliases: &Value, normalized: &str) -> bool {
@@ -382,7 +441,7 @@ async fn wikipedia_poster(
 
 #[cfg(test)]
 mod tests {
-    use super::{matches_alias, normalized_title, select_bangumi_poster};
+    use super::{matches_alias, normalized_title, pick_clear_tmdb_winner, select_bangumi_poster};
     use serde_json::json;
 
     #[test]
@@ -390,6 +449,20 @@ mod tests {
         let aliases = json!([{"title": "同乐者"}, {"title": "眾生為一"}]);
         assert!(matches_alias(&aliases, &normalized_title("同乐者")));
         assert!(!matches_alias(&aliases, &normalized_title("同乐")));
+    }
+
+    #[test]
+    fn disambiguates_dominant_tmdb_match_and_keeps_close_remakes_ambiguous() {
+        let blockbuster = json!({"id": 100, "vote_count": 4200, "popularity": 85.0});
+        let short_film = json!({"id": 200, "vote_count": 12, "popularity": 1.2});
+        assert_eq!(
+            pick_clear_tmdb_winner(vec![&short_film, &blockbuster])
+                .and_then(|v| v["id"].as_u64()),
+            Some(100)
+        );
+        let remake_a = json!({"id": 10, "vote_count": 1200, "popularity": 40.0});
+        let remake_b = json!({"id": 11, "vote_count": 800, "popularity": 35.0});
+        assert!(pick_clear_tmdb_winner(vec![&remake_a, &remake_b]).is_none());
     }
 
     #[test]

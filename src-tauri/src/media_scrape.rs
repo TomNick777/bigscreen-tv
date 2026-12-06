@@ -1,6 +1,6 @@
 use crate::config::{write_json_atomic, ConfigState, NetworkShare, NetworkShareKind};
 use crate::media_details::{
-    local_nfo, scrape_season, scrape_title, EpisodeMetadata, FileMediaTarget, MediaMetadata,
+    read_nfo_file, scrape_season, scrape_title, EpisodeMetadata, FileMediaTarget, MediaMetadata,
     ScrapeStatus, TitleQuery,
 };
 use crate::nas_media::MediaItem;
@@ -11,18 +11,28 @@ use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const RETRY_DELAY: u64 = 15 * 60;
 const DAY: u64 = 24 * 60 * 60;
 const MAX_SHARED_SCRAPE_BYTES: u64 = 32 * 1024 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(600);
+
+fn write_json_compact_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer(&mut temporary, value)?;
+    temporary.flush()?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    Ok(())
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Cache {
@@ -71,6 +81,8 @@ struct ScrapeJob {
 
 #[derive(Clone, Default, Serialize)]
 pub struct ScrapeProgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_id: Option<String>,
     files: usize,
     total: usize,
     completed: usize,
@@ -90,6 +102,7 @@ pub struct MediaScraper {
     cache: Mutex<Cache>,
     manual_path: PathBuf,
     manual_matches: Mutex<HashMap<String, MediaMetadata>>,
+    nfo_keys: Mutex<HashMap<String, String>>,
     progress: Mutex<HashMap<String, ScrapeProgress>>,
     revision: AtomicU64,
     dirty: AtomicBool,
@@ -113,6 +126,7 @@ impl MediaScraper {
             cache: Mutex::new(cache),
             manual_path,
             manual_matches: Mutex::new(manual_matches),
+            nfo_keys: Mutex::default(),
             progress: Mutex::default(),
             revision: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
@@ -121,7 +135,11 @@ impl MediaScraper {
     }
 
     pub(crate) fn manual_match(&self, target: &FileMediaTarget) -> Option<MediaMetadata> {
-        self.manual_matches.lock().unwrap().get(&target.key()).cloned()
+        self.manual_matches
+            .lock()
+            .unwrap()
+            .get(&target.key())
+            .cloned()
     }
 
     pub(crate) fn export_manual_matches(&self) -> HashMap<String, MediaMetadata> {
@@ -137,7 +155,9 @@ impl MediaScraper {
         }
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         serde_json::to_writer(&mut encoder, &results).map_err(|e| e.to_string())?;
-        Ok(Some(STANDARD.encode(encoder.finish().map_err(|e| e.to_string())?)))
+        Ok(Some(
+            STANDARD.encode(encoder.finish().map_err(|e| e.to_string())?),
+        ))
     }
 
     pub(crate) fn merge_scrape_results(&self, encoded: Option<&str>) -> Result<bool, String> {
@@ -158,7 +178,12 @@ impl MediaScraper {
         let mut merged = cache.clone();
         let mut changed = false;
         for (key, title) in incoming.titles {
-            if title.info.is_some() && !merged.titles.get(&key).is_some_and(|saved| saved.info.is_some()) {
+            if title.info.is_some()
+                && !merged
+                    .titles
+                    .get(&key)
+                    .is_some_and(|saved| saved.info.is_some())
+            {
                 merged.titles.insert(key, title);
                 changed = true;
             }
@@ -179,8 +204,10 @@ impl MediaScraper {
             }
         }
         if changed {
-            write_json_atomic(&self.path, &merged).map_err(|e| format!("无法保存同步的自动刮削结果：{e}"))?;
-            *cache = merged;
+            *cache = merged.clone();
+            drop(cache);
+            write_json_compact_atomic(&self.path, &merged)
+                .map_err(|e| format!("无法保存同步的自动刮削结果：{e}"))?;
             self.revision.fetch_add(1, Ordering::Relaxed);
             self.rescan();
         }
@@ -219,7 +246,11 @@ impl MediaScraper {
         Ok(changed)
     }
 
-    pub(crate) fn save_manual_match(&self, target: &FileMediaTarget, info: MediaMetadata) -> Result<(), String> {
+    pub(crate) fn save_manual_match(
+        &self,
+        target: &FileMediaTarget,
+        info: MediaMetadata,
+    ) -> Result<(), String> {
         let mut matches = self.manual_matches.lock().map_err(|e| e.to_string())?;
         let key = target.key();
         let previous = matches.insert(key.clone(), info);
@@ -268,11 +299,9 @@ impl MediaScraper {
     pub(crate) fn apply_artwork(&self, source_id: &str, items: &mut [MediaItem]) {
         let cache = self.cache.lock().unwrap();
         let manual_matches = self.manual_matches.lock().unwrap();
+        let nfo_keys = self.nfo_keys.lock().unwrap();
         let local = MediaMetadata::default();
         for item in items {
-            if item.poster_url.is_some() && item.backdrop_url.is_some() {
-                continue;
-            }
             let series = item.series_title.is_some();
             let query = TitleQuery::new(
                 &local,
@@ -281,34 +310,67 @@ impl MediaScraper {
                 series,
             );
             let target = FileMediaTarget::for_item(source_id, item);
-            if let Some(info) = manual_matches.get(&target.key()).or_else(|| {
-                cache.titles.get(&query.cache_key()).and_then(|saved| saved.info.as_ref())
-            })
-            {
+            let target_key = target.key();
+            let info = manual_matches
+                .get(&target_key)
+                .or_else(|| {
+                    nfo_keys
+                        .get(&target_key)
+                        .and_then(|cache_key| cache.titles.get(cache_key))
+                        .and_then(|saved| saved.info.as_ref())
+                })
+                .or_else(|| {
+                    cache
+                        .titles
+                        .get(&query.cache_key())
+                        .and_then(|saved| saved.info.as_ref())
+                });
+            if let Some(info) = info {
                 if item.poster_url.is_none() {
                     item.poster_url.clone_from(&info.poster_url);
                 }
                 if item.backdrop_url.is_none() {
                     item.backdrop_url.clone_from(&info.backdrop_url);
                 }
+                if item.overview.is_none() {
+                    item.overview.clone_from(&info.overview);
+                }
+                if item.poster_year.is_none() {
+                    item.poster_year.clone_from(&info.year);
+                }
+                if let Some(localized) = info.title.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                {
+                    if series {
+                        item.series_title = Some(localized.to_owned());
+                    } else {
+                        item.title = localized.to_owned();
+                    }
+                }
             }
         }
     }
 
-    fn update_progress(&self, id: &str, progress: &ScrapeProgress) {
+    fn update_progress(&self, id: &str, progress: &ScrapeProgress) -> ScrapeProgress {
+        let mut with_meta = progress.clone();
+        with_meta.share_id = Some(id.to_owned());
+        with_meta.revision = self.revision.load(Ordering::Relaxed);
         self.progress
             .lock()
             .unwrap()
-            .insert(id.to_owned(), progress.clone());
+            .insert(id.to_owned(), with_meta.clone());
+        with_meta
     }
 
     pub(crate) fn rescan(&self) {
+        smb_library::invalidate_scan_cache(None);
         self.wake.notify_one();
     }
 
+    /// Clones cache snapshot out of mutex before writing compact JSON to disk,
+    /// avoiding holding the cache lock across disk fsync.
     fn persist(&self) -> Result<(), String> {
-        let cache = self.cache.lock().map_err(|e| e.to_string())?;
-        write_json_atomic(&self.path, &*cache).map_err(|e| e.to_string())?;
+        let snapshot = self.cache.lock().map_err(|e| e.to_string())?.clone();
+        write_json_compact_atomic(&self.path, &snapshot).map_err(|e| e.to_string())?;
         self.dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -342,14 +404,24 @@ impl MediaScraper {
             };
             let id = info.as_ref().and_then(|info| info.tmdb_id);
             let mut cache = self.cache.lock().unwrap();
-            if let Some(saved) = cache.titles.get(&cache_key).filter(|saved| saved.info.is_some()) {
-                (saved.info.as_ref().and_then(|info| info.tmdb_id), saved.status)
+            if let Some(saved) = cache
+                .titles
+                .get(&cache_key)
+                .filter(|saved| saved.info.is_some())
+            {
+                (
+                    saved.info.as_ref().and_then(|info| info.tmdb_id),
+                    saved.status,
+                )
             } else {
-                cache.titles.insert(cache_key, SavedTitle {
-                    info,
-                    status,
-                    retry_at,
-                });
+                cache.titles.insert(
+                    cache_key,
+                    SavedTitle {
+                        info,
+                        status,
+                        retry_at,
+                    },
+                );
                 (id, status)
             }
         };
@@ -400,34 +472,53 @@ impl MediaScraper {
         )
     }
 
-    async fn scrape_share(&self, share: &NetworkShare, key: Option<&str>) -> Result<(), String> {
+    async fn scrape_share(
+        &self,
+        app: &AppHandle,
+        share: &NetworkShare,
+        key: Option<&str>,
+    ) -> Result<(), String> {
         if !matches!(share.kind, NetworkShareKind::Smb) {
             return Ok(());
         }
         let share_config = share.clone();
         let source_id = share.id.clone();
-        let manual_ids = self.manual_matches.lock().unwrap().iter()
+        let manual_ids: HashMap<String, u64> = self
+            .manual_matches
+            .lock()
+            .unwrap()
+            .iter()
             .filter_map(|(key, info)| Some((key.clone(), info.tmdb_id?)))
             .collect();
         let result = tokio::task::spawn_blocking(move || {
-            crate::smb_connection::connect(&share_config)?;
-            prepare_jobs(Path::new(&share_config.path), &source_id, &manual_ids)
+            let snapshot = smb_library::cached_scan(&share_config, false)?;
+            build_jobs(
+                Path::new(&share_config.path),
+                &source_id,
+                &snapshot.items,
+                &snapshot.nfo_paths,
+                &manual_ids,
+            )
         })
-            .await
-            .map_err(|e| e.to_string())?;
-        let (files, signature, jobs) = match result {
+        .await
+        .map_err(|e| e.to_string())?;
+        let (files, signature, jobs, discovered_nfo_keys) = match result {
             Ok(result) => result,
             Err(error) => {
-                self.update_progress(
+                let emitted = self.update_progress(
                     &share.id,
                     &ScrapeProgress {
                         scan_failed: true,
                         ..Default::default()
                     },
                 );
+                let _ = app.emit_to("main", "media:scrape-progress", emitted);
                 return Err(error);
             }
         };
+        if !discovered_nfo_keys.is_empty() {
+            self.nfo_keys.lock().unwrap().extend(discovered_nfo_keys);
+        }
         let previous = self
             .progress
             .lock()
@@ -445,13 +536,15 @@ impl MediaScraper {
             running: key.is_some() && !jobs.is_empty(),
             ..Default::default()
         };
-        self.update_progress(&share.id, &progress);
+        let emitted = self.update_progress(&share.id, &progress);
+        let _ = app.emit_to("main", "media:scrape-progress", emitted);
         let Some(key) = key else { return Ok(()) };
         let mut jobs = stream::iter(jobs)
             .map(|job| self.title_job(key, job))
             .buffer_unordered(3);
         let mut dirty = 0;
         let mut persist_error = None;
+        let mut last_emit = Instant::now();
         while let Some((status, changed)) = jobs.next().await {
             if changed {
                 dirty += 1;
@@ -465,7 +558,11 @@ impl MediaScraper {
                 _ => {}
             }
             progress.completed += 1;
-            self.update_progress(&share.id, &progress);
+            let emitted = self.update_progress(&share.id, &progress);
+            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                let _ = app.emit_to("main", "media:scrape-progress", emitted);
+                last_emit = Instant::now();
+            }
             if dirty >= 12 {
                 persist_error = tokio::task::block_in_place(|| self.persist()).err();
                 dirty = 0;
@@ -475,7 +572,8 @@ impl MediaScraper {
             persist_error = tokio::task::block_in_place(|| self.persist()).err();
         }
         progress.running = false;
-        self.update_progress(&share.id, &progress);
+        let emitted = self.update_progress(&share.id, &progress);
+        let _ = app.emit_to("main", "media:scrape-progress", emitted);
         persist_error.map_or(Ok(()), Err)
     }
 }
@@ -487,18 +585,20 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn prepare_jobs(
+fn build_jobs(
     root: &Path,
     source_id: &str,
+    items: &[MediaItem],
+    nfo_paths: &HashMap<String, PathBuf>,
     manual_ids: &HashMap<String, u64>,
-) -> Result<(usize, u64, Vec<ScrapeJob>), String> {
-    let items = smb_library::scan(root)?;
+) -> Result<(usize, u64, Vec<ScrapeJob>, HashMap<String, String>), String> {
     let canonical_root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut jobs: Vec<ScrapeJob> = Vec::new();
     let mut queries = HashMap::new();
     let mut series_folders = HashMap::new();
+    let mut nfo_keys = HashMap::new();
     let mut signature = DefaultHasher::new();
-    for item in &items {
+    for item in items {
         (
             &item.id,
             item.updated_at,
@@ -518,22 +618,32 @@ fn prepare_jobs(
             .flatten();
         let existing = folder.and_then(|folder| series_folders.get(folder).copied());
         let index = existing.unwrap_or_else(|| {
-            let local = local_nfo(&canonical_root, &item.stream_url, series).unwrap_or_default();
+            // Only open & parse NFO files that were actually observed during the single SMB scan.
+            let local = nfo_paths
+                .get(&item.id)
+                .and_then(|path| read_nfo_file(&canonical_root, path, series))
+                .unwrap_or_default();
             let query = TitleQuery::new(
                 &local,
                 item.poster_title.as_deref().unwrap_or(&item.title),
                 item.poster_year.as_deref(),
                 series,
             );
-            let manual_id = manual_ids.get(&FileMediaTarget::for_item(source_id, item).key()).copied();
-            let index = *queries.entry((query.cache_key(), manual_id)).or_insert_with(|| {
-                jobs.push(ScrapeJob {
-                    query,
-                    manual_id,
-                    seasons: HashMap::new(),
+            let target_key = FileMediaTarget::for_item(source_id, item).key();
+            if local.tmdb_id.is_some() || local.title.is_some() || local.year.is_some() {
+                nfo_keys.insert(target_key.clone(), query.cache_key());
+            }
+            let manual_id = manual_ids.get(&target_key).copied();
+            let index = *queries
+                .entry((query.cache_key(), manual_id))
+                .or_insert_with(|| {
+                    jobs.push(ScrapeJob {
+                        query,
+                        manual_id,
+                        seasons: HashMap::new(),
+                    });
+                    jobs.len() - 1
                 });
-                jobs.len() - 1
-            });
             if let Some(folder) = folder {
                 // Only trust the folder grouping when the catalog identifies it as a show.
                 if item.series_id.is_some() {
@@ -550,7 +660,18 @@ fn prepare_jobs(
                 .insert(number);
         }
     }
-    Ok((items.len(), signature.finish(), jobs))
+    Ok((items.len(), signature.finish(), jobs, nfo_keys))
+}
+
+#[cfg(test)]
+fn prepare_jobs(
+    root: &Path,
+    source_id: &str,
+    manual_ids: &HashMap<String, u64>,
+) -> Result<(usize, u64, Vec<ScrapeJob>), String> {
+    let (items, nfo_paths) = smb_library::scan_with_nfo(root)?;
+    let (files, sig, jobs, _) = build_jobs(root, source_id, &items, &nfo_paths, manual_ids)?;
+    Ok((files, sig, jobs))
 }
 
 pub fn start(app: AppHandle) {
@@ -565,12 +686,13 @@ pub fn start(app: AppHandle) {
                 .map(str::trim)
                 .filter(|key| !key.is_empty());
             for share in &config.network_shares {
-                if let Err(error) = scraper.scrape_share(share, key).await {
+                if let Err(error) = scraper.scrape_share(&app, share, key).await {
                     eprintln!("SMB 媒体刮削暂时无法完成：{error}");
                 }
             }
             if config.auto_sync_config && scraper.revision.load(Ordering::Relaxed) != revision {
-                app.state::<crate::peer::PeerState>().push_shared_config_to_peers(app.clone());
+                app.state::<crate::peer::PeerState>()
+                    .push_shared_config_to_peers(app.clone());
             }
             tokio::select! {
                 _ = tokio::time::sleep(SCAN_INTERVAL) => {},
@@ -586,6 +708,7 @@ pub fn media_scrape_progress(
     scraper: State<'_, MediaScraper>,
 ) -> Option<ScrapeProgress> {
     let mut progress = scraper.progress.lock().unwrap().get(&share_id)?.clone();
+    progress.share_id = Some(share_id);
     progress.revision = scraper.revision.load(Ordering::Relaxed);
     Some(progress)
 }
@@ -601,32 +724,53 @@ mod tests {
         let source = MediaScraper::new(source_dir.path());
         let target = MediaScraper::new(target_dir.path());
         source.cache.lock().unwrap().titles.extend([
-            ("matched".into(), SavedTitle {
-                info: Some(MediaMetadata { tmdb_id: Some(42), ..Default::default() }),
-                status: ScrapeStatus::Matched,
-                retry_at: u64::MAX,
-            }),
-            ("retry".into(), SavedTitle {
-                info: None,
-                status: ScrapeStatus::Retry,
-                retry_at: 100,
-            }),
+            (
+                "matched".into(),
+                SavedTitle {
+                    info: Some(MediaMetadata {
+                        tmdb_id: Some(42),
+                        ..Default::default()
+                    }),
+                    status: ScrapeStatus::Matched,
+                    retry_at: u64::MAX,
+                },
+            ),
+            (
+                "retry".into(),
+                SavedTitle {
+                    info: None,
+                    status: ScrapeStatus::Retry,
+                    retry_at: 100,
+                },
+            ),
         ]);
-        source.cache.lock().unwrap().seasons.insert("42:1".into(), SavedSeason {
-            episodes: HashMap::from([(1, EpisodeMetadata {
-                title: Some("Episode 1".into()),
-                thumbnail_url: Some("https://image.tmdb.org/t/p/w300/frame.jpg".into()),
+        source.cache.lock().unwrap().seasons.insert(
+            "42:1".into(),
+            SavedSeason {
+                episodes: HashMap::from([(
+                    1,
+                    EpisodeMetadata {
+                        title: Some("Episode 1".into()),
+                        thumbnail_url: Some("https://image.tmdb.org/t/p/w300/frame.jpg".into()),
+                        ..Default::default()
+                    },
+                )]),
                 ..Default::default()
-            })]),
-            ..Default::default()
-        });
-        target.cache.lock().unwrap().seasons.insert("42:1".into(), SavedSeason {
-            episodes: HashMap::from([(1, EpisodeMetadata {
-                title: Some("Local title".into()),
+            },
+        );
+        target.cache.lock().unwrap().seasons.insert(
+            "42:1".into(),
+            SavedSeason {
+                episodes: HashMap::from([(
+                    1,
+                    EpisodeMetadata {
+                        title: Some("Local title".into()),
+                        ..Default::default()
+                    },
+                )]),
                 ..Default::default()
-            })]),
-            ..Default::default()
-        });
+            },
+        );
 
         let payload = source.export_scrape_results().unwrap();
         assert!(target.merge_scrape_results(payload.as_deref()).unwrap());
@@ -634,7 +778,10 @@ mod tests {
 
         let restarted = MediaScraper::new(target_dir.path());
         let cache = restarted.cache.lock().unwrap();
-        assert_eq!(cache.titles["matched"].info.as_ref().unwrap().tmdb_id, Some(42));
+        assert_eq!(
+            cache.titles["matched"].info.as_ref().unwrap().tmdb_id,
+            Some(42)
+        );
         assert!(!cache.titles.contains_key("retry"));
         let season = &cache.seasons["42:1"];
         assert_eq!(season.episodes[&1].title.as_deref(), Some("Local title"));
@@ -653,21 +800,74 @@ mod tests {
         assert_eq!(items.len(), 2);
         let target = FileMediaTarget::for_item("share", &items[0]);
         let poster = "https://image.tmdb.org/t/p/w780/selected.jpg";
-        MediaScraper::new(dir.path()).save_manual_match(&target, MediaMetadata {
-            tmdb_id: Some(42),
-            poster_url: Some(poster.into()),
-            ..MediaMetadata::default()
-        }).unwrap();
+        MediaScraper::new(dir.path())
+            .save_manual_match(
+                &target,
+                MediaMetadata {
+                    tmdb_id: Some(42),
+                    title: Some("中文片名".into()),
+                    poster_url: Some(poster.into()),
+                    ..MediaMetadata::default()
+                },
+            )
+            .unwrap();
 
         let scraper = MediaScraper::new(dir.path());
         assert_eq!(scraper.manual_match(&target).unwrap().tmdb_id, Some(42));
         scraper.apply_artwork("share", &mut items);
         assert_eq!(items[0].poster_url.as_deref(), Some(poster));
+        assert_eq!(items[0].title, "中文片名");
+        assert_eq!(items[0].poster_title.as_deref(), Some("Same Name"));
         assert!(items[1].poster_url.is_none());
 
-        let (_, _, jobs) = prepare_jobs(dir.path(), "share", &HashMap::from([(target.key(), 42)])).unwrap();
+        let (_, _, jobs) =
+            prepare_jobs(dir.path(), "share", &HashMap::from([(target.key(), 42)])).unwrap();
         assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs.iter().filter(|job| job.manual_id == Some(42)).count(), 1);
+        assert_eq!(
+            jobs.iter().filter(|job| job.manual_id == Some(42)).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn apply_artwork_hits_nfo_tmdbid_cache_and_localizes_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let movie = dir.path().join("The.Matrix.1999.2160p.mkv");
+        let nfo = dir.path().join("The.Matrix.1999.2160p.nfo");
+        std::fs::write(&movie, b"").unwrap();
+        std::fs::write(&nfo, r#"<movie><uniqueid type="tmdb">603</uniqueid></movie>"#).unwrap();
+
+        let (mut items, nfo_paths) = smb_library::scan_with_nfo(dir.path()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(nfo_paths.contains_key(&items[0].id));
+
+        let (_, _, jobs, discovered_nfo_keys) =
+            build_jobs(dir.path(), "share", &items, &nfo_paths, &HashMap::new()).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].query.cache_key(), "movie:603");
+
+        let scraper = MediaScraper::new(dir.path());
+        scraper.nfo_keys.lock().unwrap().extend(discovered_nfo_keys);
+        scraper.cache.lock().unwrap().titles.insert(
+            "movie:603".into(),
+            SavedTitle {
+                info: Some(MediaMetadata {
+                    tmdb_id: Some(603),
+                    title: Some("黑客帝国".into()),
+                    poster_url: Some("https://image.tmdb.org/t/p/w780/matrix.jpg".into()),
+                    ..Default::default()
+                }),
+                status: ScrapeStatus::Matched,
+                retry_at: u64::MAX,
+            },
+        );
+        scraper.apply_artwork("share", &mut items);
+        assert_eq!(items[0].title, "黑客帝国");
+        assert_eq!(items[0].poster_title.as_deref(), Some("The Matrix"));
+        assert_eq!(
+            items[0].poster_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w780/matrix.jpg")
+        );
     }
 
     #[test]

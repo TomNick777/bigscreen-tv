@@ -1,12 +1,26 @@
 use crate::config::NetworkShare;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, Prefix};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_SESSION_CREDENTIAL_CONFLICT, NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::WNet::{
     WNetAddConnection2W, CONNECT_TEMPORARY, NETRESOURCEW, RESOURCETYPE_DISK,
 };
+
+const CONNECTION_CACHE_TTL: Duration = Duration::from_secs(180);
+
+struct CachedConnection {
+    username: Option<String>,
+    password: Option<String>,
+    verified_at: Instant,
+}
+
+static CONNECTIONS: LazyLock<Mutex<HashMap<String, CachedConnection>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn unc_root(path: &Path) -> Option<Vec<u16>> {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
@@ -26,6 +40,20 @@ fn unc_root(path: &Path) -> Option<Vec<u16>> {
     )
 }
 
+fn cache_key(remote: &[u16]) -> String {
+    let slice = remote.strip_suffix(&[0]).unwrap_or(remote);
+    String::from_utf16_lossy(slice).to_ascii_lowercase()
+}
+
+pub(crate) fn invalidate(share_path: &str) {
+    if let Some(remote) = unc_root(Path::new(share_path)) {
+        let key = cache_key(&remote);
+        if let Ok(mut guard) = CONNECTIONS.lock() {
+            guard.remove(&key);
+        }
+    }
+}
+
 pub(crate) fn connect(share: &NetworkShare) -> Result<(), String> {
     if share.username.is_none() && share.password.is_none() {
         return Ok(());
@@ -34,6 +62,17 @@ pub(crate) fn connect(share: &NetworkShare) -> Result<(), String> {
     let Some(mut remote) = unc_root(path) else {
         return Ok(());
     };
+    let key = cache_key(&remote);
+    if let Ok(guard) = CONNECTIONS.lock() {
+        if let Some(cached) = guard.get(&key) {
+            if cached.username == share.username
+                && cached.password == share.password
+                && cached.verified_at.elapsed() < CONNECTION_CACHE_TTL
+            {
+                return Ok(());
+            }
+        }
+    }
     let wide = |value: Option<&str>| {
         value.map(|value| {
             OsStr::new(value)
@@ -61,7 +100,18 @@ pub(crate) fn connect(share: &NetworkShare) -> Result<(), String> {
             CONNECT_TEMPORARY,
         )
     };
-    resolve_connection(result, path)
+    resolve_connection(result, path)?;
+    if let Ok(mut guard) = CONNECTIONS.lock() {
+        guard.insert(
+            key,
+            CachedConnection {
+                username: share.username.clone(),
+                password: share.password.clone(),
+                verified_at: Instant::now(),
+            },
+        );
+    }
+    Ok(())
 }
 
 fn resolve_connection(result: WIN32_ERROR, path: &Path) -> Result<(), String> {

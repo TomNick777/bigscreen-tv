@@ -1,27 +1,53 @@
 use crate::config::{ConfigState, StreamingQuality};
 use crate::gamepad::{GamepadState, InputMode};
 use crate::games::{ActiveAppInfo, ProcessTracker};
+use futures_util::future::select_ok;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::process::Stdio;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 
-#[derive(Default)]
-pub struct StreamSession(pub(crate) tokio::sync::Mutex<()>);
+pub struct StreamSession(pub(crate) tokio::sync::Mutex<()>, watch::Sender<u64>);
 
-#[derive(Serialize)]
+impl Default for StreamSession {
+    fn default() -> Self {
+        let (tx, _) = watch::channel(0u64);
+        Self(tokio::sync::Mutex::new(()), tx)
+    }
+}
+
+impl StreamSession {
+    pub fn cancel(&self) {
+        self.1.send_modify(|gen| *gen = gen.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_cancel(&self) -> watch::Receiver<u64> {
+        let mut rx = self.1.subscribe();
+        rx.borrow_and_update();
+        rx
+    }
+}
+
+#[tauri::command]
+pub fn cancel_stream_attempt(session: State<'_, StreamSession>) {
+    session.cancel();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHost {
-    name: String,
-    ip: String,
+    pub name: String,
+    pub ip: String,
 }
 
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct StreamStatusEvent {
+    pub attempt_id: Option<u32>,
     pub host: String,
     pub app_name: Option<String>,
     pub stage: String,
@@ -30,10 +56,16 @@ pub struct StreamStatusEvent {
     pub window_ready: bool,
 }
 
-fn emit_stream_status(app: Option<&AppHandle>, host: &str, app_name: &Option<String>,
-    stage: &str, message: impl Into<String>, window_ready: bool) {
-    if let Some(app) = app {
-        let _ = app.emit("stream:status", StreamStatusEvent {
+#[derive(Clone, Copy)]
+pub(crate) struct StreamReport<'a> {
+    pub app: &'a AppHandle,
+    pub attempt_id: Option<u32>,
+}
+
+impl StreamReport<'_> {
+    pub(crate) fn emit(self, host: &str, app_name: &Option<String>, stage: &str, message: impl Into<String>, window_ready: bool) {
+        let _ = self.app.emit("stream:status", StreamStatusEvent {
+            attempt_id: self.attempt_id,
             host: host.to_string(), app_name: app_name.clone(), stage: stage.to_string(),
             message: message.into(), window_ready,
         });
@@ -41,7 +73,16 @@ fn emit_stream_status(app: Option<&AppHandle>, host: &str, app_name: &Option<Str
 }
 
 #[tauri::command]
-pub async fn discover_streaming_hosts() -> Result<Vec<DiscoveredHost>, String> {
+pub async fn discover_streaming_hosts(
+    peer_state: State<'_, crate::peer::PeerState>,
+) -> Result<Vec<DiscoveredHost>, String> {
+    if peer_state.is_nvstream_browsing() {
+        return Ok(peer_state.discovered_streaming_hosts());
+    }
+    discover_streaming_hosts_oneshot().await
+}
+
+async fn discover_streaming_hosts_oneshot() -> Result<Vec<DiscoveredHost>, String> {
     const SERVICE: &str = "_nvstream._tcp.local.";
     let local_addresses: HashSet<_> = if_addrs::get_if_addrs()
         .unwrap_or_default()
@@ -99,60 +140,154 @@ fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
     Ok(bytes)
 }
 
-#[tauri::command]
-pub fn wake_on_lan(mac: String) -> Result<(), String> {
-    let mac_bytes = parse_mac(&mac)?;
+fn build_magic_packet(mac_bytes: [u8; 6]) -> Vec<u8> {
     let mut packet = Vec::with_capacity(102);
     packet.extend_from_slice(&[0xFF; 6]);
     for _ in 0..16 {
         packet.extend_from_slice(&mac_bytes);
     }
+    packet
+}
 
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-    socket.set_broadcast(true).map_err(|e| e.to_string())?;
-    socket
-        .send_to(&packet, "255.255.255.255:9")
-        .map_err(|e| e.to_string())?;
-    Ok(())
+fn subnet_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(ip) | !u32::from(netmask))
+}
+
+fn lan_broadcast_targets() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                if v4.ip.is_private() && !v4.ip.is_loopback() && v4.prefixlen < 32 {
+                    let bcast = v4
+                        .broadcast
+                        .unwrap_or_else(|| subnet_broadcast(v4.ip, v4.netmask));
+                    if seen.insert((v4.ip, bcast)) {
+                        targets.push((v4.ip, bcast));
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+#[tauri::command]
+pub fn wake_on_lan(mac: String) -> Result<(), String> {
+    let mac_bytes = parse_mac(&mac)?;
+    let packet = build_magic_packet(mac_bytes);
+    let mut sent_any = false;
+    let mut last_err: Option<String> = None;
+
+    for (local_ip, bcast_ip) in lan_broadcast_targets() {
+        match UdpSocket::bind((local_ip, 0)) {
+            Ok(socket) => {
+                if let Err(e) = socket.set_broadcast(true) {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+                for port in [9u16, 7u16] {
+                    match socket.send_to(&packet, (bcast_ip, port)) {
+                        Ok(_) => sent_any = true,
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+            }
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+
+    match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        Ok(socket) => {
+            if socket.set_broadcast(true).is_ok() {
+                if socket.send_to(&packet, (Ipv4Addr::BROADCAST, 9)).is_ok() {
+                    sent_any = true;
+                }
+            }
+        }
+        Err(e) => last_err = Some(e.to_string()),
+    }
+
+    if sent_any {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or_else(|| "无法发送网络唤醒魔术包".into()))
+    }
+}
+
+async fn probe_tcp_port(ip: &str, port: u16) -> Result<(), ()> {
+    let addr = format!("{ip}:{port}");
+    match tokio::time::timeout(
+        Duration::from_millis(700),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+pub(crate) async fn is_host_stream_reachable(ip: &str) -> bool {
+    let probes = [47984u16, 47989, 47990]
+        .into_iter()
+        .map(|port| Box::pin(probe_tcp_port(ip, port)));
+    select_ok(probes).await.is_ok()
 }
 
 #[tauri::command]
 pub async fn check_host_online(ip: String) -> bool {
-    let ports = [47984u16, 47989, 47990];
-    for port in ports {
-        let addr = format!("{ip}:{port}");
-        if let Ok(Ok(_)) = tokio::time::timeout(
-            Duration::from_millis(700),
-            tokio::net::TcpStream::connect(&addr),
-        )
-        .await
-        {
-            return true;
-        }
-    }
-    false
+    is_host_stream_reachable(&ip).await
 }
 
 #[tauri::command]
 pub async fn fetch_moonlight_apps(
     host: String,
     cfg_state: State<'_, ConfigState>,
+    session: State<'_, StreamSession>,
 ) -> Result<Vec<String>, String> {
-    list_apps(&moonlight_path(&cfg_state)?, &host).await
+    let mut cancel_rx = session.subscribe_cancel();
+    list_apps_cancelable(&moonlight_path(&cfg_state)?, &host, Some(&mut cancel_rx)).await
 }
 
-pub(crate) async fn list_apps(moonlight: &str, host: &str) -> Result<Vec<String>, String> {
+pub(crate) async fn list_apps_cancelable(
+    moonlight: &str,
+    host: &str,
+    cancel: Option<&mut watch::Receiver<u64>>,
+) -> Result<Vec<String>, String> {
     let mut command = Command::new(moonlight);
-    command.args(["list", "--", host]).kill_on_drop(true);
+    command
+        .args(["list", "--", host])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = tokio::time::timeout(Duration::from_secs(25), command.output())
-        .await
-        .map_err(|_| "获取串流应用超时".to_string())?
+    let child = command
+        .spawn()
         .map_err(|e| format!("无法启动 Moonlight：{e}"))?;
+
+    let output = match cancel {
+        Some(rx) => {
+            tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output()) => {
+                    res.map_err(|_| "获取串流应用超时".to_string())?
+                        .map_err(|e| format!("无法启动 Moonlight：{e}"))?
+                }
+                _ = rx.changed() => {
+                    return Err("已取消串流连接".into());
+                }
+            }
+        }
+        None => tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
+            .await
+            .map_err(|_| "获取串流应用超时".to_string())?
+            .map_err(|e| format!("无法启动 Moonlight：{e}"))?,
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -192,6 +327,7 @@ pub async fn open_moonlight_pairing(
 ) -> Result<Vec<String>, String> {
     let moonlight = moonlight_path(&cfg_state)?;
     let _guard = session.0.try_lock().map_err(|_| "请先结束当前串流或配对")?;
+    let mut cancel_rx = session.subscribe_cancel();
     let _gamepad_guard = StreamGamepadGuard::enter(Some(&app));
     let mut child = Command::new(&moonlight)
         .args(["pair", "--", &host])
@@ -200,16 +336,43 @@ pub async fn open_moonlight_pairing(
         .map_err(|e| format!("无法打开 Moonlight 配对窗口：{e}"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        match tokio::time::timeout_at(deadline, list_apps(&moonlight, &host)).await {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = cancel_rx.changed() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("已取消配对".into());
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("等待 Moonlight 配对超时。可以再次尝试配对。".into());
+            }
+        }
+        let child_exited = child.try_wait().map_err(|e| e.to_string())?.is_some();
+        match tokio::time::timeout_at(
+            deadline,
+            list_apps_cancelable(&moonlight, &host, Some(&mut cancel_rx)),
+        )
+        .await
+        {
             Ok(Ok(apps)) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Ok(apps);
             }
-            Ok(Err(_)) if child.try_wait().map_err(|e| e.to_string())?.is_none() => {}
+            Ok(Err(e)) if e == "已取消串流连接" => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("已取消配对".into());
+            }
+            Ok(Err(_)) if !child_exited && child.try_wait().map_err(|e| e.to_string())?.is_none() => {}
             Ok(Err(_)) => return Err("Moonlight 配对窗口已关闭。可以再次尝试配对。".into()),
-            Err(_) => return Err("等待 Moonlight 配对超时。可以再次尝试配对。".into()),
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err("等待 Moonlight 配对超时。可以再次尝试配对。".into());
+            }
         }
     }
 }
@@ -219,11 +382,12 @@ pub async fn launch_moonlight_stream(
     app: AppHandle,
     host: String,
     app_name: Option<String>,
+    attempt_id: Option<u32>,
     cfg_state: State<'_, ConfigState>,
     tracker: State<'_, ProcessTracker>,
     session: State<'_, StreamSession>,
 ) -> Result<bool, String> {
-    launch_stream_session(&host, app_name, &cfg_state, &tracker, &session, Some(&app)).await
+    launch_stream_session(&host, app_name, &cfg_state, &tracker, &session, StreamReport { app: &app, attempt_id }).await
 }
 
 fn parse_resolution(spec: &str) -> Option<(u32, u32)> {
@@ -365,20 +529,46 @@ pub(crate) async fn launch_stream_session(
     cfg_state: &ConfigState,
     tracker: &ProcessTracker,
     session: &StreamSession,
-    app: Option<&AppHandle>,
+    report: StreamReport<'_>,
 ) -> Result<bool, String> {
+    let _guard = session.0.try_lock().map_err(|_| {
+        "已有串流或配对正在运行。请先返回 Moonlight 结束当前会话，再启动下一项。".to_string()
+    })?;
+    let cancel_rx = session.subscribe_cancel();
     let moonlight = moonlight_path(cfg_state)?;
+    launch_stream_session_locked(
+        host,
+        host,
+        app_name,
+        &moonlight,
+        cfg_state,
+        tracker,
+        report,
+        cancel_rx,
+    )
+    .await
+}
+
+pub(crate) async fn launch_stream_session_locked(
+    host_connect: &str,
+    event_host: &str,
+    app_name: Option<String>,
+    moonlight: &str,
+    cfg_state: &ConfigState,
+    tracker: &ProcessTracker,
+    report: StreamReport<'_>,
+    mut cancel_rx: watch::Receiver<u64>,
+) -> Result<bool, String> {
     let quality = {
         let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
         cfg.streaming_quality.clone()
     };
-    let detected = detect_client_display(app);
+    let detected = detect_client_display(Some(report.app));
     let (width, height, fps, bitrate_kbps) = resolve_stream_params(&quality, detected);
 
-    let mut cmd = Command::new(&moonlight);
-    emit_stream_status(
-        app,
-        host,
+    let mut cmd = Command::new(moonlight);
+    report.emit(
+        event_host,
         &app_name,
         "launching",
         format!(
@@ -400,18 +590,15 @@ pub(crate) async fn launch_stream_session(
             "--bitrate",
             &bitrate_kbps.to_string(),
             "--",
-            host,
+            host_connect,
             app,
         ]);
-        format!("Moonlight: {app} ({host})")
+        format!("Moonlight: {app} ({host_connect})")
     } else {
-        format!("Moonlight ({host})")
+        format!("Moonlight ({host_connect})")
     };
 
-    let _guard = session.0.try_lock().map_err(|_| {
-        "已有串流或配对正在运行。请先返回 Moonlight 结束当前会话，再启动下一项。".to_string()
-    })?;
-    let _gamepad_guard = StreamGamepadGuard::enter(app);
+    let _gamepad_guard = StreamGamepadGuard::enter(Some(report.app));
     let mut child = {
         let mut active = tracker.active.lock().map_err(|e| e.to_string())?;
         let child = cmd
@@ -421,7 +608,7 @@ pub(crate) async fn launch_stream_session(
             .spawn()
             .map_err(|e| {
                 let message = format!("无法启动 Moonlight：{e}");
-                emit_stream_status(app, host, &app_name, "failed", &message, false);
+                report.emit(event_host, &app_name, "failed", &message, false);
                 message
             })?;
         *active = Some(ActiveAppInfo {
@@ -432,13 +619,47 @@ pub(crate) async fn launch_stream_session(
         });
         child
     };
+    report.emit(event_host, &app_name, "waiting_video", "Moonlight 已启动，正在等待串流窗口…", false);
     let stream_pid = child.id();
-    let mut log = BufReader::new(child.stderr.take().ok_or("无法读取 Moonlight 日志")?);
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Ok(mut active) = tracker.active.lock() {
+            if active.as_ref().is_some_and(|info| info.kind == "moonlight" && info.pid == stream_pid) {
+                *active = None;
+            }
+        }
+        let message = "无法读取 Moonlight 日志".to_string();
+        report.emit(event_host, &app_name, "failed", &message, false);
+        return Err(message);
+    };
+    let mut log = BufReader::new(stderr);
     let mut line = Vec::new();
     let mut connected = false;
+    let mut saw_video_stream = false;
     let mut error = None;
     let mut stderr_tail: Vec<String> = Vec::new();
-    while let Ok(1..) = log.read_until(b'\n', &mut line).await {
+    let startup_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut timed_out = false;
+    let mut canceled = false;
+    loop {
+        let read = tokio::select! {
+            read = log.read_until(b'\n', &mut line) => read,
+            _ = cancel_rx.changed(), if !connected => {
+                canceled = true;
+                let _ = child.start_kill();
+                break;
+            }
+            _ = tokio::time::sleep_until(startup_deadline), if !connected && app_name.is_some() => {
+                timed_out = true;
+                error = Some("等待 Moonlight 串流窗口超时。".to_string());
+                let _ = child.start_kill();
+                break;
+            }
+        };
+        if !matches!(read, Ok(1..)) {
+            break;
+        }
         let message = String::from_utf8_lossy(&line);
         let trimmed = message.trim();
         if !trimmed.is_empty() {
@@ -447,13 +668,15 @@ pub(crate) async fn launch_stream_session(
             }
             stderr_tail.push(trimmed.to_string());
         }
+        if message.contains("Video stream is ") {
+            saw_video_stream = true;
+        }
         // Moonlight 6.2.0 logs "Video stream is <w>x<h>x<fps>" once the decoder/stream window initializes.
         if !connected
-            && (message.contains("Video stream is ")
-                || message.contains("Initial window dimensions:"))
+            && (saw_video_stream || message.contains("Initial window dimensions:"))
         {
             connected = true;
-            emit_stream_status(app, host, &app_name, "window_ready",
+            report.emit(event_host, &app_name, "window_ready",
                 "Moonlight 串流窗口已就绪；尚未核实首帧", true);
         }
         if message.contains("Qt Critical:") || message.contains("Qt Fatal:") {
@@ -471,17 +694,25 @@ pub(crate) async fn launch_stream_session(
             *active = None;
         }
     }
-    if !status.success() || (app_name.is_some() && !connected) {
+    if canceled {
+        report.emit(event_host, &app_name, "exited", "已取消串流连接", false);
+        return Err("已取消串流连接".into());
+    }
+    if timed_out
+        || !status.success()
+        || (app_name.is_some() && !connected)
+        || (app_name.is_some() && !saw_video_stream && error.is_some())
+    {
         let mut message = error.unwrap_or_else(|| {
             "Moonlight 已退出，未能确认串流。请检查主机连接和 Moonlight 的提示。".into()
         });
         if !stderr_tail.is_empty() {
             message.push_str(&format!(" [Moonlight: {}]", stderr_tail.join(" | ")));
         }
-        emit_stream_status(app, host, &app_name, "failed", &message, connected);
+        report.emit(event_host, &app_name, "failed", &message, connected);
         return Err(message);
     }
-    emit_stream_status(app, host, &app_name, "exited", "Moonlight 已正常退出", connected);
+    report.emit(event_host, &app_name, "exited", "Moonlight 已正常退出", connected);
     Ok(connected)
 }
 
@@ -516,5 +747,31 @@ mod tests {
             resolve_stream_params(&manual, (3840, 2160, 120)),
             (1920, 1080, 60, 30_000)
         );
+    }
+
+    #[test]
+    fn subnet_broadcast_and_magic_packet_format() {
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(192, 168, 1, 42), Ipv4Addr::new(255, 255, 255, 0)),
+            Ipv4Addr::new(192, 168, 1, 255)
+        );
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(10, 0, 12, 5), Ipv4Addr::new(255, 255, 0, 0)),
+            Ipv4Addr::new(10, 0, 255, 255)
+        );
+        let mac = parse_mac("AA:BB:CC:DD:EE:FF").unwrap();
+        let pkt = build_magic_packet(mac);
+        assert_eq!(pkt.len(), 102);
+        assert_eq!(&pkt[..6], &[0xFF; 6]);
+        assert_eq!(&pkt[6..12], &mac);
+        assert_eq!(&pkt[96..102], &mac);
+    }
+
+    #[tokio::test]
+    async fn stream_session_cancel_notifies_active_subscriber() {
+        let session = StreamSession::default();
+        let mut rx = session.subscribe_cancel();
+        session.cancel();
+        assert!(tokio::time::timeout(Duration::from_millis(100), rx.changed()).await.is_ok());
     }
 }

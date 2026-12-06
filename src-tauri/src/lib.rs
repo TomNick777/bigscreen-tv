@@ -9,7 +9,7 @@ mod media_details;
 mod media_player;
 mod media_scrape;
 mod media_server;
-mod mobile_settings;
+mod mobile_remote;
 mod nas_media;
 mod peer;
 mod peer_tls;
@@ -62,7 +62,7 @@ pub fn run() {
         .manage(streaming::StreamSession::default())
         .manage(host_engine::HostEngineState::default())
         .manage(web_viewer::WebViewerState::default())
-        .manage(mobile_settings::MobileSettings::default())
+        .manage(mobile_remote::MobileRemote::default())
         .manage(peer::PeerState::new())
         .manage(media_player::MediaPlayerState::new(&config::app_data_dir()))
         .manage(media_scrape::MediaScraper::new(&config::app_data_dir()))
@@ -156,8 +156,8 @@ pub fn run() {
             update_channel_configured,
             config::get_config,
             config::save_config,
-            mobile_settings::start_mobile_settings,
-            mobile_settings::stop_mobile_settings,
+            mobile_remote::start_mobile_remote,
+            mobile_remote::stop_mobile_remote,
             windows_sys::get_displays,
             windows_sys::get_audio_devices,
             windows_sys::switch_to_tv_environment,
@@ -177,11 +177,14 @@ pub fn run() {
             gamepad::commit_virtual_keyboard_text,
             web_viewer::open_bilibili,
             web_viewer::bilibili_feed,
+            web_viewer::bili_search,
             web_viewer::open_bilibili_login,
             web_viewer::close_web_viewer,
             games::scan_steam_games,
             games::add_custom_game,
+            games::update_custom_game,
             games::remove_custom_game,
+            games::toggle_favorite_game,
             games::launch_game,
             games::get_active_app,
             games::terminate_active_app,
@@ -192,6 +195,7 @@ pub fn run() {
             streaming::pair_moonlight_host,
             streaming::open_moonlight_pairing,
             streaming::launch_moonlight_stream,
+            streaming::cancel_stream_attempt,
             media_server::fetch_media_items,
             media_server::fetch_media_details,
             media_details::fetch_file_details,
@@ -211,6 +215,7 @@ pub fn run() {
             media_player::media_player_options,
             media_player::media_player_select_track,
             media_player::media_player_control,
+            media_player::media_player_set_rate,
             media_player::media_player_close,
             media_server::fetch_media_segments,
             tools_manager::detect_tools,

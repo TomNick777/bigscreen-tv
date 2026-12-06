@@ -240,7 +240,9 @@ impl HostEngineState {
                 .unwrap_or_default();
             (peer_info.device_name, games)
         };
-        let steam_games = collect_steam_games();
+        let steam_games = tokio::task::spawn_blocking(|| collect_steam_games(false))
+            .await
+            .unwrap_or_default();
         let (conf_path, state_path) =
             write_isolated_config(&dir, &device_name, &custom_games, &steam_games)?;
 
@@ -302,6 +304,22 @@ impl HostEngineState {
             if is_web_ui_listening().await {
                 break;
             }
+            let exited = {
+                let mut guard = self.child.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        *guard = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            };
+            if exited {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
         // Wait briefly for Apollo's GameStream HTTP port (47989) to also start listening
@@ -347,6 +365,36 @@ impl HostEngineState {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+    }
+
+    pub async fn refresh_apps(&self, app: &AppHandle) -> Result<(), String> {
+        let _op = self.op_lock.lock().await;
+        let (host_enabled, custom_games) = {
+            let cfg_state = app.state::<ConfigState>();
+            let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
+            (cfg.host_enabled, cfg.custom_games.clone())
+        };
+        let managed = {
+            let mut guard = self.child.lock().await;
+            match guard.as_mut().map(|c| c.try_wait()) {
+                Some(Ok(None)) => true,
+                Some(_) => {
+                    *guard = None;
+                    false
+                }
+                None => false,
+            }
+        };
+        if !host_enabled && !managed {
+            return Ok(());
+        }
+        let device_name = app.state::<crate::peer::PeerState>().local_info(host_enabled).device_name;
+        let steam_games = tokio::task::spawn_blocking(|| collect_steam_games(false))
+            .await
+            .unwrap_or_default();
+        let dir = engine_dir();
+        let _ = write_isolated_config(&dir, &device_name, &custom_games, &steam_games)?;
+        Ok(())
     }
 
     async fn build_web_ui_auth_cookie(client: &reqwest::Client, creds: &ManagedCreds) -> Option<String> {
@@ -465,7 +513,7 @@ impl HostEngineState {
         let managed = self.status(app).await.managed_by_us;
         if !managed {
             return Err(
-                "检测到系统级 Apollo/Sunshine 服务占用了 47990 端口，无法使用本机托管凭据自动配对。请点击「一键完成本机准备」自动接管服务。"
+                "检测到系统级 Apollo/Sunshine 服务占用了 47990 端口，无法使用本机托管凭据自动配对。请在串流页点击「接管串流服务」。"
                     .into(),
             );
         }
@@ -511,7 +559,11 @@ impl HostEngineState {
                         let addr = item["address"].as_str().unwrap_or("");
                         addr == caller_ip || addr.ends_with(&format!(":{caller_ip}"))
                     })
-                    .or_else(|| pairings.last())
+                    .or_else(|| {
+                        (pairings.len() == 1
+                            && pairings[0]["address"].as_str().unwrap_or("").is_empty())
+                        .then(|| &pairings[0])
+                    })
                     .and_then(|item| item["id"].as_str())
                     .map(str::to_string);
                 match picked {
@@ -563,6 +615,14 @@ impl HostEngineState {
         }
         Ok(())
     }
+}
+
+pub fn schedule_apps_refresh(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let engine = handle.state::<HostEngineState>();
+        let _ = engine.refresh_apps(&handle).await;
+    });
 }
 
 pub fn stop_managed_blocking(app: &AppHandle) {
@@ -820,11 +880,12 @@ fn build_one_click_setup_script(
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let mut lines = vec![
         "$ErrorActionPreference = 'Continue'".to_string(),
+        "$failed = 0".to_string(),
     ];
     if need_apollo {
         if let Some(apollo) = apollo_installer {
             lines.push(format!(
-                "Start-Process -FilePath '{}' -ArgumentList '/S' -Wait -NoNewWindow",
+                "$p = Start-Process -FilePath '{}' -ArgumentList '/S' -Wait -PassThru -NoNewWindow; if ($p.ExitCode -ne 0) {{ $failed = $p.ExitCode }}",
                 esc(apollo)
             ));
         }
@@ -840,7 +901,7 @@ fn build_one_click_setup_script(
     if need_vigem {
         if let Some(vigem) = vigem_installer {
             lines.push(format!(
-                "Start-Process -FilePath '{}' -ArgumentList '/quiet','/norestart' -Wait -NoNewWindow",
+                "$p = Start-Process -FilePath '{}' -ArgumentList '/quiet','/norestart' -Wait -PassThru -NoNewWindow; if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {{ $failed = $p.ExitCode }}",
                 esc(vigem)
             ));
         }
@@ -867,6 +928,7 @@ fn build_one_click_setup_script(
          netsh advfirewall firewall add rule name='BigScreen TV Streaming UDP' dir=in action=allow protocol=UDP localport=47998-48010 enable=yes profile=private,domain | Out-Null"
             .to_string(),
     );
+    lines.push("exit $failed".to_string());
     lines.join("\r\n")
 }
 
@@ -884,12 +946,11 @@ pub(crate) async fn prepare_host_for_stream_request(app: &AppHandle) -> Result<(
         return Ok(());
     }
 
-    // A previously prepared host may have been paused. The local approval
-    // explicitly enables it again, so reuse the installed drivers and firewall rules.
+    // A previously prepared host may have been paused. Reuse the installed
+    // components when Apollo + ViGEmBus are ready and port 47990 isn't occupied
+    // by an unmanaged service, matching StreamingView's readiness check.
     let environment = inspect_host_environment();
     if status.installed
-        && environment.auto_start_tray
-        && environment.vdd_installed
         && environment.vigembus_installed
         && (!status.running || status.managed_by_us)
     {
@@ -946,6 +1007,9 @@ async fn setup_streaming_environment(app: &AppHandle) -> Result<HostEngineStatus
 
         if need_apollo && apollo_installer.is_none() && !apollo_installed {
             return Err("未找到内置 Apollo 安装程序，请重新安装最新版 BigScreen TV。".into());
+        }
+        if need_vigem && vigem_installer.is_none() {
+            return Err("未找到内置 ViGEmBus 虚拟手柄驱动安装程序，请重新安装最新版 BigScreen TV。".into());
         }
 
         let current_exe = std::env::current_exe()

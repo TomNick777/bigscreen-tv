@@ -31,62 +31,114 @@ const VK_ROWS = [
 const QUICK_CHIPS = ["4K", "HDR", "电影", "番剧", "音乐"];
 
 export const OverlayApp: React.FC = () => {
+  const [visible, setVisible] = useState(!isTauriEnv());
   const [activeApp, setActiveApp] = useState<ActiveAppInfo | null>(null);
   const [volume, setVolume] = useState(0.5);
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [vkBuffer, setVkBuffer] = useState("");
   const [shift, setShift] = useState(false);
   const [focusIdx, setFocusIdx] = useState(0);
+  const [confirmPower, setConfirmPower] = useState<"sleep" | "shutdown" | null>(null);
+  const [statusError, setStatusError] = useState("");
 
   const refreshState = useCallback(async () => {
-    const [appInfo, vol] = await Promise.all([api.getActiveApp(), api.getMasterVolume()]);
-    setActiveApp(appInfo);
-    setVolume(vol);
+    try {
+      const [appInfo, vol] = await Promise.all([api.getActiveApp(), api.getMasterVolume()]);
+      setActiveApp(appInfo);
+      setVolume(vol);
+    } catch {
+      // Ignore transient IPC refresh failures while overlay is opening/closing.
+    }
   }, []);
 
   useEffect(() => {
-    const syncTheme = () => {
-      document.documentElement.dataset.theme = "default";
-    };
-    syncTheme();
-    refreshState();
-    const timer = setInterval(refreshState, 2000);
+    document.documentElement.dataset.theme = "default";
+    if (!isTauriEnv()) return;
+
     let disposed = false;
-    let unlisten: (() => void) | undefined;
-    let unlistenSettings: (() => void) | undefined;
-    if (isTauriEnv()) {
-      listen("overlay:open-keyboard", () => {
-        if (!disposed) setShowKeyboard(true);
-      }).then((fn) => {
+    let unlistenKeyboard: (() => void) | undefined;
+    let unlistenVisibility: (() => void) | undefined;
+
+    listen("overlay:open-keyboard", () => {
+      if (!disposed) {
+        setVisible(true);
+        setShowKeyboard(true);
+      }
+    })
+      .then((fn) => {
         if (disposed) fn();
-        else unlisten = fn;
-      }).catch((error) => console.error("Could not listen for overlay keyboard", error));
-      listen("settings:changed", () => {
-        if (!disposed) syncTheme();
-      }).then((fn) => {
+        else unlistenKeyboard = fn;
+      })
+      .catch((error) => console.error("Could not listen for overlay keyboard", error));
+
+    listen<boolean>("overlay:visibility", (event) => {
+      if (disposed) return;
+      const nextVisible = Boolean(event.payload);
+      setVisible(nextVisible);
+      setConfirmPower(null);
+      setStatusError("");
+      if (nextVisible) {
+        setFocusIdx(0);
+      } else {
+        setShowKeyboard(false);
+      }
+    })
+      .then((fn) => {
         if (disposed) fn();
-        else unlistenSettings = fn;
-      }).catch(() => {});
-    }
+        else unlistenVisibility = fn;
+      })
+      .catch((error) => console.error("Could not listen for overlay visibility", error));
+
     return () => {
       disposed = true;
-      clearInterval(timer);
-      unlisten?.();
-      unlistenSettings?.();
+      unlistenKeyboard?.();
+      unlistenVisibility?.();
     };
-  }, [refreshState]);
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    void refreshState();
+    const timer = window.setInterval(() => void refreshState(), 2000);
+    return () => window.clearInterval(timer);
+  }, [visible, refreshState]);
+
+  useEffect(() => {
+    if (!confirmPower) return;
+    const timer = window.setTimeout(() => setConfirmPower(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmPower]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const el = document.querySelector<HTMLElement>(`[data-ov-idx="${focusIdx}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: "auto", block: "nearest", inline: "nearest" });
+    } else {
+      const first = document.querySelector<HTMLElement>("[data-ov-idx]");
+      if (first) {
+        const firstIdx = Number(first.getAttribute("data-ov-idx"));
+        if (!Number.isNaN(firstIdx) && firstIdx !== focusIdx) {
+          setFocusIdx(firstIdx);
+        }
+      }
+    }
+  }, [focusIdx, showKeyboard, activeApp, visible]);
 
   const handleAction = useCallback(
     (action: TvAction) => {
       if (action === "menu") {
-        api.toggleOverlay(false);
+        setConfirmPower(null);
+        void api.toggleOverlay(false);
         return;
       }
       if (action === "back") {
-        if (showKeyboard) {
+        if (confirmPower) {
+          setConfirmPower(null);
+        } else if (showKeyboard) {
           setShowKeyboard(false);
         } else {
-          api.toggleOverlay(false);
+          void api.toggleOverlay(false);
         }
         return;
       }
@@ -96,13 +148,13 @@ export const OverlayApp: React.FC = () => {
       if (action === "left" && currentEl?.dataset.ovRole === "volume") {
         const next = Math.max(0, volume - 0.05);
         setVolume(next);
-        api.setMasterVolume(next);
+        void api.setMasterVolume(next);
         return;
       }
       if (action === "right" && currentEl?.dataset.ovRole === "volume") {
         const next = Math.min(1, volume + 0.05);
         setVolume(next);
-        api.setMasterVolume(next);
+        void api.setMasterVolume(next);
         return;
       }
 
@@ -112,16 +164,17 @@ export const OverlayApp: React.FC = () => {
           const nextIdx = Number(nextEl.getAttribute("data-ov-idx"));
           if (!Number.isNaN(nextIdx)) {
             setFocusIdx(nextIdx);
+            setConfirmPower(null);
           }
         }
       } else if (action === "confirm") {
         currentEl?.click();
       }
     },
-    [focusIdx, showKeyboard, volume]
+    [confirmPower, focusIdx, showKeyboard, volume]
   );
 
-  useTvInput(handleAction);
+  useTvInput(handleAction, visible);
 
   const sendVkBuffer = async (pressEnter: boolean) => {
     const text = vkBuffer;
@@ -130,21 +183,58 @@ export const OverlayApp: React.FC = () => {
     await api.commitVirtualKeyboardText(text, pressEnter);
   };
 
+  const handlePowerAction = async (kind: "sleep" | "shutdown") => {
+    if (confirmPower !== kind) {
+      setStatusError("");
+      setConfirmPower(kind);
+      return;
+    }
+    setConfirmPower(null);
+    setStatusError("");
+    try {
+      if (kind === "sleep") {
+        await api.systemSleep();
+      } else {
+        await api.systemShutdown();
+      }
+    } catch (error) {
+      setStatusError(String(error));
+    }
+  };
+
   let idx = 0;
 
   return (
-    <div className="overlay-backdrop" onClick={() => api.toggleOverlay(false)}>
+    <div className="overlay-backdrop" onClick={() => void api.toggleOverlay(false)}>
       <div className="overlay-drawer" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <div style={{ fontSize: 22, fontWeight: 700 }}>BigScreen 控制中心</div>
           <button
+            type="button"
             className="tv-btn"
             style={{ padding: "8px 12px" }}
-            onClick={() => api.toggleOverlay(false)}
+            aria-label="关闭控制中心"
+            onClick={() => void api.toggleOverlay(false)}
           >
             <X size={18} />
           </button>
         </div>
+
+        {statusError && (
+          <div
+            role="alert"
+            style={{
+              padding: "10px 14px",
+              borderRadius: 12,
+              background: "rgba(239, 68, 68, 0.2)",
+              border: "1px solid rgba(248, 113, 113, 0.45)",
+              color: "#fecaca",
+              fontSize: 14,
+            }}
+          >
+            {statusError}
+          </div>
+        )}
 
         {/* Active App */}
         <div
@@ -163,11 +253,14 @@ export const OverlayApp: React.FC = () => {
             const itemIdx = idx++;
             return (
               <button
+                type="button"
                 data-ov-idx={itemIdx}
                 className={`overlay-item ${focusIdx === itemIdx ? "focused" : ""}`}
                 style={{ background: "rgba(239, 68, 68, 0.25)", borderColor: "rgba(248,113,113,0.4)" }}
                 onMouseEnter={() => setFocusIdx(itemIdx)}
-                onClick={() => api.terminateActiveApp()}
+                onClick={() =>
+                  void api.terminateActiveApp().catch((error) => setStatusError(String(error)))
+                }
               >
                 <span>{activeApp.kind === "media-player" ? "退出播放并保存进度" : "结束当前应用并返回主界面"}</span>
                 <RotateCcw size={18} />
@@ -187,24 +280,24 @@ export const OverlayApp: React.FC = () => {
               style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}
               onMouseEnter={() => setFocusIdx(itemIdx)}
             >
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Volume2 size={18} /> 系统音量（左右键调节）
-            </span>
-            <span>{Math.round(volume * 100)}%</span>
-          </div>
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.02}
-            value={volume}
-            onChange={(e) => {
-              const v = parseFloat(e.target.value);
-              setVolume(v);
-              api.setMasterVolume(v);
-            }}
-          />
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Volume2 size={18} /> 系统音量（左右键调节）
+                </span>
+                <span>{Math.round(volume * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={volume}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  setVolume(v);
+                  void api.setMasterVolume(v);
+                }}
+              />
             </div>
           );
         })()}
@@ -219,34 +312,38 @@ export const OverlayApp: React.FC = () => {
               return (
                 <>
                   <button
+                    type="button"
                     data-ov-idx={i1}
                     className={`tv-btn ${focusIdx === i1 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i1)}
-                    onClick={() => api.mediaPlayerControl("pause")}
+                    onClick={() => void api.mediaPlayerControl("pause")}
                   >
                     <Play size={16} /><Pause size={16} /> 播放/暂停
                   </button>
                   <button
+                    type="button"
                     data-ov-idx={i2}
                     className={`tv-btn ${focusIdx === i2 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i2)}
-                    onClick={() => api.mediaPlayerControl("seek_relative", -15)}
+                    onClick={() => void api.mediaPlayerControl("seek_relative", -15)}
                   >
                     <SkipBack size={16} /> 快退 15s
                   </button>
                   <button
+                    type="button"
                     data-ov-idx={i3}
                     className={`tv-btn ${focusIdx === i3 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i3)}
-                    onClick={() => api.mediaPlayerControl("seek_relative", 15)}
+                    onClick={() => void api.mediaPlayerControl("seek_relative", 15)}
                   >
                     <SkipForward size={16} /> 快进 15s
                   </button>
                   <button
+                    type="button"
                     data-ov-idx={i4}
                     className={`tv-btn ${focusIdx === i4 ? "focused" : ""}`}
                     onMouseEnter={() => setFocusIdx(i4)}
-                    onClick={() => api.mediaPlayerControl("subtitles")}
+                    onClick={() => void api.mediaPlayerControl("subtitles")}
                   >
                     <Subtitles size={16} /> 切换字幕
                   </button>
@@ -261,15 +358,16 @@ export const OverlayApp: React.FC = () => {
           const itemIdx = idx++;
           return (
             <button
+              type="button"
               data-ov-idx={itemIdx}
               className={`overlay-item ${focusIdx === itemIdx ? "focused" : ""}`}
               onMouseEnter={() => setFocusIdx(itemIdx)}
               onClick={() => setShowKeyboard((s) => !s)}
             >
-          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <Keyboard size={18} /> 大屏虚拟键盘
-          </span>
-          <span>{showKeyboard ? "收起" : "展开"}</span>
+              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Keyboard size={18} /> 大屏虚拟键盘
+              </span>
+              <span>{showKeyboard ? "收起" : "展开"}</span>
             </button>
           );
         })()}
@@ -288,9 +386,11 @@ export const OverlayApp: React.FC = () => {
                 return (
                   <button
                     key={chip}
+                    type="button"
                     data-ov-idx={cIdx}
                     className={`vk-key ${focusIdx === cIdx ? "focused" : ""}`}
                     style={{ padding: "6px 10px", fontSize: 13 }}
+                    onMouseEnter={() => setFocusIdx(cIdx)}
                     onClick={() => setVkBuffer((b) => b + chip)}
                   >
                     {chip}
@@ -306,8 +406,10 @@ export const OverlayApp: React.FC = () => {
                   return (
                     <button
                       key={ch}
+                      type="button"
                       data-ov-idx={keyIdx}
                       className={`vk-key ${focusIdx === keyIdx ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusIdx(keyIdx)}
                       onClick={() => setVkBuffer((b) => b + out)}
                     >
                       {out}
@@ -316,52 +418,76 @@ export const OverlayApp: React.FC = () => {
                 })}
               </div>
             ))}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 6 }}>
-              <button
-                data-ov-idx={idx++}
-                className={`vk-key ${focusIdx === idx - 1 ? "focused" : ""}`}
-                onClick={() => setShift((s) => !s)}
-              >
-                {shift ? "小写" : "大写"}
-              </button>
-              <button
-                data-ov-idx={idx++}
-                className={`vk-key ${focusIdx === idx - 1 ? "focused" : ""}`}
-                onClick={() => setVkBuffer((b) => b + " ")}
-              >
-                空格
-              </button>
-              <button
-                data-ov-idx={idx++}
-                className={`vk-key ${focusIdx === idx - 1 ? "focused" : ""}`}
-                onClick={() => setVkBuffer((b) => b.slice(0, -1))}
-              >
-                退格
-              </button>
-              <button
-                data-ov-idx={idx++}
-                className={`vk-key ${focusIdx === idx - 1 ? "focused" : ""}`}
-                onClick={() => setVkBuffer("")}
-              >
-                清空
-              </button>
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              <button
-                data-ov-idx={idx++}
-                className={`tv-btn ${focusIdx === idx - 1 ? "focused" : ""}`}
-                onClick={() => sendVkBuffer(false)}
-              >
-                <Send size={15} /> 发送到页面
-              </button>
-              <button
-                data-ov-idx={idx++}
-                className={`tv-btn primary ${focusIdx === idx - 1 ? "focused" : ""}`}
-                onClick={() => sendVkBuffer(true)}
-              >
-                <Send size={15} /> 发送并搜索
-              </button>
-            </div>
+            {(() => {
+              const shiftIdx = idx++;
+              const spaceIdx = idx++;
+              const backIdx = idx++;
+              const clearIdx = idx++;
+              const sendIdx = idx++;
+              const searchIdx = idx++;
+              return (
+                <>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 6 }}>
+                    <button
+                      type="button"
+                      data-ov-idx={shiftIdx}
+                      className={`vk-key ${focusIdx === shiftIdx ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusIdx(shiftIdx)}
+                      onClick={() => setShift((s) => !s)}
+                    >
+                      {shift ? "小写" : "大写"}
+                    </button>
+                    <button
+                      type="button"
+                      data-ov-idx={spaceIdx}
+                      className={`vk-key ${focusIdx === spaceIdx ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusIdx(spaceIdx)}
+                      onClick={() => setVkBuffer((b) => b + " ")}
+                    >
+                      空格
+                    </button>
+                    <button
+                      type="button"
+                      data-ov-idx={backIdx}
+                      className={`vk-key ${focusIdx === backIdx ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusIdx(backIdx)}
+                      onClick={() => setVkBuffer((b) => b.slice(0, -1))}
+                    >
+                      退格
+                    </button>
+                    <button
+                      type="button"
+                      data-ov-idx={clearIdx}
+                      className={`vk-key ${focusIdx === clearIdx ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusIdx(clearIdx)}
+                      onClick={() => setVkBuffer("")}
+                    >
+                      清空
+                    </button>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <button
+                      type="button"
+                      data-ov-idx={sendIdx}
+                      className={`tv-btn ${focusIdx === sendIdx ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusIdx(sendIdx)}
+                      onClick={() => void sendVkBuffer(false)}
+                    >
+                      <Send size={15} /> 发送到页面
+                    </button>
+                    <button
+                      type="button"
+                      data-ov-idx={searchIdx}
+                      className={`tv-btn primary ${focusIdx === searchIdx ? "focused" : ""}`}
+                      onMouseEnter={() => setFocusIdx(searchIdx)}
+                      onClick={() => void sendVkBuffer(true)}
+                    >
+                      <Send size={15} /> 发送并搜索
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         )}
 
@@ -370,10 +496,16 @@ export const OverlayApp: React.FC = () => {
           const itemIdx = idx++;
           return (
             <button
+              type="button"
               data-ov-idx={itemIdx}
               className={`overlay-item ${focusIdx === itemIdx ? "focused" : ""}`}
               onMouseEnter={() => setFocusIdx(itemIdx)}
-              onClick={() => api.restoreDesktopEnvironment()}
+              onClick={() =>
+                void api
+                  .restoreDesktopEnvironment()
+                  .then(() => setStatusError(""))
+                  .catch((error) => setStatusError(String(error)))
+              }
             >
               <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <Monitor size={18} /> 恢复桌面显示器与音频
@@ -390,28 +522,34 @@ export const OverlayApp: React.FC = () => {
             return (
               <>
                 <button
+                  type="button"
                   data-ov-idx={i1}
                   className={`tv-btn ${focusIdx === i1 ? "focused" : ""}`}
-                  onMouseEnter={() => setFocusIdx(i1)}
-                  onClick={() => api.exitToDesktop()}
+                  onMouseEnter={() => {
+                    setFocusIdx(i1);
+                    setConfirmPower(null);
+                  }}
+                  onClick={() => void api.exitToDesktop()}
                 >
                   <LogOut size={16} /> 退出软件
                 </button>
                 <button
+                  type="button"
                   data-ov-idx={i2}
-                  className={`tv-btn ${focusIdx === i2 ? "focused" : ""}`}
+                  className={`tv-btn ${confirmPower === "sleep" ? "tv-confirm-danger" : ""} ${focusIdx === i2 ? "focused" : ""}`}
                   onMouseEnter={() => setFocusIdx(i2)}
-                  onClick={() => api.systemSleep()}
+                  onClick={() => void handlePowerAction("sleep")}
                 >
-                  <Moon size={16} /> 休眠
+                  <Moon size={16} /> {confirmPower === "sleep" ? "再次确认休眠" : "休眠"}
                 </button>
                 <button
+                  type="button"
                   data-ov-idx={i3}
-                  className={`tv-btn danger ${focusIdx === i3 ? "focused" : ""}`}
+                  className={`tv-btn danger ${confirmPower === "shutdown" ? "tv-confirm-danger" : ""} ${focusIdx === i3 ? "focused" : ""}`}
                   onMouseEnter={() => setFocusIdx(i3)}
-                  onClick={() => api.systemShutdown()}
+                  onClick={() => void handlePowerAction("shutdown")}
                 >
-                  <Power size={16} /> 关机
+                  <Power size={16} /> {confirmPower === "shutdown" ? "再次确认关机" : "关机"}
                 </button>
               </>
             );

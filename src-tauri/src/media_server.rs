@@ -3,17 +3,31 @@ use crate::media_details::{rows, text, CastMember, MediaMetadata};
 use crate::nas_media::{MediaItem, VideoSize};
 use reqwest::RequestBuilder;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tauri::State;
 use urlencoding::encode;
+
+const MAX_CAST_MEMBERS: usize = 15;
+const PLEX_PAGE_SIZE: usize = 200;
+const PLEX_MAX_SECTION_ITEMS: usize = 600;
+const JELLYFIN_PAGE_SIZE: usize = 250;
+const JELLYFIN_MAX_CATALOG_ITEMS: usize = 1000;
 
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
         .expect("HTTP client")
+});
+
+static FAST_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("Fast HTTP client")
 });
 
 fn server_config(id: &str, state: &ConfigState) -> Result<MediaServer, String> {
@@ -36,14 +50,21 @@ fn user_id(server: &MediaServer) -> Result<&str, String> {
         .ok_or_else(|| "Jellyfin/Emby 需要填写 User ID".to_owned())
 }
 
-fn request(server: &MediaServer, path: &str) -> RequestBuilder {
-    let request = CLIENT
+fn request_with(client: &reqwest::Client, server: &MediaServer, path: &str) -> RequestBuilder {
+    let request = client
         .get(format!("{}{path}", server.url.trim_end_matches('/')))
         .header("Accept", "application/json");
     match server.kind {
-        MediaServerKind::Plex => request.header("X-Plex-Token", &server.api_key),
+        MediaServerKind::Plex => request
+            .header("X-Plex-Token", &server.api_key)
+            .header("X-Plex-Client-Identifier", "bigscreen-tv")
+            .header("X-Plex-Product", "BigScreen TV"),
         _ => request.header("X-Emby-Token", &server.api_key),
     }
+}
+
+fn request(server: &MediaServer, path: &str) -> RequestBuilder {
+    request_with(&CLIENT, server, path)
 }
 
 async fn json(request: RequestBuilder) -> Result<Value, String> {
@@ -79,6 +100,175 @@ fn linked_url(server: &MediaServer, path: &str) -> Option<String> {
 fn unsigned(value: &Value) -> Option<u32> {
     let number = value.as_u64().or_else(|| value.as_str()?.parse().ok())?;
     number.try_into().ok()
+}
+
+fn is_plex_video_section(section: &Value) -> bool {
+    matches!(section["type"].as_str(), Some("movie" | "show"))
+}
+
+fn extract_jellyfin_subtitles(server: &MediaServer, item_id: &str, item: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    let media_source = &item["MediaSources"][0];
+    let source_id = text(&media_source["Id"]).unwrap_or_else(|| item_id.to_owned());
+    let streams = if media_source["MediaStreams"].is_array() {
+        &media_source["MediaStreams"]
+    } else {
+        &item["MediaStreams"]
+    };
+    for stream in rows(streams) {
+        if stream["Type"] != "Subtitle" || stream["IsExternal"] != true {
+            continue;
+        }
+        let delivery = stream["DeliveryUrl"]
+            .as_str()
+            .filter(|path| path.starts_with('/'))
+            .map(str::to_owned)
+            .or_else(|| {
+                let index = unsigned(&stream["Index"])?;
+                let codec = stream["Codec"]
+                    .as_str()
+                    .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .unwrap_or("srt");
+                Some(format!(
+                    "/Videos/{}/{}/Subtitles/{index}/0/Stream.{codec}",
+                    encode(item_id),
+                    encode(&source_id)
+                ))
+            });
+        if let Some(url) = delivery.and_then(|path| linked_url(server, &path)) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    urls.truncate(12);
+    urls
+}
+
+fn extract_plex_subtitles(server: &MediaServer, data: &Value) -> Vec<String> {
+    let mut urls = Vec::new();
+    for stream in rows(&data["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0]["Stream"]) {
+        if unsigned(&stream["streamType"]) != Some(3) {
+            continue;
+        }
+        if let Some(key) = stream["key"].as_str().filter(|path| path.starts_with('/')) {
+            if let Some(url) = linked_url(server, key) {
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    urls.truncate(12);
+    urls
+}
+
+pub(crate) async fn external_subtitles(server: &MediaServer, item_id: &str) -> Vec<String> {
+    let id = encode(item_id);
+    match server.kind {
+        MediaServerKind::Plex => {
+            let Ok(data) =
+                json(request_with(&FAST_CLIENT, server, &format!("/library/metadata/{id}"))).await
+            else {
+                return Vec::new();
+            };
+            extract_plex_subtitles(server, &data)
+        }
+        MediaServerKind::Jellyfin | MediaServerKind::Emby => {
+            let Ok(user) = user_id(server) else {
+                return Vec::new();
+            };
+            let req = if matches!(server.kind, MediaServerKind::Jellyfin) {
+                request_with(&FAST_CLIENT, server, &format!("/Items/{id}")).query(&[("UserId", user)])
+            } else {
+                request_with(
+                    &FAST_CLIENT,
+                    server,
+                    &format!("/Users/{}/Items/{id}", encode(user)),
+                )
+            };
+            let Ok(item) = json(req).await else {
+                return Vec::new();
+            };
+            extract_jellyfin_subtitles(server, item_id, &item)
+        }
+    }
+}
+
+pub(crate) async fn report_playback_progress(
+    server: MediaServer,
+    item_id: String,
+    position_seconds: f64,
+    duration_seconds: Option<f64>,
+    paused: bool,
+    finished: bool,
+    stopped: bool,
+) {
+    let base = server.url.trim_end_matches('/');
+    let id = encode(&item_id);
+    match server.kind {
+        MediaServerKind::Plex => {
+            let state = if stopped {
+                "stopped"
+            } else if paused {
+                "paused"
+            } else {
+                "playing"
+            };
+            let time_ms = (position_seconds.max(0.0) * 1000.0).round() as u64;
+            let dur_ms = (duration_seconds.unwrap_or(0.0).max(0.0) * 1000.0).round() as u64;
+            let _ = request_with(&FAST_CLIENT, &server, "/:/timeline")
+                .query(&[
+                    ("ratingKey", item_id.as_str()),
+                    ("key", &format!("/library/metadata/{item_id}")),
+                    ("state", state),
+                    ("time", &time_ms.to_string()),
+                    ("duration", &dur_ms.to_string()),
+                ])
+                .send()
+                .await;
+            if finished {
+                let _ = request_with(&FAST_CLIENT, &server, "/:/scrobble")
+                    .query(&[
+                        ("key", item_id.as_str()),
+                        ("identifier", "com.plexapp.plugins.library"),
+                    ])
+                    .send()
+                    .await;
+            }
+        }
+        MediaServerKind::Jellyfin | MediaServerKind::Emby => {
+            let ticks = (position_seconds.max(0.0) * 10_000_000.0).round() as u64;
+            let endpoint = if stopped {
+                "/Sessions/Playing/Stopped"
+            } else {
+                "/Sessions/Playing/Progress"
+            };
+            let auth = r#"MediaBrowser Client="BigScreen TV", Device="Windows", DeviceId="bigscreen-tv", Version="0.1.9""#;
+            let _ = FAST_CLIENT
+                .post(format!("{base}{endpoint}"))
+                .header("X-Emby-Token", &server.api_key)
+                .header("X-Emby-Authorization", auth)
+                .json(&json!({
+                    "ItemId": item_id,
+                    "PositionTicks": ticks,
+                    "IsPaused": paused,
+                    "PlayMethod": "DirectStream",
+                }))
+                .send()
+                .await;
+            if finished {
+                if let Ok(user) = user_id(&server) {
+                    let _ = FAST_CLIENT
+                        .post(format!("{base}/Users/{}/PlayedItems/{id}", encode(user)))
+                        .header("X-Emby-Token", &server.api_key)
+                        .header("X-Emby-Authorization", auth)
+                        .send()
+                        .await;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -331,6 +521,20 @@ fn plex_item(server: &MediaServer, item: &Value) -> Option<MediaItem> {
     })
 }
 
+async fn fetch_plex_continue_watching(server: &MediaServer) -> Vec<MediaItem> {
+    let data = match json(request(server, "/hubs/continueWatching")).await {
+        Ok(data) => data,
+        Err(_) => match json(request(server, "/library/onDeck")).await {
+            Ok(data) => data,
+            Err(_) => return Vec::new(),
+        },
+    };
+    rows(&data["MediaContainer"]["Metadata"])
+        .filter_map(|item| plex_item(server, item))
+        .filter(|item| !item.stream_url.is_empty() && item.resume_seconds > 10.0)
+        .collect()
+}
+
 #[tauri::command]
 pub async fn fetch_media_items(
     server_id: String,
@@ -340,32 +544,68 @@ pub async fn fetch_media_items(
     let server = server_config(&server_id, &cfg_state)?;
     let catalog = catalog.unwrap_or(false);
     if matches!(server.kind, MediaServerKind::Plex) {
-        let libraries = json(request(&server, "/library/sections")).await?;
+        let (libraries, resume_items) = tokio::join!(
+            json(request(&server, "/library/sections")),
+            async {
+                if catalog {
+                    fetch_plex_continue_watching(&server).await
+                } else {
+                    Vec::new()
+                }
+            }
+        );
+        let libraries = libraries?;
         let mut items = Vec::new();
-        for section in rows(&libraries["MediaContainer"]["Directory"]).take(3) {
+        let mut seen = HashSet::new();
+        let page_size = if catalog { PLEX_PAGE_SIZE } else { 40 };
+        let max_per_section = if catalog { PLEX_MAX_SECTION_ITEMS } else { 40 };
+        for section in rows(&libraries["MediaContainer"]["Directory"])
+            .filter(|section| is_plex_video_section(section))
+        {
             let Some(key) = plex_key(&section["key"]) else {
                 continue;
             };
-            let result = json(
-                request(&server, &format!("/library/sections/{}/all", encode(&key)))
-                    .query(&[("X-Plex-Container-Size", "40")]),
-            )
-            .await;
-            if let Ok(result) = result {
-                items.extend(
-                    rows(&result["MediaContainer"]["Metadata"])
-                        .filter_map(|item| plex_item(&server, item))
-                        .filter(|item| {
-                            !item.stream_url.is_empty() || (catalog && item.item_type == "show")
-                        }),
-                );
+            let mut start = 0usize;
+            while start < max_per_section {
+                let result = json(
+                    request(&server, &format!("/library/sections/{}/all", encode(&key))).query(&[
+                        ("X-Plex-Container-Start", start.to_string()),
+                        ("X-Plex-Container-Size", page_size.to_string()),
+                    ]),
+                )
+                .await;
+                let Ok(result) = result else {
+                    break;
+                };
+                let container = &result["MediaContainer"];
+                let batch = rows(&container["Metadata"]).collect::<Vec<_>>();
+                let count = batch.len();
+                for raw in batch {
+                    if let Some(item) = plex_item(&server, raw) {
+                        if (!item.stream_url.is_empty() || (catalog && item.item_type == "show"))
+                            && seen.insert(item.id.clone())
+                        {
+                            items.push(item);
+                        }
+                    }
+                }
+                let total = container["totalSize"].as_u64().map(|v| v as usize);
+                start += count;
+                if count < page_size || total.is_some_and(|t| start >= t) {
+                    break;
+                }
+            }
+        }
+        for item in resume_items {
+            if seen.insert(item.id.clone()) {
+                items.push(item);
             }
         }
         return Ok(items);
     }
 
     let user = user_id(&server)?;
-    let items_request = |types: &str| {
+    let items_request = |types: &str, start_index: usize, limit: usize| {
         let request = if matches!(server.kind, MediaServerKind::Jellyfin) {
             request(&server, "/Items").query(&[("UserId", user)])
         } else {
@@ -378,25 +618,51 @@ pub async fn fetch_media_items(
             ("EnableUserData", "true"),
             ("SortBy", "DateCreated"),
             ("SortOrder", "Descending"),
-            ("Limit", "60"),
+            ("StartIndex", &start_index.to_string()),
+            ("Limit", &limit.to_string()),
         ])
     };
     if !catalog {
-        let result = json(items_request("Movie,Episode")).await?;
+        let result = json(items_request("Movie,Episode", 0, 60)).await?;
         return Ok(rows(&result["Items"])
             .filter_map(|item| jellyfin_item(&server, item))
             .collect());
     }
-    let (library, resume) = tokio::join!(
-        json(items_request("Movie,Series")),
-        json(items_request("Movie,Episode").query(&[("Filters", "IsResumable")])),
+    let (first_page, resume) = tokio::join!(
+        json(items_request("Movie,Series", 0, JELLYFIN_PAGE_SIZE)),
+        json(items_request("Movie,Episode", 0, 40).query(&[("Filters", "IsResumable")])),
     );
-    let mut items: Vec<_> = rows(&library?["Items"])
+    let first_page = first_page?;
+    let total = first_page["TotalRecordCount"]
+        .as_u64()
+        .map(|v| v as usize)
+        .unwrap_or(0);
+    let mut items: Vec<_> = rows(&first_page["Items"])
         .filter_map(|item| jellyfin_item(&server, item))
         .collect();
+    let mut seen: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
+    let mut offset = rows(&first_page["Items"]).count();
+    while offset < total.min(JELLYFIN_MAX_CATALOG_ITEMS) && offset >= JELLYFIN_PAGE_SIZE {
+        let Ok(page) = json(items_request("Movie,Series", offset, JELLYFIN_PAGE_SIZE)).await else {
+            break;
+        };
+        let batch_len = rows(&page["Items"]).count();
+        if batch_len == 0 {
+            break;
+        }
+        for item in rows(&page["Items"]).filter_map(|item| jellyfin_item(&server, item)) {
+            if seen.insert(item.id.clone()) {
+                items.push(item);
+            }
+        }
+        offset += batch_len;
+        if batch_len < JELLYFIN_PAGE_SIZE {
+            break;
+        }
+    }
     if let Ok(resume) = resume {
         for item in rows(&resume["Items"]).filter_map(|item| jellyfin_item(&server, item)) {
-            if item.resume_seconds > 10.0 && !items.iter().any(|existing| existing.id == item.id) {
+            if item.resume_seconds > 10.0 && seen.insert(item.id.clone()) {
                 items.push(item);
             }
         }
@@ -471,6 +737,7 @@ pub async fn fetch_media_details(
                             image_url: asset(&row["thumb"]),
                         })
                     })
+                    .take(MAX_CAST_MEMBERS)
                     .collect(),
                 ..MediaMetadata::default()
             },
@@ -533,10 +800,75 @@ pub async fn fetch_media_details(
                             .and_then(|id| jellyfin_image(&server, id, "Primary", 220)),
                     })
                 })
+                .take(MAX_CAST_MEMBERS)
                 .collect(),
             ..MediaMetadata::default()
         },
         episodes,
         item: (!series).then(|| jellyfin_item(&server, &item)).flatten(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_server(kind: MediaServerKind) -> MediaServer {
+        MediaServer {
+            id: "s1".into(),
+            kind,
+            name: "Test".into(),
+            url: "http://192.168.1.10:8096".into(),
+            api_key: "token123".into(),
+            user_id: Some("u1".into()),
+        }
+    }
+
+    #[test]
+    fn filters_plex_sections_to_video_only() {
+        assert!(is_plex_video_section(&json!({"type": "movie", "key": "1"})));
+        assert!(is_plex_video_section(&json!({"type": "show", "key": "2"})));
+        assert!(!is_plex_video_section(&json!({"type": "artist", "key": "3"})));
+        assert!(!is_plex_video_section(&json!({"type": "photo", "key": "4"})));
+    }
+
+    #[test]
+    fn extracts_external_subtitles_for_jellyfin_and_plex() {
+        let jf = test_server(MediaServerKind::Jellyfin);
+        let jf_item = json!({
+            "MediaSources": [{
+                "Id": "src1",
+                "MediaStreams": [
+                    {"Type": "Subtitle", "IsExternal": false, "Index": 2, "Codec": "subrip"},
+                    {"Type": "Subtitle", "IsExternal": true, "Index": 3, "Codec": "ass", "DeliveryUrl": "/Videos/item1/src1/Subtitles/3/0/Stream.ass"},
+                    {"Type": "Subtitle", "IsExternal": true, "Index": 4, "Codec": "srt"}
+                ]
+            }]
+        });
+        let subs = extract_jellyfin_subtitles(&jf, "item1", &jf_item);
+        assert_eq!(subs.len(), 2);
+        assert!(subs[0].ends_with("/Stream.ass?api_key=token123"));
+        assert!(subs[1].ends_with("/Subtitles/4/0/Stream.srt?api_key=token123"));
+
+        let plex = test_server(MediaServerKind::Plex);
+        let plex_data = json!({
+            "MediaContainer": {
+                "Metadata": [{
+                    "Media": [{
+                        "Part": [{
+                            "Stream": [
+                                {"streamType": 1},
+                                {"streamType": 3, "key": "/library/streams/99"}
+                            ]
+                        }]
+                    }]
+                }]
+            }
+        });
+        let plex_subs = extract_plex_subtitles(&plex, &plex_data);
+        assert_eq!(
+            plex_subs,
+            vec!["http://192.168.1.10:8096/library/streams/99?X-Plex-Token=token123"]
+        );
+    }
 }
