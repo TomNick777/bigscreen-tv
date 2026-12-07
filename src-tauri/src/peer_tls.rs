@@ -145,6 +145,7 @@ impl PeerIdentity {
             .map_err(|e| format!("构建客户端 mTLS 配置失败：{e}"))?;
         reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .use_preconfigured_tls(tls_config)
             .build()
@@ -155,6 +156,19 @@ impl PeerIdentity {
         &self,
         timeout: Duration,
     ) -> Result<(reqwest::Client, Arc<Mutex<Option<String>>>), String> {
+        Self::build_capture_client(Some(self), timeout)
+    }
+
+    pub fn build_discovery_client(
+        timeout: Duration,
+    ) -> Result<(reqwest::Client, Arc<Mutex<Option<String>>>), String> {
+        Self::build_capture_client(None, timeout)
+    }
+
+    fn build_capture_client(
+        identity: Option<&Self>,
+        timeout: Duration,
+    ) -> Result<(reqwest::Client, Arc<Mutex<Option<String>>>), String> {
         ensure_crypto_provider();
         let captured = Arc::new(Mutex::new(None));
         let verifier = Arc::new(CaptureServerVerifier {
@@ -162,11 +176,17 @@ impl PeerIdentity {
         });
         let tls_config = rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(self.cert_chain(), self.private_key())
-            .map_err(|e| format!("构建邀请 mTLS 配置失败：{e}"))?;
+            .with_custom_certificate_verifier(verifier);
+        let tls_config = if let Some(identity) = identity {
+            tls_config
+                .with_client_auth_cert(identity.cert_chain(), identity.private_key())
+                .map_err(|e| format!("构建邀请 mTLS 配置失败：{e}"))?
+        } else {
+            tls_config.with_no_client_auth()
+        };
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .use_preconfigured_tls(tls_config)
             .build()

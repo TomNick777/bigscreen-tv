@@ -57,7 +57,7 @@ const RESOLUTION_OPTIONS = [
 ] as const;
 
 const FPS_OPTIONS = [
-  { value: 0, label: "自动刷新率（推荐）" },
+  { value: 0, label: "自动帧率（推荐）" },
   { value: 60, label: "60 FPS" },
   { value: 120, label: "120 FPS" },
   { value: 144, label: "144 FPS" },
@@ -964,6 +964,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 19, fontWeight: 700, marginBottom: 16 }}>
                 <Wifi size={22} color="#60a5fa" /> Moonlight 串流画质预设
               </div>
+              <p className="settings-toggle-desc">自动档会按屏幕与连接方式选择起播画质。</p>
 
               <div className="settings-pill-group">
                 <div className="tv-field-label">分辨率</div>

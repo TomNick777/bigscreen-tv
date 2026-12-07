@@ -23,6 +23,7 @@ import type {
   PendingTrustRequest,
   PlaybackSelection,
   ShareEntry,
+  TailscaleStatus,
   TmdbSearchResult,
   ToolStatus,
   VideoBounds,
@@ -59,6 +60,7 @@ const defaultConfig: AppConfig = {
   },
   launch_mode: "tv",
   host_enabled: false,
+  tailscale_streaming: false,
   auto_sync_config: true,
 };
 
@@ -339,6 +341,8 @@ export const api = {
 
   getLocalPeerInfo: () =>
     safeInvoke<LocalPeerInfo | null>("get_local_peer_info", undefined, null),
+  getTailscaleStatus: (refresh = false) =>
+    safeInvoke<TailscaleStatus>("get_tailscale_status", { refresh }, { state: "disabled" }),
   updateLocalDeviceName: (name: string) =>
     safeInvoke<LocalPeerInfo>("update_local_device_name", { name }),
   listPeers: () => safeInvoke<PeerView[]>("list_peers", undefined, []),
@@ -369,6 +373,8 @@ export const api = {
     }),
   getHostEngineStatus: () =>
     safeInvoke<HostEngineStatus | null>("get_host_engine_status", undefined, null),
+  submitManualStreamingPin: (pin: string) =>
+    safeInvoke<void>("submit_manual_streaming_pin", { pin }),
   startHostEngine: () => safeInvoke<HostEngineStatus>("start_host_engine"),
   stopHostEngine: () => safeInvoke<HostEngineStatus>("stop_host_engine"),
   getHostEnvironment: () =>

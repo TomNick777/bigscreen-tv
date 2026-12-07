@@ -33,6 +33,10 @@ pub fn streaming_enabled() -> bool {
     directory().is_some() && std::env::var(STREAMING_MODE).ok().as_deref() == Some("1")
 }
 
+pub fn tailscale_only() -> bool {
+    streaming_enabled() && std::env::var("BIGSCREEN_ACCEPTANCE_TAILSCALE_ONLY_V1").is_ok_and(|value| value == "1")
+}
+
 #[tauri::command]
 pub fn main_ui_ready(window: WebviewWindow) -> Result<(), String> {
     let Some(dir) = directory() else { return Ok(()) };
@@ -110,6 +114,7 @@ async fn handle_status(
 
     Json(serde_json::json!({
         "local_peer": local_peer,
+        "tailscale": peer_state.tailscale_status(),
         "host_engine": host_engine,
         "peers": peers,
         "pending_trust": pending_trust,
@@ -329,6 +334,25 @@ async fn handle_stream_apps(
 }
 
 #[derive(Deserialize)]
+struct ManualPinPayload {
+    pin: String,
+}
+
+async fn handle_manual_streaming_pin(
+    AxumState(state): AxumState<ControlState>,
+    headers: HeaderMap,
+    Json(payload): Json<ManualPinPayload>,
+) -> Response {
+    if !authorized(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match crate::host_engine::submit_manual_streaming_pin_for_app(&state.app, &payload.pin).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => err_response(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+#[derive(Deserialize)]
 struct StreamStartPayload {
     node_id: String,
     app_name: Option<String>,
@@ -409,7 +433,8 @@ pub fn start_streaming_control_server(app: AppHandle) {
         if let Ok(parsed) = serde_json::from_str::<StreamStatusEvent>(event.payload()) {
             if matches!(
                 parsed.stage.as_str(),
-                "launching" | "waiting_video" | "window_ready" | "exited" | "failed"
+                "app_list" | "pairing" | "launching" | "waiting_video" | "window_ready"
+                | "retry" | "reconnect" | "exited" | "failed"
             ) {
                 if let Ok(mut list) = events_sink.lock() {
                     list.push(parsed);
@@ -451,6 +476,7 @@ pub fn start_streaming_control_server(app: AppHandle) {
             .route("/control/v1/config/sync", post(handle_config_sync))
             .route("/control/v1/trust/remove", post(handle_remove_trust))
             .route("/control/v1/stream/apps", post(handle_stream_apps))
+            .route("/control/v1/stream/manual-pin", post(handle_manual_streaming_pin))
             .route("/control/v1/stream/start", post(handle_stream_start))
             .route("/control/v1/stream/stop", post(handle_stream_stop))
             .route("/control/v1/shutdown", post(handle_shutdown))

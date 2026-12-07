@@ -549,6 +549,69 @@ textarea {
   padding: 6px 12px;
 }
 
+.stream-iphone-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 20px 32px;
+  margin-bottom: 16px;
+  padding: 20px;
+}
+
+.stream-iphone-guide {
+  flex: 1 1 24rem;
+  min-width: 0;
+  max-width: 68ch;
+  display: grid;
+  gap: 12px;
+}
+
+.stream-iphone-guide p,
+.stream-iphone-addresses,
+.stream-iphone-addresses dd,
+.stream-iphone-download {
+  margin: 0;
+}
+
+.stream-iphone-guide p,
+.stream-iphone-download figcaption {
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.stream-iphone-addresses {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+
+.stream-iphone-addresses dt {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.stream-iphone-addresses dd {
+  font-size: 18px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+.stream-iphone-form,
+.stream-iphone-download {
+  display: grid;
+  gap: 8px;
+}
+
+.stream-iphone-form .tv-input {
+  width: 7em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stream-iphone-form [role="alert"] {
+  color: #fca5a5;
+}
+
 .stream-progress {
   margin-bottom: 20px;
   display: grid;

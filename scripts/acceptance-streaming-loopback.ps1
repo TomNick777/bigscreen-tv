@@ -2,6 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$Exe,
+    [ValidateNotNullOrEmpty()][string]$AppName = 'Desktop',
+    [switch]$MeasureInput,
     [ValidateRange(15, 300)][int]$TimeoutSeconds = 120,
     [ValidateRange(2, 30)][int]$StreamHoldSeconds = 4,
     [string]$ArtifactsDir
@@ -11,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 $report = [ordered]@{
     schema    = 1
     result    = 'FAIL'
+    app       = $AppName
     phases    = [ordered]@{}
     evidence  = [ordered]@{}
     artifacts = $null
@@ -64,17 +67,15 @@ function Invoke-NodeApi {
 function Capture-WindowFrame {
     param(
         [IntPtr]$Hwnd,
-        [string]$OutPath
+        [Drawing.Rectangle]$Region,
+        [string]$OutPath,
+        [Diagnostics.Stopwatch]$Clock
     )
-    $rect = New-Object AcceptanceStreaming+RECT
-    if (![AcceptanceStreaming]::GetWindowRect($Hwnd, [ref]$rect)) {
-        throw 'GetWindowRect failed for Moonlight window'
-    }
     $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    $left = [Math]::Max($vs.Left, $rect.Left)
-    $top = [Math]::Max($vs.Top, $rect.Top)
-    $right = [Math]::Min($vs.Right, $rect.Right)
-    $bottom = [Math]::Min($vs.Bottom, $rect.Bottom)
+    $left = [Math]::Max($vs.Left, $Region.Left)
+    $top = [Math]::Max($vs.Top, $Region.Top)
+    $right = [Math]::Min($vs.Right, $Region.Right)
+    $bottom = [Math]::Min($vs.Bottom, $Region.Bottom)
     $w = $right - $left
     $h = $bottom - $top
     if ($w -lt 160 -or $h -lt 90) {
@@ -107,6 +108,7 @@ function Capture-WindowFrame {
             if ($lastErr) { throw $lastErr }
             throw 'Failed to capture Moonlight window frame'
         }
+        $capturedAtMs = $Clock.ElapsedMilliseconds
         $stepX = [Math]::Max(1, [int]($w / 64))
         $stepY = [Math]::Max(1, [int]($h / 36))
         $total = 0
@@ -134,12 +136,13 @@ function Capture-WindowFrame {
             $bmp.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Png)
         }
         return [ordered]@{
-            markerSamples = $markerSamples
-            width         = $w
-            height        = $h
-            samples       = $total
-            nonBlackRatio = [Math]::Round(($nonBlack / [Math]::Max(1, $total)), 4)
-            meanLuma      = [Math]::Round(($lumaSum / [Math]::Max(1, $total)), 2)
+            markerSamples  = $markerSamples
+            width          = $w
+            height         = $h
+            samples        = $total
+            nonBlackRatio  = [Math]::Round(($nonBlack / [Math]::Max(1, $total)), 4)
+            meanLuma       = [Math]::Round(($lumaSum / [Math]::Max(1, $total)), 2)
+            captured_at_ms = $capturedAtMs
         }
     } finally {
         $gfx.Dispose()
@@ -147,43 +150,11 @@ function Capture-WindowFrame {
     }
 }
 
-function Test-StreamFrames([string]$prefix = '') {
-    $null = Invoke-NodeApi -Port $portA -Token $tokA -Method 'POST' -Path '/control/v1/stream/start' -Body @{
-        node_id  = $nodeIdB
-        app_name = 'Desktop'
-    }
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $windowReady = $false
-    $moonlightPid = 0
-    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
-        $stA = Invoke-NodeApi -Port $portA -Token $tokA -Method 'GET' -Path '/control/v1/status'
-        if ($stA.last_stream_error) { throw "Stream start error: $($stA.last_stream_error)" }
-        $failedEvt = $stA.stream_events | Where-Object { $_.stage -eq 'failed' } | Select-Object -First 1
-        if ($failedEvt) { throw "Stream failed: $($failedEvt.message)" }
-        $readyEvt = $stA.stream_events | Where-Object { $_.stage -eq 'window_ready' -and $_.window_ready } | Select-Object -First 1
-        if ($readyEvt -and $stA.active_app -and $stA.active_app.pid) {
-            $windowReady = $true
-            $moonlightPid = [int]$stA.active_app.pid
-            break
-        }
-        Start-Sleep -Milliseconds 250
-    }
-    if (!$windowReady) { throw 'Moonlight stream did not reach window_ready' }
-
-    Start-Sleep -Milliseconds 1500
-    $moonlightHwnd = [AcceptanceStreaming]::FindVisibleWindowByPid([uint32]$moonlightPid)
-    if ($moonlightHwnd -eq [IntPtr]::Zero) { throw "Could not locate visible Moonlight window for PID $moonlightPid" }
-
+function Test-StreamFrames([string]$prefix = '', [int]$interruptedPid = 0, [int]$hostEnginePid = 0) {
     $f1Path = if ($ArtifactsDir) { Join-Path $ArtifactsDir "${prefix}frame1.png" } else { $null }
     $f2Path = if ($ArtifactsDir) { Join-Path $ArtifactsDir "${prefix}frame2.png" } else { $null }
-    # Keep the source patches outside the receiver's screen rectangle. A patch
-    # can then appear inside a captured frame only after travelling over video.
-    $screen = [Windows.Forms.Screen]::FromHandle($moonlightHwnd).Bounds
-    $w = [int]($screen.Width / 2)
-    $h = [int]($screen.Height / 2)
-    if (![AcceptanceStreaming]::SetWindowPos($moonlightHwnd, [IntPtr]::Zero, $screen.Right-$w, $screen.Bottom-$h, $w, $h, 0x14)) {
-        throw 'Unable to position the Moonlight receiver for loopback verification'
-    }
+    $markerColor = [Drawing.Color]::FromArgb(26, 176, 206)
+    $pollMs = 100
     $markers = @()
     try {
         foreach ($display in [Windows.Forms.Screen]::AllScreens) {
@@ -195,17 +166,74 @@ function Test-StreamFrames([string]$prefix = '') {
             $form.TopMost = $true
             $form.ShowInTaskbar = $false
             $form.Bounds = [Drawing.Rectangle]::new($r.X + [int]($r.Width * 0.08), $r.Y + [int]($r.Height * 0.08), [int]($r.Width * 0.32), [int]($r.Height * 0.32))
+            $form.BackColor = $markerColor
             $form.Show()
+            $form.Refresh()
+        }
+        [Windows.Forms.Application]::DoEvents()
+
+        $startupLimit = if ($interruptedPid) { [Math]::Min(45, $TimeoutSeconds) } else { $TimeoutSeconds }
+        $requiredWindows = if ($interruptedPid) { 2 } else { 1 }
+        $moonlightPid = 0
+        $moonlightHwnd = [IntPtr]::Zero
+        $windowReadyMs = $null
+        $recoveryReason = $null
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        if ($interruptedPid) {
+            Stop-Process -Id $hostEnginePid -Force -ErrorAction Stop
+        } else {
+            $null = Invoke-NodeApi -Port $portA -Token $tokA -Method 'POST' -Path '/control/v1/stream/start' -Body @{
+                node_id = $nodeIdB
+                app_name = $AppName
+            }
+        }
+        while ($sw.Elapsed.TotalSeconds -lt $startupLimit) {
+            $stA = Invoke-NodeApi -Port $portA -Token $tokA -Method 'GET' -Path '/control/v1/status'
+            if ($stA.last_stream_error) { throw "Stream start error: $($stA.last_stream_error)" }
+            $failedEvt = $stA.stream_events | Where-Object { $_.stage -eq 'failed' } | Select-Object -First 1
+            if ($failedEvt) { throw "Stream failed: $($failedEvt.message)" }
+            $readyEvents = @($stA.stream_events | Where-Object { $_.stage -eq 'window_ready' -and $_.window_ready })
+            if ($readyEvents.Count -ge $requiredWindows -and $stA.active_app.pid -and $stA.active_app.pid -ne $interruptedPid) {
+                if ($null -eq $windowReadyMs) { $windowReadyMs = $sw.ElapsedMilliseconds }
+                $moonlightPid = [int]$stA.active_app.pid
+                $moonlightHwnd = [AcceptanceStreaming]::FindVisibleWindowByPid([uint32]$moonlightPid)
+                if ($moonlightHwnd -ne [IntPtr]::Zero) { break }
+            }
+            [Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds $pollMs
+        }
+        if ($moonlightHwnd -eq [IntPtr]::Zero) {
+            if ($interruptedPid) { throw 'Stream did not recover automatically after the host process stopped' }
+            throw 'Moonlight stream did not open a visible video window'
+        }
+        if ($interruptedPid) {
+            $recoveryEvents = @($stA.stream_events | Where-Object stage -EQ 'reconnect')
+            if ($recoveryEvents.Count -ne 1) { throw 'Expected one automatic recovery attempt' }
+            $recoveryReason = $recoveryEvents[0].message
+        }
+
+        # Keep the source patches outside the receiver's screen rectangle so
+        # the marker must travel over video to appear in the captured window.
+        $screen = [Windows.Forms.Screen]::FromHandle($moonlightHwnd).Bounds
+        $w = [int]($screen.Width / 2)
+        $h = [int]($screen.Height / 2)
+        $topmost = [IntPtr](-1)
+        $noActivate = 0x10
+        if (![AcceptanceStreaming]::SetWindowPos($moonlightHwnd, $topmost, $screen.Right-$w, $screen.Bottom-$h, $w, $h, $noActivate)) {
+            throw 'Unable to position the Moonlight receiver for loopback verification'
         }
         $frames = foreach ($index in 1,2) {
-            $markerColor = if ($index -eq 1) { [Drawing.Color]::FromArgb(26, 176, 206) } else { [Drawing.Color]::FromArgb(210, 71, 142) }
-            foreach ($form in $markers) { $form.BackColor = $markerColor; $form.Refresh() }
+            if ($index -eq 2) {
+                $markerColor = [Drawing.Color]::FromArgb(210, 71, 142)
+                foreach ($form in $markers) { $form.BackColor = $markerColor; $form.Refresh() }
+            }
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $frame = $null
             $overlaps = $false
+            $alternateColor = [Drawing.Color]::FromArgb($markerColor.R + 16, $markerColor.G, $markerColor.B)
+            $paintColor = $markerColor
             do {
                 [Windows.Forms.Application]::DoEvents()
-                Start-Sleep -Milliseconds 250
                 $rect = New-Object AcceptanceStreaming+RECT
                 if (![AcceptanceStreaming]::GetWindowRect($moonlightHwnd, [ref]$rect)) { throw 'Moonlight window disappeared' }
                 $receiver = [Drawing.Rectangle]::FromLTRB($rect.Left,$rect.Top,$rect.Right,$rect.Bottom)
@@ -215,14 +243,28 @@ function Test-StreamFrames([string]$prefix = '') {
                 }
                 if ($overlaps) {
                     # Moonlight can apply its fullscreen geometry after window_ready.
-                    if (![AcceptanceStreaming]::SetWindowPos($moonlightHwnd, [IntPtr]::Zero, $screen.Right-$w, $screen.Bottom-$h, $w, $h, 0x14)) {
+                    if (![AcceptanceStreaming]::SetWindowPos($moonlightHwnd, $topmost, $screen.Right-$w, $screen.Bottom-$h, $w, $h, $noActivate)) {
                         throw 'Unable to reposition the Moonlight receiver'
                     }
-                    continue
+                } else {
+                    # A fullscreen transition can cover the markers after the
+                    # window moves. Restore their topmost position before sampling.
+                    foreach ($form in $markers) {
+                        if (![AcceptanceStreaming]::SetWindowPos($form.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)) {
+                            throw 'Unable to position the loopback source marker'
+                        }
+                        $form.BackColor = $paintColor
+                        $form.Refresh()
+                    }
+                    $out = if ($index -eq 1) { $f1Path } else { $f2Path }
+                    $frame = Capture-WindowFrame -Hwnd $moonlightHwnd -Region $receiver -OutPath $out -Clock $sw
+                    if ($frame.markerSamples -ge 12) { break }
+                    # Desktop duplication can wait for changed pixels when the
+                    # same session resumes. Vary the paint within the color match.
+                    $paintColor = if ($paintColor -eq $markerColor) { $alternateColor } else { $markerColor }
                 }
-                $out = if ($index -eq 1) { $f1Path } else { $f2Path }
-                $frame = Capture-WindowFrame -Hwnd $moonlightHwnd -OutPath $out
-            } while ((!$frame -or $frame.markerSamples -lt 12) -and $timer.Elapsed.TotalSeconds -lt 15)
+                Start-Sleep -Milliseconds $pollMs
+            } while ($timer.Elapsed.TotalSeconds -lt 15)
             if ($overlaps) { throw 'Source marker overlaps the receiver window' }
             if (!$frame -or $frame.markerSamples -lt 12) { throw "Source marker missing from Moonlight frame $index" }
             $frame
@@ -231,10 +273,20 @@ function Test-StreamFrames([string]$prefix = '') {
     } finally {
         foreach ($form in $markers) { $form.Dispose() }
     }
-    $remainingWaitMs = [Math]::Max(0, ($StreamHoldSeconds * 1000) - 2500)
+    $visibleMs = $sw.ElapsedMilliseconds - $windowReadyMs
+    $remainingWaitMs = [Math]::Max(0, ($StreamHoldSeconds * 1000) - $visibleMs)
     if ($remainingWaitMs -gt 0) { Start-Sleep -Milliseconds $remainingWaitMs }
 
-    return @{ pid = $moonlightPid; frame1 = $frame1; frame2 = $frame2; f1Path = $f1Path; f2Path = $f2Path }
+    return @{
+        pid = $moonlightPid
+        windowReadyMs = $windowReadyMs
+        recoveryReason = $recoveryReason
+        firstVerifiedFrameMs = $frame1.captured_at_ms
+        frame1 = $frame1
+        frame2 = $frame2
+        f1Path = $f1Path
+        f2Path = $f2Path
+    }
 }
 
 function Stop-VerifiedStream([int]$expectedPid) {
@@ -323,6 +375,7 @@ public static class AcceptanceStreaming {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
@@ -352,8 +405,12 @@ public static class AcceptanceStreaming {
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
             if (pid == targetPid && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+                var windowClass = new StringBuilder(64);
+                GetClassName(hwnd, windowClass, windowClass.Capacity);
                 RECT r;
-                if (GetWindowRect(hwnd, out r) && (r.Right - r.Left) >= 160 && (r.Bottom - r.Top) >= 90) {
+                // Moonlight's Qt window can stay visible while SDL creates the video surface.
+                if (windowClass.ToString() == "SDL_app" && GetWindowRect(hwnd, out r)
+                    && (r.Right - r.Left) >= 160 && (r.Bottom - r.Top) >= 90) {
                     found = hwnd;
                     return false;
                 }
@@ -551,9 +608,19 @@ public static class AcceptanceStreaming {
     $report.phases[$phase] = 'PASS'
 
     $phase = 'pairAndApps'
+    $moonlightProfile = Join-Path $dirA "moonlight\$nodeIdB\Moonlight Game Streaming Project"
+    $null = New-Item -ItemType Directory -Path $moonlightProfile -Force
+    # The simulated host and receiver share a monitor. Moonlight must start in
+    # a window so a fullscreen surface cannot obscure their separate regions.
+    [IO.File]::WriteAllLines((Join-Path $moonlightProfile 'Moonlight.ini'), @(
+        '[General]',
+        'mdns=false',
+        'detectnetblocking=false',
+        'windowmode=2'
+    ))
     $appsResp = Invoke-NodeApi -Port $portA -Token $tokA -Method 'POST' -Path '/control/v1/stream/apps' -Body @{ node_id = $nodeIdB } -TimeoutSec 45
-    if (!($appsResp.apps -contains 'Desktop')) {
-        throw "Expected 'Desktop' in paired apps list, got: $($appsResp.apps -join ', ')"
+    if (!($appsResp.apps -contains $AppName)) {
+        throw "Expected '$AppName' in paired apps list, got: $($appsResp.apps -join ', ')"
     }
     $report.evidence.apps = @($appsResp.apps)
     $report.phases[$phase] = 'PASS'
@@ -576,16 +643,51 @@ public static class AcceptanceStreaming {
     }
     $logTail = @(Get-Content -LiteralPath $sunshineLog -Tail 25 -ErrorAction SilentlyContinue)
     $report.evidence.window_ready = $true
+    $report.evidence.window_ready_ms = $first.windowReadyMs
+    $report.evidence.first_verified_frame_ms = $first.firstVerifiedFrameMs
     $report.evidence.frame1 = $frame1
     $report.evidence.frame2 = $frame2
     $report.evidence.sunshine_log_tail = $logTail
     $report.phases[$phase] = 'PASS'
 
+    if ($MeasureInput) {
+        $phase = 'inputToVideo'
+        $receiver = [AcceptanceStreaming]::FindVisibleWindowByPid([uint32]$first.pid)
+        $inputProbe = Join-Path $PSScriptRoot 'measure-streaming-input.ps1'
+        $inputResult = & $inputProbe -Loopback -WindowHandle $receiver.ToInt64() -Samples 16 | ConvertFrom-Json
+        $report.evidence.input_to_video = $inputResult
+        if ($inputResult.completed -ne $inputResult.samples) { throw 'The input marker did not return for every sample' }
+        $report.phases[$phase] = 'PASS'
+    }
+
+    $phase = 'automaticRecovery'
+    $listenerPids = @(Get-NetTCPConnection -LocalPort 47990 -State Listen | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($listenerPids.Count -ne 1) { throw 'Could not identify the isolated host engine' }
+    $engineProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($listenerPids[0])"
+    $engineConfig = Join-Path $dirB 'host-engine\sunshine.conf'
+    if ($engineProcess.ParentProcessId -ne $childB.Id -or !$engineProcess.CommandLine.Contains($engineConfig)) {
+        throw 'Port 47990 is not owned by this acceptance host'
+    }
+    $resumed = Test-StreamFrames -prefix 'recovered-' -interruptedPid $first.pid -hostEnginePid $engineProcess.ProcessId
+    $report.evidence.automatic_recovery = @{
+        window_ready_ms = $resumed.windowReadyMs
+        first_verified_frame_ms = $resumed.firstVerifiedFrameMs
+        trigger = $resumed.recoveryReason
+        frame1 = $resumed.frame1
+        frame2 = $resumed.frame2
+    }
+    $report.phases[$phase] = 'PASS'
+
     $phase = 'reconnect'
-    Stop-VerifiedStream $first.pid
+    Stop-VerifiedStream $resumed.pid
     $second = Test-StreamFrames 'reconnect-'
     Stop-VerifiedStream $second.pid
-    $report.evidence.reconnect = @{ frame1 = $second.frame1; frame2 = $second.frame2 }
+    $report.evidence.reconnect = @{
+        window_ready_ms = $second.windowReadyMs
+        first_verified_frame_ms = $second.firstVerifiedFrameMs
+        frame1 = $second.frame1
+        frame2 = $second.frame2
+    }
     $report.phases[$phase] = 'PASS'
 
     $phase = 'hostDisabledAfterPairing'
@@ -598,7 +700,7 @@ public static class AcceptanceStreaming {
     $he = Invoke-NodeApi -Port $portB -Token $tokB -Method POST -Path '/control/v1/host-enable' -Body @{ enabled = $true } -TimeoutSec 45
     if (!$he.running -or !$he.managed_by_us) { throw 'Host failed to restart before trust revocation' }
     $apps = Invoke-NodeApi -Port $portA -Token $tokA -Method POST -Path '/control/v1/stream/apps' -Body @{ node_id = $nodeIdB } -TimeoutSec 45
-    if ($apps.apps -notcontains 'Desktop') { throw 'Missing positive control before revocation' }
+    if ($apps.apps -notcontains $AppName) { throw 'Missing positive control before revocation' }
     $null = Invoke-NodeApi -Port $portB -Token $tokB -Method POST -Path '/control/v1/trust/remove' -Body @{ node_id = $stA.local_peer.node_id }
     Assert-StreamDenied '对方已拒绝互信访问'
     $report.phases[$phase] = 'PASS'

@@ -13,6 +13,8 @@ use tokio::process::{Child, Command};
 use uuid::Uuid;
 
 const WEB_UI_PORT: u16 = 47990;
+// Apollo's action bits (list, view, launch) and five input bits.
+const APOLLO_PLAYBACK_PERMISSIONS: u32 = 0x0700_1f00;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -45,6 +47,7 @@ pub struct HostEnvironmentStatus {
 #[derive(Default)]
 pub struct HostEngineState {
     op_lock: tokio::sync::Mutex<()>,
+    pin_lock: tokio::sync::Mutex<()>,
     child: tokio::sync::Mutex<Option<Child>>,
 }
 
@@ -84,6 +87,7 @@ fn write_isolated_config(
     device_name: &str,
     custom_games: &[CustomGame],
     steam_games: &[GameEntry],
+    tailscale_streaming: bool,
 ) -> Result<(PathBuf, PathBuf), String> {
     fs::create_dir_all(dir).map_err(|e| format!("无法创建主机引擎目录：{e}"))?;
     let apps_path = dir.join("apps.json");
@@ -132,6 +136,13 @@ fn write_isolated_config(
             "virtual-display": true,
         }));
     }
+    if !seen_names.contains("current display") {
+        apps.insert(1, serde_json::json!({
+            "name": "Current Display",
+            "image-path": "desktop.png",
+            "virtual-display": false,
+        }));
+    }
     let apps_doc = serde_json::json!({
         "env": {
             "PATH": "$(PATH):$(HOME)/.local/bin"
@@ -144,9 +155,13 @@ fn write_isolated_config(
         .chars()
         .filter(|c| *c != '\r' && *c != '\n')
         .collect();
+    let address_family = if tailscale_streaming { "both" } else { "ipv4" };
     let conf_content = format!(
         "sunshine_name = {name}\n\
          origin_web_ui_allowed = pc\n\
+         upnp = disabled\n\
+         address_family = {address_family}\n\
+         wan_encryption_mode = 2\n\
          file_apps = {apps}\n\
          credentials_file = {state}\n\
          file_state = {state}\n\
@@ -188,6 +203,15 @@ fn find_apollo_exe(app: &AppHandle) -> Option<String> {
 }
 
 impl HostEngineState {
+    pub(crate) async fn managed_process_running(&self) -> bool {
+        let mut child = self.child.lock().await;
+        if child.as_mut().is_some_and(|process| matches!(process.try_wait(), Ok(None))) {
+            return true;
+        }
+        *child = None;
+        false
+    }
+
     pub async fn status(&self, app: &AppHandle) -> HostEngineStatus {
         let enabled = app
             .state::<ConfigState>()
@@ -196,20 +220,7 @@ impl HostEngineState {
             .map(|c| c.host_enabled)
             .unwrap_or(false);
         let apollo_path = find_apollo_exe(app);
-        let managed_by_us = {
-            let mut guard = self.child.lock().await;
-            if let Some(child) = guard.as_mut() {
-                match child.try_wait() {
-                    Ok(None) => true,
-                    _ => {
-                        *guard = None;
-                        false
-                    }
-                }
-            } else {
-                false
-            }
-        };
+        let managed_by_us = self.managed_process_running().await;
         let running = managed_by_us || is_web_ui_listening().await;
         HostEngineStatus {
             enabled,
@@ -230,21 +241,21 @@ impl HostEngineState {
         let dir = engine_dir();
         let creds = load_or_create_creds(&dir)?;
 
-        let (device_name, custom_games) = {
+        let (device_name, custom_games, tailscale_streaming) = {
             let peer_info = app.state::<crate::peer::PeerState>().local_info(true);
-            let games = app
+            let (games, tailscale_streaming) = app
                 .state::<ConfigState>()
                 .0
                 .lock()
-                .map(|c| c.custom_games.clone())
+                .map(|cfg| (cfg.custom_games.clone(), cfg.tailscale_streaming))
                 .unwrap_or_default();
-            (peer_info.device_name, games)
+            (peer_info.device_name, games, tailscale_streaming)
         };
         let steam_games = tokio::task::spawn_blocking(|| collect_steam_games(false))
             .await
             .unwrap_or_default();
         let (conf_path, state_path) =
-            write_isolated_config(&dir, &device_name, &custom_games, &steam_games)?;
+            write_isolated_config(&dir, &device_name, &custom_games, &steam_games, tailscale_streaming)?;
 
         let mut guard = self.child.lock().await;
         if let Some(child) = guard.as_mut() {
@@ -369,10 +380,10 @@ impl HostEngineState {
 
     pub async fn refresh_apps(&self, app: &AppHandle) -> Result<(), String> {
         let _op = self.op_lock.lock().await;
-        let (host_enabled, custom_games) = {
+        let (host_enabled, custom_games, tailscale_streaming) = {
             let cfg_state = app.state::<ConfigState>();
             let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-            (cfg.host_enabled, cfg.custom_games.clone())
+            (cfg.host_enabled, cfg.custom_games.clone(), cfg.tailscale_streaming)
         };
         let managed = {
             let mut guard = self.child.lock().await;
@@ -393,7 +404,7 @@ impl HostEngineState {
             .await
             .unwrap_or_default();
         let dir = engine_dir();
-        let _ = write_isolated_config(&dir, &device_name, &custom_games, &steam_games)?;
+        write_isolated_config(&dir, &device_name, &custom_games, &steam_games, tailscale_streaming)?;
         Ok(())
     }
 
@@ -440,10 +451,71 @@ impl HostEngineState {
         }
     }
 
+    async fn apollo_clients(
+        client: &reqwest::Client,
+        creds: &ManagedCreds,
+        session_cookie: Option<&str>,
+    ) -> Result<Option<Vec<serde_json::Value>>, String> {
+        let url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/clients/list");
+        let response = Self::apply_web_ui_auth(client.get(url), creds, session_cookie)
+            .send()
+            .await
+            .map_err(|e| format!("无法读取已配对设备：{e}"))?;
+        if matches!(response.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED) {
+            return Ok(None);
+        }
+        let body: serde_json::Value = response
+            .error_for_status()
+            .map_err(|e| format!("无法读取已配对设备：{e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("无法解析已配对设备：{e}"))?;
+        Ok(body["named_certs"].as_array().cloned())
+    }
+
+    async fn authorize_apollo_playback(
+        client: &reqwest::Client,
+        creds: &ManagedCreds,
+        session_cookie: Option<&str>,
+        pairing_name: &str,
+        device_name: &str,
+    ) -> Result<(), String> {
+        let mut device = tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let devices = Self::apollo_clients(client, creds, session_cookie)
+                    .await?
+                    .ok_or_else(|| "主机暂时无法列出已配对设备".to_string())?;
+                if let Some(device) = devices.into_iter().find(|device| device["name"] == pairing_name) {
+                    return Ok::<_, String>(device);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .map_err(|_| "已提交 PIN，但未等到该设备完成配对".to_string())??;
+        device["name"] = device_name.into();
+        device["perm"] = APOLLO_PLAYBACK_PERMISSIONS.into();
+        let url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/clients/update");
+        let response: serde_json::Value = Self::apply_web_ui_auth(client.post(url), creds, session_cookie)
+            .json(&device)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("设备已配对，无法设置开播权限：{e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("无法确认设备开播权限：{e}"))?;
+        if response["status"].as_bool() != Some(true) {
+            return Err("设备已配对，但主机未授予开播权限".into());
+        }
+        Ok(())
+    }
+
     /// Clears any stale pending pairing sessions for `caller_ip` on newer Sunshine
     /// hosts (`GET /api/pin` + `DELETE /api/pin`) so a new `moonlight pair` never
     /// hits HTTP 409 ("A pairing session with this uniqueid already exists").
     pub async fn clear_pending_pairings_for_ip(&self, app: &AppHandle, caller_ip: &str) {
+        let _pin = self.pin_lock.lock().await;
         if !self.status(app).await.managed_by_us {
             return;
         }
@@ -504,12 +576,15 @@ impl HostEngineState {
         app: &AppHandle,
         pin: &str,
         client_name: &str,
-        caller_ip: &str,
+        caller_ip: Option<&str>,
     ) -> Result<(), String> {
         if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return Err("配对 PIN 必须为 4 位数字".into());
         }
-        self.ensure_running(app).await?;
+        if caller_ip.is_some() {
+            self.ensure_running(app).await?;
+        }
+        let _pin = self.pin_lock.lock().await;
         let managed = self.status(app).await.managed_by_us;
         if !managed {
             return Err(
@@ -557,17 +632,21 @@ impl HostEngineState {
                     .iter()
                     .find(|item| {
                         let addr = item["address"].as_str().unwrap_or("");
-                        addr == caller_ip || addr.ends_with(&format!(":{caller_ip}"))
+                        caller_ip.is_some_and(|ip| addr == ip || addr.ends_with(&format!(":{ip}")))
                     })
                     .or_else(|| {
                         (pairings.len() == 1
-                            && pairings[0]["address"].as_str().unwrap_or("").is_empty())
+                            && (caller_ip.is_none()
+                                || pairings[0]["address"].as_str().unwrap_or("").is_empty()))
                         .then(|| &pairings[0])
                     })
                     .and_then(|item| item["id"].as_str())
                     .map(str::to_string);
                 match picked {
                     Some(id) => Some(id),
+                    None if caller_ip.is_none() && pairings.len() > 1 => {
+                        return Err("当前有多个设备等待配对，请只保留 iPhone 的配对请求。".into());
+                    }
                     None => {
                         return Err("主机尚未收到客户端配对握手，请稍候重试".into());
                     }
@@ -576,16 +655,27 @@ impl HostEngineState {
             _ => None,
         };
 
+        let manual_apollo = caller_ip.is_none()
+            && pairing_id.is_none()
+            && Self::apollo_clients(&client, &creds, session_cookie.as_deref())
+                .await?
+                .is_some();
+        // Apollo applies the submitted name only to the client completing this PIN exchange.
+        let pairing_name = if manual_apollo {
+            Uuid::new_v4().simple().to_string()
+        } else {
+            safe_name.clone()
+        };
         let payload = if let Some(ref id) = pairing_id {
             serde_json::json!({
                 "pairing_id": id,
                 "pin": pin,
-                "name": safe_name,
+                "name": pairing_name,
             })
         } else {
             serde_json::json!({
                 "pin": pin,
-                "name": safe_name,
+                "name": pairing_name,
             })
         };
 
@@ -612,6 +702,16 @@ impl HostEngineState {
             return Err(format!(
                 "主机引擎未确认配对请求（{body_text}），请确认客户端正在等待配对"
             ));
+        }
+        if manual_apollo {
+            Self::authorize_apollo_playback(
+                &client,
+                &creds,
+                session_cookie.as_deref(),
+                &pairing_name,
+                &safe_name,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -640,6 +740,24 @@ pub async fn get_host_engine_status(
     engine: State<'_, HostEngineState>,
 ) -> Result<HostEngineStatus, String> {
     Ok(engine.status(&app).await)
+}
+
+pub(crate) async fn submit_manual_streaming_pin_for_app(app: &AppHandle, pin: &str) -> Result<(), String> {
+    let host_enabled = app.state::<ConfigState>().0.lock()
+        .map_err(|error| error.to_string())?.host_enabled;
+    if !host_enabled {
+        return Err("请先开启本机的「允许被串流」。".into());
+    }
+    let engine = app.state::<HostEngineState>();
+    if !engine.managed_process_running().await {
+        return Err("请先启动 BigScreen 托管的主机引擎，再在 iPhone 上发起配对。".into());
+    }
+    engine.submit_local_pin(app, pin, "iPhone", None).await
+}
+
+#[tauri::command]
+pub async fn submit_manual_streaming_pin(app: AppHandle, pin: String) -> Result<(), String> {
+    submit_manual_streaming_pin_for_app(&app, &pin).await
 }
 
 #[tauri::command]
@@ -920,7 +1038,7 @@ fn build_one_click_setup_script(
     );
     lines.push(
         "netsh advfirewall firewall delete rule name='BigScreen TV Streaming TCP' 2>$null | Out-Null; \
-         netsh advfirewall firewall add rule name='BigScreen TV Streaming TCP' dir=in action=allow protocol=TCP localport=47984-47990 enable=yes profile=private,domain | Out-Null"
+         netsh advfirewall firewall add rule name='BigScreen TV Streaming TCP' dir=in action=allow protocol=TCP localport=47984-47990,48010 enable=yes profile=private,domain | Out-Null"
             .to_string(),
     );
     lines.push(
@@ -1139,23 +1257,35 @@ mod tests {
             last_played_at: None,
         }];
         let (conf_path, _) =
-            write_isolated_config(dir.path(), "Study-PC", &games, &steam_games).unwrap();
+            write_isolated_config(dir.path(), "Study-PC", &games, &steam_games, false).unwrap();
         let conf = fs::read_to_string(&conf_path).unwrap();
         assert!(conf.contains("sunshine_name = Study-PC"));
         assert!(conf.contains("origin_web_ui_allowed = pc"));
         assert!(conf.contains("apps.json"));
+        assert!(conf.lines().any(|line| line == "address_family = ipv4"));
 
         let apps_raw = fs::read_to_string(dir.path().join("apps.json")).unwrap();
         let apps_json: serde_json::Value = serde_json::from_str(&apps_raw).unwrap();
         let arr = apps_json["apps"].as_array().unwrap();
-        assert_eq!(arr.len(), 3);
+        assert_eq!(arr.len(), 4);
         assert_eq!(arr[0]["name"], "Desktop");
-        assert_eq!(arr[1]["name"], "Elden Ring");
-        assert_eq!(arr[2]["name"], "Cyberpunk 2077");
+        assert_eq!(arr[0]["virtual-display"], true);
+        assert_eq!(arr[1]["name"], "Current Display");
+        assert_eq!(arr[1]["virtual-display"], false);
+        assert_eq!(arr[2]["name"], "Elden Ring");
+        assert_eq!(arr[3]["name"], "Cyberpunk 2077");
         assert_eq!(
-            arr[2]["detached"][0],
+            arr[3]["detached"][0],
             "cmd /c start \"\" \"steam://rungameid/1091500\""
         );
+    }
+
+    #[test]
+    fn tailscale_streaming_serves_games_over_both_address_families() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conf_path, _) = write_isolated_config(dir.path(), "Study-PC", &[], &[], true).unwrap();
+        let conf = fs::read_to_string(conf_path).unwrap();
+        assert!(conf.lines().any(|line| line == "address_family = both"));
     }
 
     #[test]

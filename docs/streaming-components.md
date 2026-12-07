@@ -13,6 +13,8 @@ All bundled assets are verified against their pinned SHA-256 digests in `scripts
 ## Security boundary
 
 - LAN discovery (`_bigscreen._tcp.local.`) only publishes candidate identifier, display name, BigScreen version, and whether incoming streaming is enabled.
+- Optional Tailscale discovery checks the fixed BigScreen control port on Windows devices in the local Tailscale peer list. The server accepts these requests on its own Tailscale IPv4 address. The discovery response omits the host's LAN address and MAC. Tailscale routes the media over a direct connection or a relay. [Tailscale connection types](https://tailscale.com/docs/reference/connection-types)
 - Discovery never grants access. Establishing mutual trust requires an explicit invite and user confirmation on the receiving device over HTTPS + mTLS, pinning each device's ECDSA P-256 certificate SHA-256 fingerprint (TOFU).
 - All trusted peer control, shared media/TMDB/watch-progress sync, and one-time Moonlight pairing PIN submission run exclusively over mTLS with pinned certificate fingerprints and per-peer bearer tokens.
+- Pairing, app listing, and streaming for each BigScreen device use its own Moonlight profile. BigScreen keeps these pairings separate when a different host later takes the same IP address. [Moonlight portable settings](https://github.com/moonlight-stream/moonlight-qt/blob/v6.2.0/app/main.cpp#L398-L404)
 - Process launch and window creation (`window_ready`) are reported as distinct observable states rather than first-frame proof.

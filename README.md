@@ -15,7 +15,7 @@
 
 ---
 
-**BigScreen TV** 基于 **Tauri 2 + React + Rust** 构建，将接入电视或投影仪的 Windows 主机转变为开箱即用的客厅娱乐终端。支持手柄优先的 10-foot 空间焦点导航、全局透明控制中心、Steam / 自定义游戏启动、Moonlight 局域网串流、NAS / 媒体服务器影视刮削与播放、Bilibili 浏览、电视音视频环境自动切换以及手机扫码遥控。
+**BigScreen TV** 基于 **Tauri 2 + React + Rust** 构建，将接入电视或投影仪的 Windows 主机转变为开箱即用的客厅娱乐终端。支持手柄优先的 10-foot 空间焦点导航、全局透明控制中心、Steam / 自定义游戏启动、Moonlight 局域网与 Tailscale 跨网串流、NAS / 媒体服务器影视刮削与播放、Bilibili 浏览、电视音视频环境自动切换以及手机扫码遥控。
 
 ## 核心特性
 
@@ -42,10 +42,15 @@
 - **自动扫描与自定义**：自动读取 Windows 注册表与 Steam 库中的已安装游戏，支持添加/编辑自定义 EXE 游戏（含封面与启动参数）、收藏与排序并记录最近游玩历史。
 - **进程守护与自动回切**：启动游戏后自动切换为手柄直通模式并持续追踪进程状态；游戏退出时自动恢复 UI 导航模式并重新聚焦 BigScreen TV 主窗口。
 
-### 5. 局域网串流
+### 5. 游戏串流
 - 集成 **Moonlight** 串流管理：支持配置多台串流主机、**Wake-on-LAN** 远程唤醒与主机在线状态检测。
 - 支持拉取远程主机应用列表，并自定义串流分辨率、帧率（FPS）与码率（kbps）。
 - 从首页或串流页启动时会显示连接阶段。失败后可查看排查提示和可用的 Moonlight 日志，并直接重试同一主机和应用。
+- 两台 Windows 电脑安装 Tailscale 并加入同一网络后，在 BigScreen TV 的串流页分别开启「跨网串流」。选择发现的设备，首次在主机上确认，即可自动配对和启动。设备列表显示局域网或 Tailscale 的直连、中继状态。Tailscale 负责跨网传输，路由器无需做端口转发。
+- 同一台已互信主机有局域网和 Tailscale 地址时，客户端先探测局域网。250 毫秒内没有答复时，同时探测 Tailscale。完成主机身份和权限检查后才在选中的路径上配对或开播。
+- Moonlight 报告串流握手超时或收不到起播视频时，BigScreen 可尝试一次其他已互信地址。已有备用地址时，切换会在外部端口诊断完成前开始，并在重新核验主机权限后沿用已有配对。
+- Windows 串流起播或自动重连时会按连接类型设置自动画质。局域网和 Tailscale 直连按屏幕适配。使用中继时，自动档最高为 720p、60 FPS、8 Mbps。连接类型暂时未知时，Tailscale 自动档最高为 1080p、60 FPS、12 Mbps。各项手动设置继续生效。
+- iPhone 使用 [Moonlight Game Streaming](https://apps.apple.com/app/moonlight-game-streaming/id1000551566) 接收画面。在 Windows 主机启动本机串流，打开「串流 → 配对 iPhone」，在 Moonlight 添加面板显示的地址，再在 BigScreen TV 输入四位 PIN。跨网时两端连接同一 Tailscale 网络，蜂窝网络优先使用面板显示的 IPv6 地址。首次开启跨网串流时，若主机已启动，请重启一次本机串流。如果 Moonlight 要求在局域网添加主机，先在同一 Wi-Fi 配对，再添加跨网地址。
 
 ### 6. 本地与 NAS 影视中心
 - **多源聚合**：支持连接 **Jellyfin / Emby / Plex** 媒体服务器，以及直接挂载 **SMB / WebDAV** 网络共享目录。
@@ -215,4 +220,39 @@ pwsh -NoProfile -File scripts/acceptance-streaming-loopback.ps1 -Exe .\src-tauri
 ```powershell
 pnpm acceptance:streaming:lan
 pwsh -NoProfile -File scripts/acceptance-streaming-lan.ps1 -Deploy -ArtifactsDir .\tmp-lan-artifacts
+```
+
+SSH 主机名解析不稳定时，可传入 `-RemoteAddress <IP>`，脚本仍使用 SSH 别名原有的主机密钥校验。报告记录 Moonlight 启动、窗口就绪和首次采到非黑画面的耗时。画面采样从视频窗口可见时开始。可加 `-VerifyPairingRepair`，检查已有配对能直接开播，并在隔离主机中移除媒体配对后验证自动补配对。
+
+可加 `-VerifyIphonePairing`。脚本通过独立的 Moonlight PC 配置发起与 iPhone 相同的 PIN 配对，并验证关闭本机串流后拒绝提交 PIN。iPhone 的显示、触控和手柄仍需真机验收。
+
+已建立的串流遇到传输中断时，BigScreen 会等待主机恢复并自动重连一次。新版主机通过已认证的状态请求报告串流引擎退出，客户端可以提前开始恢复。GameStream 端口连续两次明确拒绝连接也会触发恢复。回环与跨机验收会终止隔离的主机引擎，记录恢复窗口的时间，并检查原串流请求能否恢复画面。
+
+本机回环报告在首次开播、自动恢复和手动重连三个阶段分别记录 `window_ready_ms` 和 `first_verified_frame_ms`。计时从发起串流请求或终止隔离引擎开始，到接收窗口第一次采到预先绘制的主机色块为止。采样间隔约为 100 毫秒，结果用于比较本机串流的启播和恢复耗时。
+
+主机已有活动显示器时，可在「串流 → 查看应用」选择「当前屏幕」，直接串流主机正在显示的画面。Moonlight 应用列表中显示为 `Current Display`。一键「串流桌面」仍使用虚拟桌面。回环验收可加 `-AppName 'Current Display'` 验证当前屏幕。
+
+### 串流输入到画面测量
+
+在本机双实例回环验收中，可增加 `-MeasureInput` 测量 16 次按键到画面的耗时。
+
+```powershell
+pwsh -NoProfile -File scripts/acceptance-streaming-loopback.ps1 -MeasureInput
+```
+
+跨机比较时，先用被测软件打开远端桌面。在主机的交互式桌面运行下面的标记。在客户端运行第二条命令，将 `-WindowHandle` 换成接收窗口的句柄，并在四秒内把焦点切到接收窗口。两机都需要 PowerShell 7 以及 `scripts/measure-streaming-input.ps1` 和 `scripts/StreamingInputProbe.cs`。
+
+```powershell
+pwsh -NoProfile -File scripts/measure-streaming-input.ps1 -Target
+pwsh -NoProfile -File scripts/measure-streaming-input.ps1 -WindowHandle $receiverHwnd -Samples 30
+```
+
+计时从客户端发出按键开始，到客户端屏幕采样首次看到主机色块变化为止。JSON 保留逐次结果、中位数、P95、最大值和超时数。与其他软件比较时，两边使用同一对设备、线路、分辨率和帧率，并使用跨机的 `foreground_keyboard` 模式。回环验收的 `window_message` 模式用于本机回归。
+
+### 跨网真机串流验收
+
+两端需登录同一 Tailscale 网络且拥有 IPv4 地址。保留跨机局域网验收的 Windows 与 SSH 条件，使用 `-RemoteHost` 指定远端 SSH 别名。脚本让隔离实例只通过 Tailscale 发现并连接，验证互信、配对、出流截帧、重连和撤销授权。报告记录串流时的直连地址或中继区域。同一局域网可先验收 Tailscale 通道，异地网络可进一步实测公网环境。
+
+```powershell
+pnpm acceptance:streaming:wan
 ```

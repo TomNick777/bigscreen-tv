@@ -599,35 +599,39 @@ pub async fn terminate_active_app(
     }
     let stopped_kind = {
         let mut active = tracker.active.lock().map_err(|e| e.to_string())?;
-        if let Some(info) = active.as_ref() {
-            if info.steam.is_some() {
-                return Err("请在 Steam 游戏内退出".into());
-            }
-            if info.kind == "web-viewer" {
-                if let Some(view) = app.get_webview("web-viewer") {
-                    view.close().map_err(|e| e.to_string())?;
+        if active.as_ref().is_some_and(|info| info.kind == "moonlight") {
+            app.state::<crate::streaming::StreamSession>().cancel();
+            Some("moonlight".to_string())
+        } else {
+            if let Some(info) = active.as_ref() {
+                if info.steam.is_some() {
+                    return Err("请在 Steam 游戏内退出".into());
                 }
-            }
-            #[cfg(windows)]
-            if let Some(pid) = info.pid {
-                if is_pid_alive(pid) {
-                    let status = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/T", "/F"])
-                        .output()
-                        .map_err(|e| e.to_string())?
-                        .status;
-                    if !status.success() && is_pid_alive(pid) {
-                        return Err(format!("无法结束{}（{}）", info.name, status));
+                if info.kind == "web-viewer" {
+                    if let Some(view) = app.get_webview("web-viewer") {
+                        view.close().map_err(|e| e.to_string())?;
+                    }
+                }
+                #[cfg(windows)]
+                if let Some(pid) = info.pid {
+                    if is_pid_alive(pid) {
+                        let status = std::process::Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .output()
+                            .map_err(|e| e.to_string())?
+                            .status;
+                        if !status.success() && is_pid_alive(pid) {
+                            return Err(format!("无法结束{}（{}）", info.name, status));
+                        }
                     }
                 }
             }
+            active.take().map(|info| info.kind)
         }
-        active.take().map(|info| info.kind)
     };
 
     if stopped_kind.as_deref() == Some("moonlight") {
-        // taskkill can finish before the stream worker drains stderr and releases
-        // its session. A successful stop must allow an immediate reconnect.
+        // A successful stop must release the session before a new stream can start.
         let session = app.state::<crate::streaming::StreamSession>();
         let _finished = tokio::time::timeout(std::time::Duration::from_secs(10), session.0.lock())
             .await

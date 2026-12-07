@@ -3,9 +3,10 @@ import { listen } from "@tauri-apps/api/event";
 import { KeyRound, Link2, Monitor, Play, Power, RefreshCw, ShieldCheck, Trash2, Wifi } from "lucide-react";
 import { api, isTauriEnv } from "../api/tauri";
 import { useBackHandler } from "../hooks/useSecondaryNav";
-import type { useStreaming } from "../hooks/useStreaming";
-import type { AppConfig, HostEngineStatus, HostEnvironmentStatus, PeerView, StreamingHost } from "../types";
+import { streamAppLabel, type useStreaming } from "../hooks/useStreaming";
+import type { AppConfig, HostEngineStatus, HostEnvironmentStatus, PeerView, StreamingHost, TailscaleStatus } from "../types";
 import { FeaturePage } from "./FeaturePage";
+import { IphoneStreaming } from "./IphoneStreaming";
 
 const sections = [
   { id: "devices", label: "局域网设备" },
@@ -24,6 +25,21 @@ interface StreamingViewProps {
   onSaveConfig: (cfg: AppConfig, previous?: AppConfig) => Promise<void>;
   onNotify: (msg: string) => void;
 }
+
+const connectionLabels: Record<PeerView["connection"], string> = {
+  lan: "局域网",
+  tailscale: "Tailscale",
+  tailscale_direct: "Tailscale 直连",
+  tailscale_relay: "Tailscale 中继",
+};
+
+const tailscaleLabels: Record<Exclude<TailscaleStatus["state"], "connected">, string> = {
+  disabled: "两台电脑加入同一 Tailscale 网络后，分别开启跨网串流。",
+  checking: "正在检测 Tailscale…",
+  not_installed: "请在两台电脑安装 Tailscale 并加入同一网络。",
+  disconnected: "请登录 Tailscale 并连接网络。",
+  port_unavailable: "设备发现端口 47890 被占用，请释放端口后重启 BigScreen TV。",
+};
 
 export const StreamingView: React.FC<StreamingViewProps> = ({
   streaming,
@@ -49,6 +65,9 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const localCheck = useRef(0);
   const [togglingHost, setTogglingHost] = useState(false);
   const [settingUpEnv, setSettingUpEnv] = useState(false);
+  const [tailscale, setTailscale] = useState<TailscaleStatus>({ state: "disabled" });
+  const [savingTailscale, setSavingTailscale] = useState(false);
+  const [showIphone, setShowIphone] = useState(false);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [syncingPeers, setSyncingPeers] = useState<Record<string, boolean>>({});
   const [loadingPeerApps, setLoadingPeerApps] = useState<Record<string, boolean>>({});
@@ -84,6 +103,11 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   }, []);
 
   useBackHandler(() => {
+    if (showPeers && showIphone) {
+      setShowIphone(false);
+      onFocus(iphoneIndex);
+      return true;
+    }
     if (showManualAdd) {
       setShowManualAdd(false);
       onFocus(1);
@@ -110,6 +134,33 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const refreshPeers = useCallback(async () => {
     await Promise.allSettled([refreshDeviceList(), refreshLocalStatus()]);
   }, [refreshDeviceList, refreshLocalStatus]);
+
+  const refreshTailscale = useCallback(async (refresh = false) => {
+    try {
+      setTailscale(await api.getTailscaleStatus(refresh));
+    } catch {
+      setTailscale({ state: "disconnected" });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTailscale();
+    if (!isTauriEnv()) return;
+    const updated = listen("peer:updated", () => { void refreshTailscale(); });
+    return () => { void updated.then(unlisten => unlisten()); };
+  }, [refreshTailscale]);
+
+  const toggleTailscale = async () => {
+    setSavingTailscale(true);
+    try {
+      await onSaveConfig({ ...config, tailscale_streaming: !config.tailscale_streaming });
+      await Promise.all([refreshTailscale(), refreshDeviceList()]);
+    } catch (error) {
+      onNotify(`更新跨网串流设置失败：${String(error)}`);
+    } finally {
+      setSavingTailscale(false);
+    }
+  };
 
   useEffect(() => {
     void refreshPeers();
@@ -307,7 +358,11 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const refreshIndex = sections.length;
   const addIndex = refreshIndex + 1;
   const setupIndex = addIndex + 1;
-  let idxCounter = setupIndex + 1;
+  const tailscaleIndex = setupIndex + 1;
+  const iphoneIndex = tailscaleIndex + 1;
+  const iphonePinIndex = iphoneIndex + 1;
+  const iphoneSubmitIndex = iphonePinIndex + 1;
+  let idxCounter = iphoneSubmitIndex + 1;
   const deviceIPs = new Set([...peers.map(peer => peer.ip), ...config.streaming_hosts.map(host => host.ip)]);
   const compatibleHosts = streaming.discovered.filter(host => !deviceIPs.has(host.ip));
   const addableHosts = discovered.filter(host => !config.streaming_hosts.some(saved => saved.ip === host.ip));
@@ -342,9 +397,9 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
 
   const resLabel =
     !config.streaming_quality.resolution || config.streaming_quality.resolution === "auto"
-      ? "自动适配当前屏幕"
+      ? "自动分辨率"
       : config.streaming_quality.resolution;
-  const fpsLabel = config.streaming_quality.fps === 0 ? "自动刷新率" : `${config.streaming_quality.fps} FPS`;
+  const fpsLabel = config.streaming_quality.fps === 0 ? "自动帧率" : `${config.streaming_quality.fps} FPS`;
   const bitrateLabel =
     config.streaming_quality.bitrate_kbps === 0
       ? "自动码率"
@@ -352,7 +407,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
 
   return (
     <FeaturePage
-      title="局域网游戏串流"
+      title="游戏串流"
       description={`当前画质：${resLabel} · ${fpsLabel} · ${bitrateLabel}`}
       navigationLabel="串流栏目"
       sections={sections}
@@ -388,7 +443,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
               data-tv-idx={refreshIndex}
               className={`tv-btn ${focusIndex === refreshIndex ? "focused" : ""}`}
               onMouseEnter={() => onFocus(refreshIndex)}
-              onClick={showPeers ? () => { void refreshPeers(); void streaming.discover(); } : refreshOnline}
+              onClick={showPeers ? () => { void refreshPeers(); void refreshTailscale(true); void streaming.discover(); } : refreshOnline}
             >
               <RefreshCw size={16} /> {showPeers ? "刷新设备" : "检测状态"}
             </button>
@@ -419,6 +474,50 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
               </button>
             )}
           </div>
+          <div className="stream-local-status">
+            <div className="stream-local-summary">
+              <span>Tailscale 跨网串流</span>
+              <span className={tailscale.state === "connected" ? "ready" : undefined} role="status">
+                {tailscale.state === "connected" ? `已连接 · ${tailscale.ip}` : tailscaleLabels[tailscale.state]}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-tv-idx={tailscaleIndex}
+              className={`tv-btn${focusIndex === tailscaleIndex ? " focused" : ""}`}
+              disabled={savingTailscale}
+              onMouseEnter={() => onFocus(tailscaleIndex)}
+              onFocus={() => onFocus(tailscaleIndex)}
+              onClick={() => void toggleTailscale()}
+            >
+              {config.tailscale_streaming ? "关闭跨网串流" : "开启跨网串流"}
+            </button>
+          </div>
+          <div className="stream-local-status">
+            <div className="stream-local-summary">
+              <span>iPhone 串流</span>
+            </div>
+            <button
+              type="button"
+              data-tv-idx={iphoneIndex}
+              className={`tv-btn${focusIndex === iphoneIndex ? " focused" : ""}`}
+              aria-expanded={showIphone}
+              aria-controls={showIphone ? "iphone-streaming" : undefined}
+              onFocus={() => onFocus(iphoneIndex)}
+              onMouseEnter={() => onFocus(iphoneIndex)}
+              onClick={() => setShowIphone(open => !open)}
+            >
+              {showIphone ? "收起配对" : "配对 iPhone"}
+            </button>
+          </div>
+          {showIphone && <IphoneStreaming
+            hostReady={Boolean(engine?.enabled && engine.running && engine.managed_by_us)}
+            tailscale={tailscale}
+            pinIndex={iphonePinIndex}
+            submitIndex={iphoneSubmitIndex}
+            focusIndex={focusIndex}
+            onFocus={onFocus}
+          />}
         <p style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 14 }}>
           选择电脑即可连接。第一次连接请在主机上允许串流。
         </p>
@@ -427,7 +526,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
             <Link2 size={48} color="#60a5fa" style={{ marginBottom: 12 }} />
             <div style={{ fontSize: 18, marginBottom: 6 }}>暂未发现其他 BigScreen TV 设备</div>
             <div style={{ color: "var(--text-secondary)" }}>
-              在局域网内的另一台电脑上启动 BigScreen TV（支持托盘后台模式），设备会自动出现在此处。
+              在同一局域网或 Tailscale 网络的电脑上启动 BigScreen TV，设备会自动出现在此处。
             </div>
           </div>
         ) : (
@@ -438,7 +537,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
             const removeIdx = peer.trusted ? idxCounter++ : -1;
             const syncing = Boolean(syncingPeers[peer.node_id]);
             const loadingApps = Boolean(loadingPeerApps[peer.node_id]);
-            const remoteGames = (peerApps[peer.node_id] ?? []).filter(
+            const remoteApps = (peerApps[peer.node_id] ?? []).filter(
               (a) => a.toLowerCase() !== "desktop"
             );
             return (
@@ -496,7 +595,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                         )}
                       </div>
                       <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 2 }}>
-                        {peer.ip} · BigScreen {peer.version ? `v${peer.version}` : "版本未知"} · {peer.stream_block_reason}
+                        {connectionLabels[peer.connection]} · {peer.ip} · BigScreen {peer.version ? `v${peer.version}` : "版本未知"} · {peer.stream_block_reason}
                       </div>
                     </div>
                   </div>
@@ -519,7 +618,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                           disabled={!peer.stream_authorized || loadingApps || launching}
                           onClick={() => void handleFetchPeerApps(peer)}
                         >
-                          <RefreshCw size={16} /> {loadingApps ? "正在读取…" : "查看游戏"}
+                          <RefreshCw size={16} /> {loadingApps ? "正在读取…" : "查看应用"}
                         </button>
                         <button
                           data-tv-idx={shareIdx}
@@ -558,9 +657,9 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                   </div>
                 </div>
 
-                {peer.trusted && remoteGames.length > 0 && (
+                {peer.trusted && remoteApps.length > 0 && (
                   <div className="ps5-stream-apps" style={{ marginTop: 14 }}>
-                    {remoteGames.map((appName) => {
+                    {remoteApps.map((appName) => {
                       const appIdx = idxCounter++;
                       return (
                         <button
@@ -571,7 +670,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                           onClick={() => void streaming.start({ kind: "peer", peer }, appName)}
                           disabled={launching || (!peer.online && !peer.mac)}
                         >
-                          <div className="ps5-stream-app-title">{appName}</div>
+                          <div className="ps5-stream-app-title">{streamAppLabel(appName)}</div>
                           <div className="ps5-stream-app-meta">{peer.device_name} · 一键串流</div>
                         </button>
                       );
@@ -818,7 +917,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                         onClick={() => void streaming.start({ kind: "compatible", host }, appName)}
                         disabled={launching}
                       >
-                        <div className="ps5-stream-app-title">{appName}</div>
+                        <div className="ps5-stream-app-title">{streamAppLabel(appName)}</div>
                         <div className="ps5-stream-app-meta">{resLabel} · {fpsLabel}</div>
                       </button>
                     );

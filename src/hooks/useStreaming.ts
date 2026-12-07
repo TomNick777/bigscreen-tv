@@ -9,6 +9,11 @@ export type StreamTarget =
   | { kind: "peer"; peer: PeerView }
   | { kind: "compatible"; host: StreamingHost };
 
+export function streamAppLabel(app: string): string {
+  if (app === "Desktop") return "桌面";
+  return app === "Current Display" ? "当前屏幕" : app;
+}
+
 interface RecentStream {
   kind: StreamTarget["kind"];
   id: string;
@@ -16,18 +21,20 @@ interface RecentStream {
 }
 
 const phases = {
-  discover: ["查找主机", "确认两台电脑处于同一局域网，并且主机已打开 BigScreen TV。"],
+  discover: ["查找主机", "确认主机已打开 BigScreen TV，并检查两台电脑的局域网或 Tailscale 连接。"],
   wake: ["唤醒主机", "确认主机已开机，或已启用网络唤醒并连接局域网。"],
   approval: ["等待主机授权", "在主机上确认串流请求，然后重试。"],
   tools: ["检查 Moonlight", "在「设置 → 集成工具」里检测或安装 Moonlight。"],
   host_check: ["检查主机服务", "在主机上确认已开启「允许被串流」，并检查 Apollo 或 Sunshine 的运行状态。"],
-  app_list: ["读取应用列表", "确认局域网连接和主机串流服务正常，也可在 Moonlight 中检查主机配对状态。"],
+  app_list: ["读取应用列表", "确认局域网或 Tailscale 连接及主机串流服务正常，也可在 Moonlight 中检查主机配对状态。"],
   pairing: ["Moonlight 配对", "确认主机串流服务正在运行。手动配对时，请在主机上提交 Moonlight 显示的 PIN。"],
   save_host: ["保存主机", "检查本机配置是否可写，然后重试。"],
   launching: ["启动 Moonlight", "检查 Moonlight 是否可以正常打开，并结束其他串流或配对窗口。"],
   waiting_video: ["等待串流窗口", "检查主机显示器和编码器状态，或调低串流分辨率和帧率后重试。"],
   window_ready: ["串流窗口已就绪", "检查 Moonlight 日志和主机网络连接。"],
-  reconnect: ["等待主机恢复", "确认主机重新连接局域网，串流服务运行后再重试。"],
+  route_fallback: ["切换备用连接", "确认主机在线，且两端已连接同一 Tailscale 网络。"],
+  retry: ["重新连接主机", "确认主机仍在线并检查两台电脑的网络。"],
+  reconnect: ["等待主机恢复", "确认主机重新连网，串流服务运行后再重试。"],
 } satisfies Record<string, [string, string]>;
 
 type Phase = keyof typeof phases;
@@ -213,7 +220,7 @@ export function useStreaming(saveHost: (host: StreamingHost) => Promise<void>) {
   const start = useCallback(async (target: StreamTarget, app = "Desktop", pairManually = false) => {
     if (active.current || !isTauriEnv()) return;
     const name = target.kind === "peer" ? target.peer.device_name : target.host.name;
-    const displayApp = app === "Desktop" ? "桌面" : app;
+    const displayApp = streamAppLabel(app);
     const attempt: ConnectionAttempt = {
       controller: new AbortController(), id: ++attemptId.current, target: `${name} · ${displayApp}`, steps: [],
     };
@@ -224,7 +231,6 @@ export function useStreaming(saveHost: (host: StreamingHost) => Promise<void>) {
     try {
       let launch: () => Promise<boolean>;
       let id: string;
-      let isOnline: () => Promise<boolean>;
       if (target.kind === "peer") {
         update("discover", `正在查找 ${name}…`, true);
         let peer = (await refreshPeers()).find(item => item.node_id === target.peer.node_id);
@@ -245,10 +251,6 @@ export function useStreaming(saveHost: (host: StreamingHost) => Promise<void>) {
         launch = () => {
           update("tools", "正在检查 Moonlight…", true);
           return api.connectPeerStream(id, app, attempt.id);
-        };
-        isOnline = async () => {
-          const current = (await refreshPeers()).find(item => item.node_id === id);
-          return Boolean(current?.online && await api.checkHostOnline(current.ip));
         };
       } else {
         const { host } = target;
@@ -279,28 +281,11 @@ export function useStreaming(saveHost: (host: StreamingHost) => Promise<void>) {
           update("launching", `正在启动 ${displayApp}…`, true);
           return api.launchMoonlightStream(address, app, attempt.id);
         };
-        isOnline = () => api.checkHostOnline(host.ip);
       }
 
       signal.throwIfAborted();
-      let connected: boolean;
-      try {
-        connected = await launch();
-      } catch (error) {
-        signal.throwIfAborted();
-        if (currentPhase() !== "window_ready" || await isOnline().catch(() => true)) throw error;
-        attempt.id = ++attemptId.current;
-        update("reconnect", `与 ${name} 的连接中断，正在等待主机恢复…`, true);
-        const deadline = Date.now() + 15_000;
-        while (!(await isOnline().catch(() => false))) {
-          signal.throwIfAborted();
-          if (Date.now() >= deadline) throw new Error(`${name} 的串流服务仍不可达。\n${String(error)}`);
-          await wait(1000);
-          signal.throwIfAborted();
-        }
-        signal.throwIfAborted();
-        connected = await launch();
-      }
+      const connected = await launch();
+      signal.throwIfAborted();
       if (connected) {
         const next = { kind: target.kind, id, app };
         try { localStorage.setItem(recentKey, JSON.stringify(next)); } catch { /* Session state still works. */ }

@@ -99,6 +99,7 @@ export interface AppConfig {
   streaming_quality: StreamingQuality;
   launch_mode?: LaunchMode;
   host_enabled?: boolean;
+  tailscale_streaming?: boolean;
   auto_sync_config?: boolean;
 }
 
@@ -299,6 +300,7 @@ export interface PeerView {
   ip: string;
   port: number;
   mac: string | null;
+  connection: "lan" | "tailscale" | "tailscale_direct" | "tailscale_relay";
   host_enabled: boolean;
   online: boolean;
   trusted: boolean;
@@ -309,6 +311,10 @@ export interface PeerView {
   shared_rev?: number | null;
   last_synced_at?: number | null;
 }
+
+export type TailscaleStatus =
+  | { state: "disabled" | "checking" | "not_installed" | "disconnected" | "port_unavailable" }
+  | { state: "connected"; ip: string; ipv6?: string | null };
 
 export interface ConfigSyncedEvent {
   from_node_id: string;
@@ -366,7 +372,8 @@ export interface StreamStatusEvent {
   attempt_id: number | null;
   host: string;
   app_name: string | null;
-  stage: "tools" | "host_check" | "app_list" | "pairing" | "launching" | "waiting_video" | "window_ready" | "exited" | "failed";
+  stage: "tools" | "host_check" | "app_list" | "pairing" | "launching" | "waiting_video" | "window_ready"
+    | "route_fallback" | "retry" | "reconnect" | "exited" | "failed";
   message: string;
   window_ready: boolean;
 }

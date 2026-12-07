@@ -157,6 +157,7 @@ pub struct AppConfig {
     /// "tv" | "tray"
     pub launch_mode: String,
     pub host_enabled: bool,
+    pub tailscale_streaming: bool,
     pub auto_sync_config: bool,
     pub shared_config_rev: u64,
     pub shared_config_updated_at: i64,
@@ -179,6 +180,7 @@ impl Default for AppConfig {
             streaming_quality: StreamingQuality::default(),
             launch_mode: "tv".to_string(),
             host_enabled: false,
+            tailscale_streaming: false,
             auto_sync_config: true,
             shared_config_rev: 0,
             shared_config_updated_at: 0,
@@ -320,10 +322,14 @@ pub fn save_config(
     save_config_to_disk(&config)?;
     let rescan = guard.network_shares != config.network_shares || guard.tmdb_api_key != config.tmdb_api_key;
     let host_changed = guard.host_enabled != config.host_enabled;
+    let tailscale_changed = guard.tailscale_streaming != config.tailscale_streaming;
     *guard = config.clone();
     drop(guard);
     if rescan {
         scraper.rescan();
+    }
+    if tailscale_changed {
+        peer_state.refresh_tailscale(config.tailscale_streaming);
     }
     if host_changed || shared_changed {
         peer_state.refresh_mdns_registration(

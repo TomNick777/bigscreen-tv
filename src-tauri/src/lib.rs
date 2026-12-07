@@ -16,6 +16,7 @@ mod peer_tls;
 mod smb_library;
 mod smb_connection;
 mod streaming;
+mod tailscale;
 mod tools_manager;
 mod web_viewer;
 mod windows_sys;
@@ -221,6 +222,7 @@ pub fn run() {
             tools_manager::detect_tools,
             tools_manager::download_tool,
             peer::get_local_peer_info,
+            peer::get_tailscale_status,
             peer::update_local_device_name,
             peer::list_peers,
             peer::get_pending_trust_requests,
@@ -231,6 +233,7 @@ pub fn run() {
             peer::fetch_peer_stream_apps,
             peer::connect_peer_stream,
             host_engine::get_host_engine_status,
+            host_engine::submit_manual_streaming_pin,
             host_engine::start_host_engine,
             host_engine::stop_host_engine,
             host_engine::get_host_environment,
