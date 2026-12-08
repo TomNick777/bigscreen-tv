@@ -238,11 +238,7 @@ fn moonlight_cli_diagnostics_settings(settings: &str) -> String {
     result
 }
 
-fn moonlight_settings_for_route(settings: &str, host: &str, isolate_host: bool) -> io::Result<Option<String>> {
-    if host.parse::<IpAddr>().is_err() {
-        return Ok(None);
-    }
-    let lines: Vec<&str> = settings.lines().collect();
+fn moonlight_host_array(lines: &[&str]) -> Option<(std::ops::Range<usize>, usize)> {
     let hosts = |section: &str| {
         let start = lines.iter().position(|line| line.trim() == section)? + 1;
         let end = lines[start..].iter().position(|line| line.trim_start().starts_with('['))
@@ -252,8 +248,14 @@ fn moonlight_settings_for_route(settings: &str, host: &str, isolate_host: bool) 
         (size > 0).then_some((start..end, size))
     };
     // QSettings reads a non-empty backup before the primary array.
-    let Some((range, size)) = hosts("[hostsbackup]").or_else(|| hosts("[hosts]")) else { return Ok(None) };
-    let block = &lines[range.clone()];
+    hosts("[hostsbackup]").or_else(|| hosts("[hosts]"))
+}
+
+fn moonlight_host_entries<'a>(
+    block: &[&'a str],
+    size: usize,
+    host: &str,
+) -> BTreeMap<&'a str, (bool, bool)> {
     let mut saved_hosts = BTreeMap::<&str, (bool, bool)>::new();
     for line in block {
         let Some((key, value)) = line.trim().split_once('=') else { continue };
@@ -270,6 +272,17 @@ fn moonlight_settings_for_route(settings: &str, host: &str, isolate_host: bool) 
             _ => {}
         }
     }
+    saved_hosts
+}
+
+fn moonlight_settings_for_route(settings: &str, host: &str, isolate_host: bool) -> io::Result<Option<String>> {
+    if host.parse::<IpAddr>().is_err() {
+        return Ok(None);
+    }
+    let lines: Vec<&str> = settings.lines().collect();
+    let Some((range, size)) = moonlight_host_array(&lines) else { return Ok(None) };
+    let block = &lines[range.clone()];
+    let saved_hosts = moonlight_host_entries(block, size, host);
     let paired: Vec<_> = saved_hosts.into_iter().filter(|(_, (_, certificate))| *certificate).collect();
     let selected = match paired.as_slice() {
         [] => return Ok(None),
@@ -329,25 +342,11 @@ fn moonlight_settings_for_route(settings: &str, host: &str, isolate_host: bool) 
 }
 
 fn moonlight_saved_pairing(settings: &str, host: &str) -> bool {
-    // Qt writes the Moonlight hosts array as indexed keys under [hosts].
-    // Require the address and a stored certificate in the same host entry.
-    let mut entries = BTreeMap::<&str, (bool, bool)>::new();
-    for line in settings.lines().map(str::trim)
-        .skip_while(|line| *line != "[hosts]").skip(1)
-        .take_while(|line| !line.starts_with('['))
-    {
-        let Some((key, value)) = line.split_once('=') else { continue };
-        let Some((index, field)) = key.split_once('\\') else { continue };
-        match field {
-            "manualaddress" | "localaddress" | "remoteaddress" | "ipv6address"
-                if value.trim_matches('"') == host => entries.entry(index).or_default().0 = true,
-            "srvcert" if value.contains("-----BEGIN CERTIFICATE-----") => {
-                entries.entry(index).or_default().1 = true;
-            }
-            _ => {}
-        }
-    }
-    entries.values().any(|(address, certificate)| *address && *certificate)
+    let lines: Vec<&str> = settings.lines().collect();
+    let Some((range, size)) = moonlight_host_array(&lines) else { return false };
+    moonlight_host_entries(&lines[range], size, host)
+        .into_values()
+        .any(|(address, certificate)| address && certificate)
 }
 
 pub(crate) async fn close_moonlight_process(child: &mut tokio::process::Child, grace: Duration) {
@@ -503,6 +502,10 @@ pub(crate) async fn is_host_stream_reachable(ip: &str) -> bool {
         .into_iter()
         .map(|port| Box::pin(probe_tcp_port(ip, port)));
     select_ok(probes).await.is_ok()
+}
+
+pub(crate) async fn is_gamestream_listening(ip: &str) -> bool {
+    probe_tcp_port(ip, 47989).await.is_ok()
 }
 
 #[tauri::command]
@@ -864,8 +867,8 @@ pub(crate) async fn launch_stream_session(
         tracker,
         report,
     }
-    .run(&direct_host(), &mut cancel_rx, || async {
-        Ok(is_host_stream_reachable(host).await.then(direct_host))
+    .run(&direct_host(), &mut cancel_rx, &mut StreamRetryState::default(), || async {
+        Ok(is_gamestream_listening(host).await.then(direct_host))
     })
     .await.map_err(Into::into)
 }
@@ -890,6 +893,12 @@ pub(crate) struct StreamHostHealth {
     pub token: String,
     pub engine_was_running: bool,
     pub has_alternate_route: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct StreamRetryState {
+    retried_startup: bool,
+    recovered_stream: bool,
 }
 
 impl StreamHostHealth {
@@ -981,6 +990,7 @@ fn moonlight_media_failure_before_diagnostics(line: &str) -> bool {
     let Some((_, message)) = line.split_once(" - SDL Info (0): ") else { return false };
     matches!(message,
         "RTSP request timed out"
+        | "RTSP OPTIONS request failed: 10060"
         | "Terminating connection due to lack of video traffic"
         | "Terminating connection due to lack of a successful video frame"
     )
@@ -1025,19 +1035,18 @@ impl StreamLaunch<'_> {
         &self,
         host: &StreamHost,
         cancel: &mut watch::Receiver<u64>,
+        retry: &mut StreamRetryState,
         mut find_host: impl FnMut() -> F,
     ) -> Result<bool, StreamLaunchError>
     where
         F: Future<Output = Result<Option<StreamHost>, String>>,
     {
         let mut next_host = None;
-        let mut retried_startup = false;
-        let mut recovered_stream = false;
         loop {
             let current = next_host.as_ref().unwrap_or(host);
             let over_tailscale = current.health.is_some()
                 && current.address.parse().is_ok_and(crate::tailscale::is_shared_ipv4);
-            let startup_timeout = Duration::from_secs(if recovered_stream && !over_tailscale {
+            let startup_timeout = Duration::from_secs(if retry.recovered_stream && !over_tailscale {
                 12
             } else {
                 45
@@ -1046,18 +1055,18 @@ impl StreamLaunch<'_> {
                 StreamEnd::Closed(connected) => return Ok(connected),
                 StreamEnd::PairingRequired => return Err(StreamLaunchError::PairingRequired),
                 StreamEnd::VideoPathFailed => return Err(StreamLaunchError::VideoPathFailed(current.address.clone())),
-                StreamEnd::HostLookupFailed if !retried_startup => {
-                    retried_startup = true;
-                    if recovered_stream {
+                StreamEnd::HostLookupFailed if !retry.retried_startup => {
+                    retry.retried_startup = true;
+                    if retry.recovered_stream {
                         Ok(("reconnect", "主机刚恢复，正在重试串流连接…".to_string()))
                     } else {
                         Ok(("retry", "Moonlight 连接主机超时，正在自动重试…".to_string()))
                     }
                 }
                 StreamEnd::HostLookupFailed => Err("Moonlight 仍无法连接主机，请检查网络后重试".into()),
-                StreamEnd::Interrupted(reason) if !recovered_stream => {
-                    recovered_stream = true;
-                    retried_startup = false;
+                StreamEnd::Interrupted(reason) if !retry.recovered_stream => {
+                    retry.recovered_stream = true;
+                    retry.retried_startup = false;
                     Ok(("reconnect", format!("{reason}，正在自动恢复…")))
                 }
                 StreamEnd::Interrupted(reason) => {
@@ -1080,7 +1089,7 @@ impl StreamLaunch<'_> {
                 biased;
                 _ = cancel.changed() => {
                     self.emit("exited", "已停止串流", false);
-                    return Ok(recovered_stream);
+                    return Ok(retry.recovered_stream);
                 }
                 result = tokio::time::timeout(Duration::from_secs(20), prepare) => {
                     result.unwrap_or_else(|_| Err("等待主机恢复超时，请检查连接后重试".into()))
@@ -1108,7 +1117,7 @@ impl StreamLaunch<'_> {
             || quality.bitrate_kbps == 0
             || parse_resolution(&quality.resolution).is_none()
         {
-            tailscale::stream_connection(host_connect).await
+            tailscale::stream_connection(host_connect, host.health.is_some()).await
         } else {
             Connection::Lan
         };
@@ -1220,6 +1229,10 @@ impl StreamLaunch<'_> {
                     break;
                 }
                 _ = tokio::time::sleep_until(startup_deadline), if !connected && self.app_name.is_some() => {
+                    if can_switch_route {
+                        video_path_failed = true;
+                        break;
+                    }
                     timed_out = true;
                     error = Some("等待 Moonlight 串流窗口超时。".to_string());
                     let _ = child.start_kill();
@@ -1332,6 +1345,9 @@ impl StreamLaunch<'_> {
             || (self.app_name.is_some() && !connected)
             || (self.app_name.is_some() && !saw_video_stream && error.is_some())
         {
+            if host.health.is_none() && connected && !is_gamestream_listening(host_connect).await {
+                return Ok(StreamEnd::Interrupted("主机串流服务暂不可达".into()));
+            }
             let mut message = error.unwrap_or_else(|| {
                 "Moonlight 已退出，未能确认串流。请检查主机连接和 Moonlight 的提示。".into()
             });
@@ -1407,7 +1423,10 @@ size=1";
         assert!(!selected.contains("100.64.0.20"));
 
         let backup = format!("{settings}\n[hostsbackup]\n1\\uuid=other-host\n1\\localaddress=192.168.1.30\n1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----\\nbackup)\nsize=1");
+        assert!(moonlight_saved_pairing(&backup, "192.168.1.30"));
+        assert!(!moonlight_saved_pairing(&backup, "192.168.1.15"));
         let durable = moonlight_settings_for_route(&backup, "100.64.0.21", false).unwrap().unwrap();
+        assert!(moonlight_saved_pairing(&durable, "100.64.0.21"));
         assert!(durable.contains("1\\uuid=host-a"));
         assert!(durable.contains("1\\uuid=other-host"));
         assert!(durable.contains("1\\manualaddress=100.64.0.21"));
@@ -1444,12 +1463,13 @@ size=1";
         let info = |message| format!("00:00:10 - SDL Info (0): {message}");
         for message in [
             "RTSP request timed out",
+            "RTSP OPTIONS request failed: 10060",
             "Terminating connection due to lack of video traffic",
             "Terminating connection due to lack of a successful video frame",
         ] {
             assert!(moonlight_media_failure_before_diagnostics(&info(message)));
         }
-        for message in ["Starting RTSP handshake", "Failed to decrypt RTSP response", "Video stream is 1280x720x60"] {
+        for message in ["Starting RTSP handshake", "RTSP OPTIONS request failed: 401", "Failed to decrypt RTSP response", "Video stream is 1280x720x60"] {
             assert!(!moonlight_media_failure_before_diagnostics(&info(message)));
         }
         assert!(!moonlight_media_failure_before_diagnostics("00:00:10 - Qt Info: RTSP request timed out"));

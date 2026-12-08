@@ -97,13 +97,19 @@ fn write_isolated_config(
     let conf_path = dir.join("sunshine.conf");
     let log_path = dir.join("sunshine.log");
 
-    let mut seen_names: HashSet<String> = HashSet::new();
-    seen_names.insert("desktop".to_string());
-    let mut apps = vec![serde_json::json!({
-        "name": "Desktop",
-        "image-path": "desktop.png",
-        "virtual-display": true,
-    })];
+    let mut seen_names = HashSet::from(["desktop".to_string(), "current display".to_string()]);
+    let mut apps = vec![
+        serde_json::json!({
+            "name": "Desktop",
+            "image-path": "desktop.png",
+            "virtual-display": true,
+        }),
+        serde_json::json!({
+            "name": "Current Display",
+            "image-path": "desktop.png",
+            "virtual-display": false,
+        }),
+    ];
     for game in custom_games {
         let trimmed = game.name.trim();
         if trimmed.is_empty() || !seen_names.insert(trimmed.to_lowercase()) {
@@ -134,13 +140,6 @@ fn write_isolated_config(
             "detached": [format!("cmd /c start \"\" \"{}\"", game.launch_target)],
             "auto-detach": true,
             "virtual-display": true,
-        }));
-    }
-    if !seen_names.contains("current display") {
-        apps.insert(1, serde_json::json!({
-            "name": "Current Display",
-            "image-path": "desktop.png",
-            "virtual-display": false,
         }));
     }
     let apps_doc = serde_json::json!({
@@ -514,9 +513,9 @@ impl HostEngineState {
     /// Clears any stale pending pairing sessions for `caller_ip` on newer Sunshine
     /// hosts (`GET /api/pin` + `DELETE /api/pin`) so a new `moonlight pair` never
     /// hits HTTP 409 ("A pairing session with this uniqueid already exists").
-    pub async fn clear_pending_pairings_for_ip(&self, app: &AppHandle, caller_ip: &str) {
+    pub async fn clear_pending_pairings_for_ip(&self, caller_ip: &str) {
         let _pin = self.pin_lock.lock().await;
-        if !self.status(app).await.managed_by_us {
+        if !self.managed_process_running().await {
             return;
         }
         let dir = engine_dir();
@@ -581,12 +580,11 @@ impl HostEngineState {
         if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return Err("配对 PIN 必须为 4 位数字".into());
         }
-        if caller_ip.is_some() {
+        if caller_ip.is_some() && !self.managed_process_running().await {
             self.ensure_running(app).await?;
         }
         let _pin = self.pin_lock.lock().await;
-        let managed = self.status(app).await.managed_by_us;
-        if !managed {
+        if !self.managed_process_running().await {
             return Err(
                 "检测到系统级 Apollo/Sunshine 服务占用了 47990 端口，无法使用本机托管凭据自动配对。请在串流页点击「接管串流服务」。"
                     .into(),
@@ -655,13 +653,12 @@ impl HostEngineState {
             _ => None,
         };
 
-        let manual_apollo = caller_ip.is_none()
-            && pairing_id.is_none()
+        let apollo_pairing = pairing_id.is_none()
             && Self::apollo_clients(&client, &creds, session_cookie.as_deref())
                 .await?
                 .is_some();
         // Apollo applies the submitted name only to the client completing this PIN exchange.
-        let pairing_name = if manual_apollo {
+        let pairing_name = if apollo_pairing {
             Uuid::new_v4().simple().to_string()
         } else {
             safe_name.clone()
@@ -703,7 +700,7 @@ impl HostEngineState {
                 "主机引擎未确认配对请求（{body_text}），请确认客户端正在等待配对"
             ));
         }
-        if manual_apollo {
+        if apollo_pairing {
             Self::authorize_apollo_playback(
                 &client,
                 &creds,
@@ -1240,13 +1237,17 @@ mod tests {
     #[test]
     fn writes_isolated_sunshine_conf_and_apps_json() {
         let dir = tempfile::tempdir().unwrap();
-        let games = vec![CustomGame {
+        let game = CustomGame {
             id: "g1".into(),
             name: "Elden Ring".into(),
             exe_path: r"D:\Games\EldenRing\eldenring.exe".into(),
             args: Some("--fullscreen".into()),
             cover_url: None,
-        }];
+        };
+        let games = [
+            CustomGame { name: "current display".into(), ..game.clone() },
+            game,
+        ];
         let steam_games = vec![GameEntry {
             id: "steam_1091500".into(),
             name: "Cyberpunk 2077".into(),
@@ -1272,6 +1273,7 @@ mod tests {
         assert_eq!(arr[0]["virtual-display"], true);
         assert_eq!(arr[1]["name"], "Current Display");
         assert_eq!(arr[1]["virtual-display"], false);
+        assert!(arr[1]["cmd"].is_null());
         assert_eq!(arr[2]["name"], "Elden Ring");
         assert_eq!(arr[3]["name"], "Cyberpunk 2077");
         assert_eq!(

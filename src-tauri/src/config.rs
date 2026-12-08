@@ -329,7 +329,7 @@ pub fn save_config(
         scraper.rescan();
     }
     if tailscale_changed {
-        peer_state.refresh_tailscale(config.tailscale_streaming);
+        peer_state.refresh_tailscale(&app, config.tailscale_streaming);
     }
     if host_changed || shared_changed {
         peer_state.refresh_mdns_registration(

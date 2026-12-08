@@ -66,6 +66,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const [togglingHost, setTogglingHost] = useState(false);
   const [settingUpEnv, setSettingUpEnv] = useState(false);
   const [tailscale, setTailscale] = useState<TailscaleStatus>({ state: "disabled" });
+  const tailscaleCheck = useRef(0);
   const [savingTailscale, setSavingTailscale] = useState(false);
   const [showIphone, setShowIphone] = useState(false);
   const [showManualAdd, setShowManualAdd] = useState(false);
@@ -136,18 +137,24 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   }, [refreshDeviceList, refreshLocalStatus]);
 
   const refreshTailscale = useCallback(async (refresh = false) => {
-    try {
-      setTailscale(await api.getTailscaleStatus(refresh));
-    } catch {
-      setTailscale({ state: "disconnected" });
-    }
+    const check = ++tailscaleCheck.current;
+    const status = await api.getTailscaleStatus(refresh)
+      .catch((): TailscaleStatus => ({ state: "disconnected" }));
+    if (check === tailscaleCheck.current) setTailscale(status);
   }, []);
 
   useEffect(() => {
-    void refreshTailscale();
     if (!isTauriEnv()) return;
-    const updated = listen("peer:updated", () => { void refreshTailscale(); });
-    return () => { void updated.then(unlisten => unlisten()); };
+    let disposed = false;
+    const updated = listen("tailscale:status", () => { void refreshTailscale(); }).catch(() => null);
+    void updated.then(() => {
+      if (!disposed) return refreshTailscale();
+    });
+    return () => {
+      disposed = true;
+      ++tailscaleCheck.current;
+      void updated.then(unlisten => unlisten?.());
+    };
   }, [refreshTailscale]);
 
   const toggleTailscale = async () => {

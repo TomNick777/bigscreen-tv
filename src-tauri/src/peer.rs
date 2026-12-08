@@ -555,17 +555,25 @@ impl PeerState {
         list
     }
 
-    pub(crate) fn refresh_tailscale(&self, enabled: bool) {
-        let mut tailnet = self.inner.tailnet.lock().unwrap();
-        *tailnet = TailnetDiscovery {
-            status: if enabled {
-                tailscale::Status::Checking
-            } else {
-                tailscale::Status::Disabled
-            },
-            ..TailnetDiscovery::default()
+    pub(crate) fn refresh_tailscale(&self, app: &AppHandle, enabled: bool) {
+        let status = if enabled {
+            tailscale::Status::Checking
+        } else {
+            tailscale::Status::Disabled
+        };
+        let (status_changed, devices_removed) = {
+            let mut tailnet = self.inner.tailnet.lock().unwrap();
+            let changes = (tailnet.status != status, !tailnet.devices.is_empty());
+            *tailnet = TailnetDiscovery { status, ..TailnetDiscovery::default() };
+            changes
         };
         self.inner.tailnet_refresh.notify_one();
+        if status_changed {
+            let _ = app.emit("tailscale:status", ());
+        }
+        if devices_removed {
+            let _ = app.emit("peer:updated", ());
+        }
     }
 
     pub(crate) fn tailscale_status(&self) -> tailscale::Status {
@@ -1352,19 +1360,18 @@ async fn handle_prepare_stream_pair(
         return (StatusCode::FORBIDDEN, "对方尚未开启“允许被串流”").into_response();
     }
     let engine = state.app.state::<crate::host_engine::HostEngineState>();
-    let status = match engine.ensure_running(&state.app).await {
-        Ok(st) => st,
-        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
-    };
-    if !status.managed_by_us {
-        return (
-            StatusCode::BAD_GATEWAY,
-            "检测到系统级 Apollo/Sunshine 服务占用了 47990 端口，无法使用本机托管凭据自动配对。请在串流页点击「接管串流服务」。",
-        )
-            .into_response();
+    if !engine.managed_process_running().await {
+        match engine.ensure_running(&state.app).await {
+            Ok(status) if status.managed_by_us => {}
+            Ok(_) => return (
+                StatusCode::BAD_GATEWAY,
+                "检测到系统级 Apollo/Sunshine 服务占用了 47990 端口，无法使用本机托管凭据自动配对。请在串流页点击「接管串流服务」。",
+            ).into_response(),
+            Err(error) => return (StatusCode::BAD_GATEWAY, error).into_response(),
+        }
     }
     engine
-        .clear_pending_pairings_for_ip(&state.app, &conn.addr.ip().to_string())
+        .clear_pending_pairings_for_ip(&conn.addr.ip().to_string())
         .await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -1513,7 +1520,7 @@ async fn update_tailnet(app: &AppHandle, inner: &PeerInner) {
         Err(status) => (status, tailscale::Network::default()),
     };
     let targets = network.peers.clone();
-    let status_changed = {
+    let (status_changed, devices_removed) = {
         let mut tailnet = inner.tailnet.lock().unwrap();
         if tailnet.status == tailscale::Status::Disabled {
             return;
@@ -1525,9 +1532,12 @@ async fn update_tailnet(app: &AppHandle, inner: &PeerInner) {
         tailnet.devices.retain(|_, peer| {
             peer.device.ip.parse::<Ipv4Addr>().is_ok_and(|ip| targets.contains_key(&ip))
         });
-        changed || tailnet.devices.len() != previous_count
+        (changed, tailnet.devices.len() != previous_count)
     };
     if status_changed {
+        let _ = app.emit("tailscale:status", ());
+    }
+    if devices_removed {
         let _ = app.emit("peer:updated", ());
     }
     let local_node_id = inner.store.lock().unwrap().node_id.clone();
@@ -1875,6 +1885,7 @@ pub fn start(app: AppHandle) {
             .with_state(server_state);
 
         app.state::<PeerState>().refresh_tailscale(
+            &app,
             app.state::<ConfigState>().0.lock().unwrap().tailscale_streaming,
         );
         tauri::async_runtime::spawn(watch_tailnet(app, inner));
@@ -2495,8 +2506,15 @@ async fn probe_stream_endpoint(
     let request_error = |error| StreamPeerError::from_request(&peer.device_name, error);
     let request = client.get(format!("{base}/ping")).bearer_auth(&peer.outbound_token);
     let response = ping_stream_peer(request, timeout, over_tailscale).await.map_err(request_error)?;
-    if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        return Ok(StreamPeerReply::Revoked);
+    match response.status() {
+        StatusCode::UNAUTHORIZED => return Ok(StreamPeerReply::Revoked),
+        StatusCode::FORBIDDEN => {
+            return Err(StreamPeerError::Unreachable(format!(
+                "{} 拒绝通过地址 {ip} 访问控制服务",
+                peer.device_name
+            )));
+        }
+        _ => {}
     }
     let ping = response.error_for_status().map_err(request_error)?
         .json::<serde_json::Value>().await.map_err(request_error)?;
@@ -2579,7 +2597,7 @@ impl AuthorizedStreamPeer {
     }
 
     async fn ensure_engine_ready(&self) -> Result<(), StreamPeerError> {
-        if streaming::is_host_stream_reachable(&self.ip).await {
+        if streaming::is_gamestream_listening(&self.ip).await {
             return Ok(());
         }
         let response = self.client
@@ -2590,7 +2608,11 @@ impl AuthorizedStreamPeer {
             .map_err(|error| StreamPeerError::from_request(&self.peer.device_name, error))?;
         let status = response.status();
         if status.is_success() {
-            return Ok(());
+            return if streaming::is_gamestream_listening(&self.ip).await {
+                Ok(())
+            } else {
+                Err(StreamPeerError::Unreachable(format!("{} 的 GameStream 端口尚未就绪", self.peer.device_name)))
+            };
         }
         let message = response.text().await.unwrap_or_default();
         let message = if message.trim().is_empty() {
@@ -2647,24 +2669,29 @@ async fn authorize_stream_peer(
         probe_stream_endpoint(&pinned_client, &peer, &ip, port, probe).await?
     };
     let StreamPeerReply::Status(status) = reply else {
-        inner.revoked_peers.lock().unwrap().insert(node_id.to_string());
-        let _ = app.emit("peer:updated", ());
+        if inner.revoked_peers.lock().unwrap().insert(node_id.to_string()) {
+            let _ = app.emit("peer:updated", ());
+        }
         return Err(StreamPeerError::Rejected("对方已拒绝互信访问".into()));
     };
-    inner.revoked_peers.lock().unwrap().remove(node_id);
+    let mut peers_changed = inner.revoked_peers.lock().unwrap().remove(node_id);
     {
         let mut discovered = inner.discovered.lock().unwrap();
         if let Some(entry) = discovered.get_mut(node_id) {
+            peers_changed |= entry.host_enabled != status.host_enabled;
             entry.host_enabled = status.host_enabled;
         }
         let mut tailnet = inner.tailnet.lock().unwrap();
         if let Some(entry) = tailnet.devices.get_mut(node_id) {
             if entry.fingerprint.eq_ignore_ascii_case(&peer.cert_fingerprint) {
+                peers_changed |= entry.device.host_enabled != status.host_enabled;
                 entry.device.host_enabled = status.host_enabled;
             }
         }
     }
-    let _ = app.emit("peer:updated", ());
+    if peers_changed {
+        let _ = app.emit("peer:updated", ());
+    }
     if !status.host_enabled {
         return Err(StreamPeerError::Rejected("对方尚未开启“允许被串流”".into()));
     }
@@ -3063,6 +3090,7 @@ pub(crate) async fn connect_peer_stream_for_app(
         report,
     };
     let mut failed_media_ip = None::<String>;
+    let mut retry = streaming::StreamRetryState::default();
     loop {
         let find_host = || async {
             let prepare = async {
@@ -3076,7 +3104,7 @@ pub(crate) async fn connect_peer_stream_for_app(
                 Err(StreamPeerError::Rejected(message)) => Err(message),
             }
         };
-        match launch.run(&peer.into_stream_host(), &mut cancel_rx, find_host).await {
+        match launch.run(&peer.into_stream_host(), &mut cancel_rx, &mut retry, find_host).await {
             Err(StreamLaunchError::VideoPathFailed(ip)) if failed_media_ip.is_none() => {
                 on_stage("route_fallback", "当前连接未收到视频，正在尝试备用连接…");
                 failed_media_ip = Some(ip);
