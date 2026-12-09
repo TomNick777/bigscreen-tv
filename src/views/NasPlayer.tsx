@@ -227,14 +227,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
           }
           if (isReady && !optionsSettled.current && performance.now() - lastOptions >= 1100) {
             lastOptions = performance.now();
-            const version = optionsVersion.current;
-            void api.mediaPlayerOptions().then(data => {
-              if (!active || !data || selectingTrack.current || version !== optionsVersion.current) return;
-              setOptions(data);
-              if (data.audio.items.length > 0 && readySince.current !== null && performance.now() - readySince.current >= 5000) {
-                optionsSettled.current = true;
-              }
-            }).catch(() => {});
+            refreshOptions();
           }
         }
       } catch (failure) {
@@ -257,7 +250,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
       observer.disconnect();
       window.removeEventListener("resize", resize);
     };
-  }, [selection, alreadyOpen]);
+  }, [selection, alreadyOpen, refreshOptions]);
 
   const close = () => {
     if (closing.current) return;
@@ -438,18 +431,19 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
       .catch(() => {});
   };
 
+  const togglePlayPause = () => {
+    if (ended) playNext();
+    else if (ready) {
+      control("pause");
+      showOsd(status?.phase === "paused" ? "继续播放" : "已暂停");
+    }
+  };
+
   const input = (action: PlayerInput) => {
     if (switching) return;
     revealChrome();
     if (action === "close") { back(); return; }
-    if (action === "play_pause") {
-      if (ended) playNext();
-      else if (ready) {
-        control("pause");
-        showOsd(status?.phase === "paused" ? "继续播放" : "已暂停");
-      }
-      return;
-    }
+    if (action === "play_pause") { togglePlayPause(); return; }
     if (action === "audio" || action === "subtitles" || action === "episodes") {
       if (action === "episodes" ? !isSeriesEpisode || (!ready && !ended) : !ready) return;
       if (panel === action) closePanel();
@@ -470,13 +464,7 @@ export function NasPlayer({ selection, source, alreadyOpen, onNotify, onSwitch }
       return;
     }
     switch (action) {
-      case "pause":
-        if (ended) playNext();
-        else if (ready) {
-          control("pause");
-          showOsd(status?.phase === "paused" ? "继续播放" : "已暂停");
-        }
-        break;
+      case "pause": togglePlayPause(); break;
       case "seek_back":
         if (ready && status?.seekable) { control("seek_relative", -15); showOsd("快退 15 秒"); }
         break;

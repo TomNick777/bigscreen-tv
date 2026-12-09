@@ -165,10 +165,6 @@ libvlc_api! {
     fn chapter_descriptions_release(*mut *mut ChapterDescription, c_uint);
 }
 
-fn default_playback_rate() -> f32 {
-    1.0
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlayerPhase {
@@ -179,32 +175,13 @@ pub enum PlayerPhase {
     Error,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub struct PlayerStatus {
     pub phase: PlayerPhase,
     pub seconds: Option<f64>,
     pub duration: Option<f64>,
     pub seekable: bool,
-    #[serde(default = "default_playback_rate")]
     pub playback_rate: f32,
-}
-
-// Note: PlayerPhase needs Deserialize too since PlayerStatus derives Deserialize for default attr.
-impl<'de> serde::Deserialize<'de> for PlayerPhase {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        match s.as_str() {
-            "loading" => Ok(Self::Loading),
-            "playing" => Ok(Self::Playing),
-            "paused" => Ok(Self::Paused),
-            "ended" => Ok(Self::Ended),
-            "error" => Ok(Self::Error),
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &["loading", "playing", "paused", "ended", "error"],
-            )),
-        }
-    }
 }
 
 // The player handles are owned by the session. Access is serialized by the
@@ -376,17 +353,17 @@ impl Player {
         result
     }
 
-    pub fn tracks(&self, kind: TrackKind) -> PlayerTrackList {
+    fn with_media_tracks<T>(&self, f: impl FnOnce(&[*mut MediaTrack]) -> T) -> T {
         let api = self.lib;
         unsafe {
             let mut metadata = std::ptr::null_mut();
             let count = (api.media_tracks_get)(self.media as Handle, &mut metadata);
-            let metadata_rows = if metadata.is_null() {
+            let rows = if metadata.is_null() {
                 &[][..]
             } else {
                 std::slice::from_raw_parts(metadata, count as usize)
             };
-            let result = self.collect_tracks(kind, metadata_rows);
+            let result = f(rows);
             if !metadata.is_null() {
                 (api.media_tracks_release)(metadata, count);
             }
@@ -394,24 +371,18 @@ impl Player {
         }
     }
 
+    pub fn tracks(&self, kind: TrackKind) -> PlayerTrackList {
+        self.with_media_tracks(|rows| unsafe { self.collect_tracks(kind, rows) })
+    }
+
     /// Reads both audio and subtitle tracks while calling `libvlc_media_tracks_get` only once.
     pub fn tracks_both(&self) -> (PlayerTrackList, PlayerTrackList) {
-        let api = self.lib;
-        unsafe {
-            let mut metadata = std::ptr::null_mut();
-            let count = (api.media_tracks_get)(self.media as Handle, &mut metadata);
-            let metadata_rows = if metadata.is_null() {
-                &[][..]
-            } else {
-                std::slice::from_raw_parts(metadata, count as usize)
-            };
-            let audio = self.collect_tracks(TrackKind::Audio, metadata_rows);
-            let subtitles = self.collect_tracks(TrackKind::Subtitles, metadata_rows);
-            if !metadata.is_null() {
-                (api.media_tracks_release)(metadata, count);
-            }
-            (audio, subtitles)
-        }
+        self.with_media_tracks(|rows| unsafe {
+            (
+                self.collect_tracks(TrackKind::Audio, rows),
+                self.collect_tracks(TrackKind::Subtitles, rows),
+            )
+        })
     }
 
     pub fn select_track(&self, kind: TrackKind, id: i32) -> bool {

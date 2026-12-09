@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { KeyRound, Link2, Monitor, Play, Power, RefreshCw, ShieldCheck, Trash2, Wifi } from "lucide-react";
 import { api, isTauriEnv } from "../api/tauri";
+import { useConfirmAction } from "../hooks/useConfirmAction";
 import { useBackHandler } from "../hooks/useSecondaryNav";
 import { streamAppLabel, type useStreaming } from "../hooks/useStreaming";
 import type { AppConfig, HostEngineStatus, HostEnvironmentStatus, PeerView, StreamingHost, TailscaleStatus } from "../types";
@@ -72,8 +73,8 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [syncingPeers, setSyncingPeers] = useState<Record<string, boolean>>({});
   const [loadingPeerApps, setLoadingPeerApps] = useState<Record<string, boolean>>({});
-  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
-  const confirmTimer = useRef<number | null>(null);
+  const notifyConfirm = useCallback(() => onNotify("请再次点击确认移除（5 秒内有效）"), [onNotify]);
+  const { confirmKey: confirmDeleteKey, armConfirm } = useConfirmAction(notifyConfirm);
   const savingApps = useRef(false);
   const refreshedCompatOnOpen = useRef(false);
 
@@ -81,27 +82,6 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
   const launching = Boolean(streaming.status?.pending);
   const showAdd = sectionIndex === 1 && showManualAdd;
   const showPeers = sectionIndex === 0;
-
-  const armConfirm = useCallback((key: string, action: () => Promise<void>) => {
-    if (confirmDeleteKey === key) {
-      if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
-      confirmTimer.current = null;
-      setConfirmDeleteKey(null);
-      void action();
-      return;
-    }
-    if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
-    setConfirmDeleteKey(key);
-    onNotify("请再次点击确认移除（5 秒内有效）");
-    confirmTimer.current = window.setTimeout(() => {
-      setConfirmDeleteKey(prev => (prev === key ? null : prev));
-      confirmTimer.current = null;
-    }, 5000);
-  }, [confirmDeleteKey, onNotify]);
-
-  useEffect(() => () => {
-    if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
-  }, []);
 
   useBackHandler(() => {
     if (showPeers && showIphone) {
@@ -412,6 +392,48 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
       ? "自动码率"
       : `${Math.round(config.streaming_quality.bitrate_kbps / 1000)} Mbps`;
 
+  const focusProps = (i: number, baseClass: string) => ({
+    "data-tv-idx": i,
+    className: `${baseClass} ${focusIndex === i ? "focused" : ""}`.trim(),
+    onMouseEnter: () => onFocus(i),
+    onFocus: () => onFocus(i),
+  });
+
+  const pillStyle = (bg: string, color: string): React.CSSProperties => ({
+    padding: "3px 10px",
+    borderRadius: 999,
+    fontSize: 12,
+    fontWeight: 700,
+    background: bg,
+    color,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 4,
+  });
+
+  const renderAppButtons = (
+    apps: string[],
+    meta: string,
+    disabled: boolean,
+    onLaunch: (appName: string) => void,
+    marginTop?: number,
+  ) => apps.length > 0 && (
+    <div className="ps5-stream-apps" style={marginTop ? { marginTop } : undefined}>
+      {apps.map((appName) => (
+        <button
+          key={appName}
+          type="button"
+          {...focusProps(idxCounter++, "ps5-stream-app")}
+          onClick={() => onLaunch(appName)}
+          disabled={disabled}
+        >
+          <div className="ps5-stream-app-title">{streamAppLabel(appName)}</div>
+          <div className="ps5-stream-app-meta">{meta}</div>
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <FeaturePage
       title="游戏串流"
@@ -433,9 +455,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
           {!showPeers && (
             <button
               type="button"
-              data-tv-idx={addIndex}
-              className={`tv-btn ${focusIndex === addIndex ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(addIndex)}
+              {...focusProps(addIndex, "tv-btn")}
               onClick={() => {
                 const next = !showManualAdd;
                 setShowManualAdd(next);
@@ -447,9 +467,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
           )}
           {!showAdd && (
             <button
-              data-tv-idx={refreshIndex}
-              className={`tv-btn ${focusIndex === refreshIndex ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(refreshIndex)}
+              {...focusProps(refreshIndex, "tv-btn")}
               onClick={showPeers ? () => { void refreshPeers(); void refreshTailscale(true); void streaming.discover(); } : refreshOnline}
             >
               <RefreshCw size={16} /> {showPeers ? "刷新设备" : "检测状态"}
@@ -463,18 +481,13 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
           <div className="stream-local-status">
             <div className="stream-local-summary">
               <span>本机串流</span>
-              <span className={hostReady && !togglingHost && !settingUpEnv ? "ready" : undefined} role="status">
-                {statusText}
-              </span>
+              <span className={hostReady && !togglingHost && !settingUpEnv ? "ready" : undefined} role="status">{statusText}</span>
             </div>
             {hostAction && (
               <button
                 type="button"
-                data-tv-idx={setupIndex}
-                className={`tv-btn${hostAction.primary ? " primary" : ""}${focusIndex === setupIndex ? " focused" : ""}`}
+                {...focusProps(setupIndex, `tv-btn${hostAction.primary ? " primary" : ""}`)}
                 disabled={Boolean(hostAction.busy)}
-                onMouseEnter={() => onFocus(setupIndex)}
-                onFocus={() => onFocus(setupIndex)}
                 onClick={() => void hostAction.run()}
               >
                 {hostAction.label}
@@ -488,30 +501,17 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                 {tailscale.state === "connected" ? `已连接 · ${tailscale.ip}` : tailscaleLabels[tailscale.state]}
               </span>
             </div>
-            <button
-              type="button"
-              data-tv-idx={tailscaleIndex}
-              className={`tv-btn${focusIndex === tailscaleIndex ? " focused" : ""}`}
-              disabled={savingTailscale}
-              onMouseEnter={() => onFocus(tailscaleIndex)}
-              onFocus={() => onFocus(tailscaleIndex)}
-              onClick={() => void toggleTailscale()}
-            >
+            <button type="button" {...focusProps(tailscaleIndex, "tv-btn")} disabled={savingTailscale} onClick={() => void toggleTailscale()}>
               {config.tailscale_streaming ? "关闭跨网串流" : "开启跨网串流"}
             </button>
           </div>
           <div className="stream-local-status">
-            <div className="stream-local-summary">
-              <span>iPhone 串流</span>
-            </div>
+            <div className="stream-local-summary"><span>iPhone 串流</span></div>
             <button
               type="button"
-              data-tv-idx={iphoneIndex}
-              className={`tv-btn${focusIndex === iphoneIndex ? " focused" : ""}`}
+              {...focusProps(iphoneIndex, "tv-btn")}
               aria-expanded={showIphone}
               aria-controls={showIphone ? "iphone-streaming" : undefined}
-              onFocus={() => onFocus(iphoneIndex)}
-              onMouseEnter={() => onFocus(iphoneIndex)}
               onClick={() => setShowIphone(open => !open)}
             >
               {showIphone ? "收起配对" : "配对 iPhone"}
@@ -525,286 +525,158 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
             focusIndex={focusIndex}
             onFocus={onFocus}
           />}
-        <p style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 14 }}>
-          选择电脑即可连接。第一次连接请在主机上允许串流。
-        </p>
-        {peers.length === 0 && compatibleHosts.length === 0 ? (
-          <div className="tv-panel" style={{ textAlign: "center", padding: 48 }}>
-            <Link2 size={48} color="#60a5fa" style={{ marginBottom: 12 }} />
-            <div style={{ fontSize: 18, marginBottom: 6 }}>暂未发现其他 BigScreen TV 设备</div>
-            <div style={{ color: "var(--text-secondary)" }}>
-              在同一局域网或 Tailscale 网络的电脑上启动 BigScreen TV，设备会自动出现在此处。
+          <p style={{ color: "var(--text-secondary)", fontSize: 13, marginBottom: 14 }}>
+            选择电脑即可连接。第一次连接请在主机上允许串流。
+          </p>
+          {peers.length === 0 && compatibleHosts.length === 0 ? (
+            <div className="tv-panel" style={{ textAlign: "center", padding: 48 }}>
+              <Link2 size={48} color="#60a5fa" style={{ marginBottom: 12 }} />
+              <div style={{ fontSize: 18, marginBottom: 6 }}>暂未发现其他 BigScreen TV 设备</div>
+              <div style={{ color: "var(--text-secondary)" }}>
+                在同一局域网或 Tailscale 网络的电脑上启动 BigScreen TV，设备会自动出现在此处。
+              </div>
             </div>
-          </div>
-        ) : (
-          peers.map((peer) => {
-            const primaryIdx = idxCounter++;
-            const appsBtnIdx = peer.trusted ? idxCounter++ : -1;
-            const shareIdx = peer.trusted ? idxCounter++ : -1;
-            const removeIdx = peer.trusted ? idxCounter++ : -1;
-            const syncing = Boolean(syncingPeers[peer.node_id]);
-            const loadingApps = Boolean(loadingPeerApps[peer.node_id]);
-            const remoteApps = (peerApps[peer.node_id] ?? []).filter(
-              (a) => a.toLowerCase() !== "desktop"
-            );
-            return (
-              <div key={peer.node_id} className="tv-panel">
-                <div className="tv-page-heading">
-                  <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                    <Monitor size={28} color={peer.trusted ? "#34d399" : "#60a5fa"} />
-                    <div>
-                      <div className="tv-page-actions">
-                        <span style={{ fontSize: 20, fontWeight: 700 }}>{peer.device_name}</span>
-                        <span
-                          style={{
-                            padding: "3px 10px",
-                            borderRadius: 999,
-                            fontSize: 12,
-                            fontWeight: 700,
-                            background: peer.online ? "rgba(52, 211, 153, 0.2)" : "rgba(148, 163, 184, 0.2)",
-                            color: peer.online ? "#34d399" : "#94a3b8",
-                          }}
-                        >
-                          {peer.online ? "在线" : "离线"}
-                        </span>
-                        {peer.trusted && (
-                          <span
-                            style={{
-                              padding: "3px 10px",
-                              borderRadius: 999,
-                              fontSize: 12,
-                              fontWeight: 700,
-                              background: "rgba(52, 211, 153, 0.18)",
-                              color: "#34d399",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 4,
-                            }}
-                          >
-                            <ShieldCheck size={13} /> 已互信
+          ) : (
+            peers.map((peer) => {
+              const primaryIdx = idxCounter++;
+              const appsBtnIdx = peer.trusted ? idxCounter++ : -1;
+              const shareIdx = peer.trusted ? idxCounter++ : -1;
+              const removeIdx = peer.trusted ? idxCounter++ : -1;
+              const syncing = Boolean(syncingPeers[peer.node_id]);
+              const loadingApps = Boolean(loadingPeerApps[peer.node_id]);
+              const remoteApps = (peerApps[peer.node_id] ?? []).filter((a) => a.toLowerCase() !== "desktop");
+              return (
+                <div key={peer.node_id} className="tv-panel">
+                  <div className="tv-page-heading">
+                    <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                      <Monitor size={28} color={peer.trusted ? "#34d399" : "#60a5fa"} />
+                      <div>
+                        <div className="tv-page-actions">
+                          <span style={{ fontSize: 20, fontWeight: 700 }}>{peer.device_name}</span>
+                          <span style={pillStyle(peer.online ? "rgba(52, 211, 153, 0.2)" : "rgba(148, 163, 184, 0.2)", peer.online ? "#34d399" : "#94a3b8")}>
+                            {peer.online ? "在线" : "离线"}
                           </span>
-                        )}
-                        {peer.online && (
-                          <span
-                            style={{
-                              padding: "3px 10px",
-                              borderRadius: 999,
-                              fontSize: 12,
-                              fontWeight: 700,
-                              background: peer.host_enabled
-                                ? "rgba(167, 139, 250, 0.22)"
-                                : "rgba(148, 163, 184, 0.16)",
-                              color: peer.host_enabled ? "#c4b5fd" : "#94a3b8",
-                            }}
-                          >
-                            {peer.host_enabled ? "允许被串流" : "未开启被串流"}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 2 }}>
-                        {connectionLabels[peer.connection]} · {peer.ip} · BigScreen {peer.version ? `v${peer.version}` : "版本未知"} · {peer.stream_block_reason}
+                          {peer.trusted && (
+                            <span style={pillStyle("rgba(52, 211, 153, 0.18)", "#34d399")}><ShieldCheck size={13} /> 已互信</span>
+                          )}
+                          {peer.online && (
+                            <span style={pillStyle(peer.host_enabled ? "rgba(167, 139, 250, 0.22)" : "rgba(148, 163, 184, 0.16)", peer.host_enabled ? "#c4b5fd" : "#94a3b8")}>
+                              {peer.host_enabled ? "允许被串流" : "未开启被串流"}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 2 }}>
+                          {connectionLabels[peer.connection]} · {peer.ip} · BigScreen {peer.version ? `v${peer.version}` : "版本未知"} · {peer.stream_block_reason}
+                        </div>
                       </div>
                     </div>
+                    <div className="tv-page-actions">
+                      <button
+                        {...focusProps(primaryIdx, "tv-btn primary")}
+                        disabled={launching || (!peer.online && (!peer.trusted || !peer.mac))}
+                        onClick={() => void streaming.start({ kind: "peer", peer })}
+                      >
+                        <Play size={16} /> {!peer.online && peer.trusted && peer.mac ? "唤醒并串流" : peer.stream_authorized ? "串流桌面" : "连接并串流"}
+                      </button>
+                      {peer.trusted && (
+                        <>
+                          <button
+                            {...focusProps(appsBtnIdx, "tv-btn")}
+                            disabled={!peer.stream_authorized || loadingApps || launching}
+                            onClick={() => void handleFetchPeerApps(peer)}
+                          >
+                            <RefreshCw size={16} /> {loadingApps ? "正在读取…" : "查看应用"}
+                          </button>
+                          <button
+                            {...focusProps(shareIdx, "tv-btn")}
+                            disabled={!peer.online || syncing || launching}
+                            onClick={() => {
+                              if (!peer.stream_only) {
+                                void handleSyncPeer(peer);
+                                return;
+                              }
+                              setSyncingPeers(prev => ({ ...prev, [peer.node_id]: true }));
+                              void api.requestPeerTrust(peer)
+                                .then(() => onNotify("已发送共享配置请求，请在对应电脑确认。"))
+                                .catch(error => onNotify(String(error)))
+                                .finally(() => setSyncingPeers(prev => ({ ...prev, [peer.node_id]: false })));
+                            }}
+                          >
+                            {syncing ? "处理中…" : peer.stream_only ? "请求共享配置" : "同步配置"}
+                          </button>
+                          <button
+                            type="button"
+                            {...focusProps(removeIdx, `tv-btn danger ${confirmDeleteKey === `peer:${peer.node_id}` ? "tv-confirm-danger" : ""}`)}
+                            aria-label={`解除与 ${peer.device_name} 的互信`}
+                            title="解除互信"
+                            disabled={launching}
+                            onClick={() => armConfirm(`peer:${peer.node_id}`, () => handleRemoveTrustedPeer(peer))}
+                          >
+                            <Trash2 size={16} />
+                            {confirmDeleteKey === `peer:${peer.node_id}` ? "确认解除？" : null}
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="tv-page-actions">
-                    <button
-                      data-tv-idx={primaryIdx}
-                      className={`tv-btn primary ${focusIndex === primaryIdx ? "focused" : ""}`}
-                      onMouseEnter={() => onFocus(primaryIdx)}
-                      disabled={launching || (!peer.online && (!peer.trusted || !peer.mac))}
-                      onClick={() => void streaming.start({ kind: "peer", peer })}
-                    >
-                      <Play size={16} /> {!peer.online && peer.trusted && peer.mac ? "唤醒并串流" : peer.stream_authorized ? "串流桌面" : "连接并串流"}
-                    </button>
-                    {peer.trusted && (
-                      <>
-                        <button
-                          data-tv-idx={appsBtnIdx}
-                          className={`tv-btn ${focusIndex === appsBtnIdx ? "focused" : ""}`}
-                          onMouseEnter={() => onFocus(appsBtnIdx)}
-                          disabled={!peer.stream_authorized || loadingApps || launching}
-                          onClick={() => void handleFetchPeerApps(peer)}
-                        >
-                          <RefreshCw size={16} /> {loadingApps ? "正在读取…" : "查看应用"}
-                        </button>
-                        <button
-                          data-tv-idx={shareIdx}
-                          className={`tv-btn ${focusIndex === shareIdx ? "focused" : ""}`}
-                          onMouseEnter={() => onFocus(shareIdx)}
-                          disabled={!peer.online || syncing || launching}
-                          onClick={() => {
-                            if (!peer.stream_only) {
-                              void handleSyncPeer(peer);
-                              return;
-                            }
-                            setSyncingPeers(prev => ({ ...prev, [peer.node_id]: true }));
-                            void api.requestPeerTrust(peer)
-                              .then(() => onNotify("已发送共享配置请求，请在对应电脑确认。"))
-                              .catch(error => onNotify(String(error)))
-                              .finally(() => setSyncingPeers(prev => ({ ...prev, [peer.node_id]: false })));
-                          }}
-                        >
-                          {syncing ? "处理中…" : peer.stream_only ? "请求共享配置" : "同步配置"}
-                        </button>
-                        <button
-                          type="button"
-                          data-tv-idx={removeIdx}
-                          className={`tv-btn danger ${confirmDeleteKey === `peer:${peer.node_id}` ? "tv-confirm-danger" : ""} ${focusIndex === removeIdx ? "focused" : ""}`}
-                          aria-label={`解除与 ${peer.device_name} 的互信`}
-                          title="解除互信"
-                          onMouseEnter={() => onFocus(removeIdx)}
-                          disabled={launching}
-                          onClick={() => armConfirm(`peer:${peer.node_id}`, () => handleRemoveTrustedPeer(peer))}
-                        >
-                          <Trash2 size={16} />
-                          {confirmDeleteKey === `peer:${peer.node_id}` ? "确认解除？" : null}
-                        </button>
-                      </>
-                    )}
-                  </div>
+                  {peer.trusted && renderAppButtons(
+                    remoteApps,
+                    `${peer.device_name} · 一键串流`,
+                    launching || (!peer.online && !peer.mac),
+                    (appName) => void streaming.start({ kind: "peer", peer }, appName),
+                    14,
+                  )}
                 </div>
-
-                {peer.trusted && remoteApps.length > 0 && (
-                  <div className="ps5-stream-apps" style={{ marginTop: 14 }}>
-                    {remoteApps.map((appName) => {
-                      const appIdx = idxCounter++;
-                      return (
-                        <button
-                          key={appName}
-                          data-tv-idx={appIdx}
-                          className={`ps5-stream-app ${focusIndex === appIdx ? "focused" : ""}`}
-                          onMouseEnter={() => onFocus(appIdx)}
-                          onClick={() => void streaming.start({ kind: "peer", peer }, appName)}
-                          disabled={launching || (!peer.online && !peer.mac)}
-                        >
-                          <div className="ps5-stream-app-title">{streamAppLabel(appName)}</div>
-                          <div className="ps5-stream-app-meta">{peer.device_name} · 一键串流</div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
-        {compatibleHosts.map(host => {
-          const idx = idxCounter++;
-          return <div key={host.id} className="tv-panel tv-page-heading">
-            <span><Monitor size={16} /> {host.name}</span>
-            <button type="button" data-tv-idx={idx}
-              className={`tv-btn primary ${focusIndex === idx ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(idx)}
-              disabled={launching}
-              onClick={() => void streaming.start({ kind: "compatible", host })}>
-              <Play size={16} /> 连接并串流
-            </button>
-          </div>;
-        })}
+              );
+            })
+          )}
+          {compatibleHosts.map(host => (
+            <div key={host.id} className="tv-panel tv-page-heading">
+              <span><Monitor size={16} /> {host.name}</span>
+              <button
+                type="button"
+                {...focusProps(idxCounter++, "tv-btn primary")}
+                disabled={launching}
+                onClick={() => void streaming.start({ kind: "compatible", host })}
+              >
+                <Play size={16} /> 连接并串流
+              </button>
+            </div>
+          ))}
         </>
-      ) : showAdd ? (() => {
-        const nameIdx = idxCounter + addableHosts.length;
-        const ipIdx = nameIdx + 1;
-        const macIdx = nameIdx + 2;
-        const hostIdx = nameIdx + 3;
-        const saveIdx = nameIdx + 4;
-        return (
+      ) : showAdd ? (
         <form className="tv-panel" onSubmit={handleAddHost}>
           <div className="tv-page-actions">
-            <button
-              type="button"
-              data-tv-idx={refreshIndex}
-              className={`tv-btn ${focusIndex === refreshIndex ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(refreshIndex)}
-              onFocus={() => onFocus(refreshIndex)}
-              disabled={discovering}
-              onClick={discover}
-            >
+            <button type="button" {...focusProps(refreshIndex, "tv-btn")} disabled={discovering} onClick={discover}>
               <RefreshCw size={16} /> {discovering ? "正在搜索局域网…" : "搜索局域网"}
             </button>
-            {addableHosts.map((host, index) => {
-              const btnIdx = idxCounter + index;
-              return (
-                <button
-                  key={host.ip}
-                  type="button"
-                  data-tv-idx={btnIdx}
-                  className={`tv-btn ${focusIndex === btnIdx ? "focused" : ""}`}
-                  onMouseEnter={() => onFocus(btnIdx)}
-                  onFocus={() => onFocus(btnIdx)}
-                  onClick={() => {
-                    setName(host.name);
-                    setIp(host.ip);
-                    setMoonlightHost("");
-                  }}
-                >
-                  {host.name} · {host.ip}
-                </button>
-              );
-            })}
+            {addableHosts.map((host) => (
+              <button
+                key={host.ip}
+                type="button"
+                {...focusProps(idxCounter++, "tv-btn")}
+                onClick={() => { setName(host.name); setIp(host.ip); setMoonlightHost(""); }}
+              >
+                {host.name} · {host.ip}
+              </button>
+            ))}
           </div>
           <div className="tv-form-grid">
-            <label>
-              <span className="tv-field-label">主机名称</span>
-              <input
-                data-tv-idx={nameIdx}
-                className={`tv-input ${focusIndex === nameIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(nameIdx)}
-                onFocus={() => onFocus(nameIdx)}
-                placeholder="书房 4090 主机"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </label>
-            <label>
-              <span className="tv-field-label">局域网 IP</span>
-              <input
-                data-tv-idx={ipIdx}
-                className={`tv-input ${focusIndex === ipIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(ipIdx)}
-                onFocus={() => onFocus(ipIdx)}
-                placeholder="192.168.1.100"
-                value={ip}
-                onChange={(e) => setIp(e.target.value)}
-              />
-            </label>
-            <label>
-              <span className="tv-field-label">MAC 地址（可选，用于唤醒）</span>
-              <input
-                data-tv-idx={macIdx}
-                className={`tv-input ${focusIndex === macIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(macIdx)}
-                onFocus={() => onFocus(macIdx)}
-                placeholder="AA:BB:CC:DD:EE:FF"
-                value={mac}
-                onChange={(e) => setMac(e.target.value)}
-              />
-            </label>
-            <label>
-              <span className="tv-field-label">Moonlight 主机名（可选）</span>
-              <input
-                data-tv-idx={hostIdx}
-                className={`tv-input ${focusIndex === hostIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(hostIdx)}
-                onFocus={() => onFocus(hostIdx)}
-                placeholder="默认同 IP"
-                value={moonlightHost}
-                onChange={(e) => setMoonlightHost(e.target.value)}
-              />
-            </label>
-            <button
-              type="submit"
-              data-tv-idx={saveIdx}
-              className={`tv-btn primary ${focusIndex === saveIdx ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(saveIdx)}
-              onFocus={() => onFocus(saveIdx)}
-            >
-              保存
-            </button>
+            {([
+              ["主机名称", "书房 4090 主机", name, setName],
+              ["局域网 IP", "192.168.1.100", ip, setIp],
+              ["MAC 地址（可选，用于唤醒）", "AA:BB:CC:DD:EE:FF", mac, setMac],
+              ["Moonlight 主机名（可选）", "默认同 IP", moonlightHost, setMoonlightHost],
+            ] as const).map(([label, placeholder, val, setVal]) => (
+              <label key={label}>
+                <span className="tv-field-label">{label}</span>
+                <input {...focusProps(idxCounter++, "tv-input")} placeholder={placeholder} value={val} onChange={(e) => setVal(e.target.value)} />
+              </label>
+            ))}
+            <button type="submit" {...focusProps(idxCounter++, "tv-btn primary")}>保存</button>
           </div>
         </form>
-        );
-      })() : config.streaming_hosts.length === 0 ? (
+      ) : config.streaming_hosts.length === 0 ? (
         <div className="tv-panel" style={{ textAlign: "center", padding: 48 }}>
           <Wifi size={48} color="#60a5fa" style={{ marginBottom: 12 }} />
           <div style={{ fontSize: 18, marginBottom: 6 }}>还没有配置局域网游戏 PC</div>
@@ -830,16 +702,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                   <div>
                     <div className="tv-page-actions">
                       <span style={{ fontSize: 20, fontWeight: 700 }}>{host.name}</span>
-                      <span
-                        style={{
-                          padding: "3px 10px",
-                          borderRadius: 999,
-                          fontSize: 12,
-                          fontWeight: 700,
-                          background: isOnline ? "rgba(52, 211, 153, 0.2)" : "rgba(148, 163, 184, 0.2)",
-                          color: isOnline ? "#34d399" : "#94a3b8",
-                        }}
-                      >
+                      <span style={pillStyle(isOnline ? "rgba(52, 211, 153, 0.2)" : "rgba(148, 163, 184, 0.2)", isOnline ? "#34d399" : "#94a3b8")}>
                         {isOnline === undefined ? "检测中" : isOnline ? "在线" : "离线"}
                       </span>
                     </div>
@@ -850,57 +713,23 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                 </div>
                 <div className="tv-page-actions">
                   {wakeIdx >= 0 && (
-                    <button
-                      type="button"
-                      data-tv-idx={wakeIdx}
-                      className={`tv-btn ${focusIndex === wakeIdx ? "focused" : ""}`}
-                      onMouseEnter={() => onFocus(wakeIdx)}
-                      onFocus={() => onFocus(wakeIdx)}
-                      onClick={() => void handleWakeHost(host.name, host.mac)}
-                    >
+                    <button type="button" {...focusProps(wakeIdx, "tv-btn")} onClick={() => void handleWakeHost(host.name, host.mac)}>
                       <Power size={16} /> 唤醒主机
                     </button>
                   )}
-                  <button
-                    type="button"
-                    data-tv-idx={refreshIdx}
-                    className={`tv-btn ${focusIndex === refreshIdx ? "focused" : ""}`}
-                    onMouseEnter={() => onFocus(refreshIdx)}
-                    onFocus={() => onFocus(refreshIdx)}
-                    disabled={refreshing}
-                    onClick={() => void refreshApps([host])}
-                  >
+                  <button type="button" {...focusProps(refreshIdx, "tv-btn")} disabled={refreshing} onClick={() => void refreshApps([host])}>
                     <RefreshCw size={16} /> 刷新应用
                   </button>
-                  <button
-                    type="button"
-                    data-tv-idx={pairIdx}
-                    className={`tv-btn ${focusIndex === pairIdx ? "focused" : ""}`}
-                    onMouseEnter={() => onFocus(pairIdx)}
-                    onFocus={() => onFocus(pairIdx)}
-                    disabled={launching}
-                    onClick={() => void streaming.start({ kind: "compatible", host }, "Desktop", true)}
-                  >
+                  <button type="button" {...focusProps(pairIdx, "tv-btn")} disabled={launching} onClick={() => void streaming.start({ kind: "compatible", host }, "Desktop", true)}>
                     <KeyRound size={16} /> 配对主机
                   </button>
-                  <button
-                    type="button"
-                    data-tv-idx={desktopIdx}
-                    className={`tv-btn primary ${focusIndex === desktopIdx ? "focused" : ""}`}
-                    onMouseEnter={() => onFocus(desktopIdx)}
-                    onFocus={() => onFocus(desktopIdx)}
-                    onClick={() => void streaming.start({ kind: "compatible", host })}
-                    disabled={launching}
-                  >
+                  <button type="button" {...focusProps(desktopIdx, "tv-btn primary")} disabled={launching} onClick={() => void streaming.start({ kind: "compatible", host })}>
                     <Play size={16} /> 串流桌面
                   </button>
                   <button
                     type="button"
-                    data-tv-idx={deleteIdx}
-                    className={`tv-btn danger ${confirmDeleteKey === `host:${host.id}` ? "tv-confirm-danger" : ""} ${focusIndex === deleteIdx ? "focused" : ""}`}
+                    {...focusProps(deleteIdx, `tv-btn danger ${confirmDeleteKey === `host:${host.id}` ? "tv-confirm-danger" : ""}`)}
                     aria-label={`移除 ${host.name}`}
-                    onMouseEnter={() => onFocus(deleteIdx)}
-                    onFocus={() => onFocus(deleteIdx)}
                     onClick={() => armConfirm(`host:${host.id}`, () => handleDelete(host.id))}
                   >
                     <Trash2 size={16} />
@@ -908,29 +737,7 @@ export const StreamingView: React.FC<StreamingViewProps> = ({
                   </button>
                 </div>
               </div>
-
-              {apps.length > 0 && (
-                <div className="ps5-stream-apps">
-                  {apps.map((appName) => {
-                    const appIdx = idxCounter++;
-                    return (
-                      <button
-                        key={appName}
-                        type="button"
-                        data-tv-idx={appIdx}
-                        className={`ps5-stream-app ${focusIndex === appIdx ? "focused" : ""}`}
-                        onMouseEnter={() => onFocus(appIdx)}
-                        onFocus={() => onFocus(appIdx)}
-                        onClick={() => void streaming.start({ kind: "compatible", host }, appName)}
-                        disabled={launching}
-                      >
-                        <div className="ps5-stream-app-title">{streamAppLabel(appName)}</div>
-                        <div className="ps5-stream-app-meta">{resLabel} · {fpsLabel}</div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              {renderAppButtons(apps, `${resLabel} · ${fpsLabel}`, launching, (appName) => void streaming.start({ kind: "compatible", host }, appName))}
             </div>
           );
         })

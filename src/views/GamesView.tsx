@@ -1,9 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Gamepad2, Pencil, Plus, RefreshCw, Search, Star, Trash2, X } from "lucide-react";
-import { isTauriEnv } from "../api/tauri";
 import type { GameEntry } from "../types";
 import { gameKey, readActivity } from "../utils/activity";
+import { useConfirmAction } from "../hooks/useConfirmAction";
 import { useBackHandler, useSecondaryNav } from "../hooks/useSecondaryNav";
 
 const sources = ["all", "steam", "custom"] as const;
@@ -15,14 +14,6 @@ const sortOptions = [
   { id: "name", label: "名称 A-Z" },
 ] as const;
 type SortMode = (typeof sortOptions)[number]["id"];
-
-function resolveCoverUrl(raw: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^(https?:|data:|asset:|blob:)/i.test(trimmed)) return trimmed;
-  return isTauriEnv() ? convertFileSrc(trimmed) : trimmed;
-}
 
 function steamHeaderFallback(game: GameEntry): string | null {
   if (game.source !== "steam" || !game.id.startsWith("steam_")) return null;
@@ -40,17 +31,17 @@ function formatLastPlayed(timestampMs: number): string | null {
   return new Date(timestampMs).toLocaleDateString("zh-CN");
 }
 
-export interface GamesViewProps {
+interface GamesViewProps {
   focusIndex: number;
   games: GameEntry[];
-  favoriteGameIds?: string[];
+  favoriteGameIds: string[];
   onFocus: (idx: number) => void;
   onScanSteam: () => Promise<void>;
   onLaunchGame: (g: GameEntry) => void;
   onAddCustomGame: (name: string, exePath: string, args?: string, coverUrl?: string) => Promise<void>;
-  onUpdateCustomGame?: (id: string, name: string, exePath: string, args?: string, coverUrl?: string) => Promise<void>;
+  onUpdateCustomGame: (id: string, name: string, exePath: string, args?: string, coverUrl?: string) => Promise<void>;
   onRemoveCustomGame: (id: string) => Promise<void>;
-  onToggleFavoriteGame?: (gameId: string) => Promise<void>;
+  onToggleFavoriteGame: (gameId: string) => Promise<void>;
   onBackdropChange: (url: string | null) => void;
 }
 
@@ -81,28 +72,16 @@ export const GamesView: React.FC<GamesViewProps> = ({
   const [sortMode, setSortMode] = useState<SortMode>("recent");
   const [query, setQuery] = useState("");
   const [activity, setActivity] = useState(readActivity);
-  const [localFavorites, setLocalFavorites] = useState<string[]>(favoriteGameIds ?? []);
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
-  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
-  const confirmTimer = useRef<number | null>(null);
+  const { confirmKey: confirmRemoveId, armConfirm } = useConfirmAction();
   const [coverStage, setCoverStage] = useState<Record<string, number>>({});
 
-  useEffect(() => {
-    if (favoriteGameIds !== undefined) {
-      setLocalFavorites(favoriteGameIds);
-    }
-  }, [favoriteGameIds]);
-
-  const favorites = useMemo(() => new Set(favoriteGameIds ?? localFavorites), [favoriteGameIds, localFavorites]);
+  const favorites = useMemo(() => new Set(favoriteGameIds), [favoriteGameIds]);
 
   useEffect(() => {
     const refresh = () => setActivity(readActivity());
     window.addEventListener("big-activity", refresh);
     return () => window.removeEventListener("big-activity", refresh);
-  }, []);
-
-  useEffect(() => () => {
-    if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
   }, []);
 
   const closeForm = useCallback(() => {
@@ -211,18 +190,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
       const trimmedArgs = args.trim() || undefined;
       const trimmedCover = coverUrl.trim() || undefined;
       if (formMode === "edit" && editingId) {
-        if (onUpdateCustomGame) {
-          await onUpdateCustomGame(editingId, trimmedName, trimmedExe, trimmedArgs, trimmedCover);
-        } else if (isTauriEnv()) {
-          await invoke("update_custom_game", {
-            id: editingId,
-            name: trimmedName,
-            exePath: trimmedExe,
-            args: trimmedArgs ?? null,
-            coverUrl: trimmedCover ?? null,
-          });
-          await onScanSteam();
-        }
+        await onUpdateCustomGame(editingId, trimmedName, trimmedExe, trimmedArgs, trimmedCover);
       } else {
         await onAddCustomGame(trimmedName, trimmedExe, trimmedArgs, trimmedCover);
       }
@@ -234,42 +202,9 @@ export const GamesView: React.FC<GamesViewProps> = ({
     }
   };
 
-  const handleToggleFavorite = async (gameId: string) => {
-    if (onToggleFavoriteGame) {
-      await onToggleFavoriteGame(gameId);
-      return;
-    }
-    if (isTauriEnv()) {
-      try {
-        const updated = await invoke<string[]>("toggle_favorite_game", { gameId });
-        setLocalFavorites(updated);
-      } catch {
-        // Ignore when command isn't registered yet.
-      }
-    } else {
-      setLocalFavorites(prev => (prev.includes(gameId) ? prev.filter(id => id !== gameId) : [...prev, gameId]));
-    }
-  };
-
-  const handleRemoveWithConfirm = (gameId: string) => {
-    if (confirmRemoveId === gameId) {
-      if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
-      confirmTimer.current = null;
-      setConfirmRemoveId(null);
-      void onRemoveCustomGame(gameId);
-      return;
-    }
-    if (confirmTimer.current !== null) window.clearTimeout(confirmTimer.current);
-    setConfirmRemoveId(gameId);
-    confirmTimer.current = window.setTimeout(() => {
-      setConfirmRemoveId(prev => (prev === gameId ? null : prev));
-      confirmTimer.current = null;
-    }, 5000);
-  };
-
   const effectiveCover = useCallback((game: GameEntry): string | null => {
     const stage = coverStage[game.id] ?? 0;
-    if (stage === 0) return resolveCoverUrl(game.cover_url);
+    if (stage === 0) return game.cover_url;
     if (stage === 1) {
       const fb = steamHeaderFallback(game);
       return fb && fb !== game.cover_url ? fb : null;
@@ -329,6 +264,13 @@ export const GamesView: React.FC<GamesViewProps> = ({
     onBackdropChange(activeCoverUrl);
   }, [activeGame?.id, activeCoverUrl, onBackdropChange]);
 
+  const focusProps = (i: number, baseClass = "") => ({
+    "data-tv-idx": i,
+    className: `${baseClass}${focusIndex === i ? " focused" : ""}`.trim() || undefined,
+    onMouseEnter: () => onFocus(i),
+    onFocus: () => onFocus(i),
+  });
+
   return (
     <div className="ps5-games-stage">
       <div className="feature-toolbar">
@@ -338,10 +280,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
               key={source}
               type="button"
               aria-current={filterSource === source ? "true" : undefined}
-              data-tv-idx={index}
-              className={focusIndex === index ? "focused" : undefined}
-              onMouseEnter={() => onFocus(index)}
-              onFocus={() => onFocus(index)}
+              {...focusProps(index)}
               onClick={() => { setFilterSource(source); onFocus(index); }}
             >
               {source === "all" ? `全部 (${games.length})` : sourceLabels[source]}
@@ -353,46 +292,24 @@ export const GamesView: React.FC<GamesViewProps> = ({
             <Search size={16} aria-hidden="true" />
             <input data-tv-search="" className="tv-input" aria-label="搜索游戏" placeholder="搜索游戏" value={query} onChange={e => setQuery(e.target.value)} />
           </label>
-          <button
-            type="button"
-            data-tv-idx={scanIndex}
-            className={`tv-btn ${focusIndex === scanIndex ? "focused" : ""}`}
-            onMouseEnter={() => onFocus(scanIndex)}
-            onFocus={() => onFocus(scanIndex)}
-            onClick={handleScan}
-            disabled={scanning}
-          >
-            <RefreshCw size={16} />
-            {scanning ? "扫描中..." : "重新扫描"}
+          <button type="button" {...focusProps(scanIndex, "tv-btn")} onClick={handleScan} disabled={scanning}>
+            <RefreshCw size={16} /> {scanning ? "扫描中..." : "重新扫描"}
           </button>
-          <button
-            type="button"
-            data-tv-idx={addIndex}
-            className={`tv-btn ${focusIndex === addIndex ? "focused" : ""}`}
-            onMouseEnter={() => onFocus(addIndex)}
-            onFocus={() => onFocus(addIndex)}
-            aria-expanded={showForm}
-            onClick={openAddForm}
-          >
-            <Plus size={16} />
-            添加游戏
+          <button type="button" {...focusProps(addIndex, "tv-btn")} aria-expanded={showForm} onClick={openAddForm}>
+            <Plus size={16} /> 添加游戏
           </button>
         </div>
       </div>
 
       <div className="tv-filter-bar" role="group" aria-label="游戏排序">
         {sortOptions.map((opt, i) => {
-          const idx = sortIndices[i];
           const active = sortMode === opt.id;
           return (
             <button
               key={opt.id}
               type="button"
-              data-tv-idx={idx}
               aria-pressed={active}
-              className={`tv-pill-chip ${active ? "active" : ""} ${focusIndex === idx ? "focused" : ""}`}
-              onMouseEnter={() => onFocus(idx)}
-              onFocus={() => onFocus(idx)}
+              {...focusProps(sortIndices[i], `tv-pill-chip ${active ? "active" : ""}`)}
               onClick={() => setSortMode(opt.id)}
             >
               {opt.label}
@@ -407,73 +324,22 @@ export const GamesView: React.FC<GamesViewProps> = ({
             {formMode === "edit" ? "编辑自定义游戏" : "添加自定义游戏"}
           </div>
           <div className="tv-form-grid">
-            <label>
-              <span className="tv-field-label">游戏名称</span>
-              <input
-                data-tv-idx={formNameIdx}
-                className={`tv-input ${focusIndex === formNameIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(formNameIdx)}
-                onFocus={() => onFocus(formNameIdx)}
-                placeholder="例如：黑神话：悟空"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </label>
-            <label>
-              <span className="tv-field-label">可执行文件路径 (.exe)</span>
-              <input
-                data-tv-idx={formExeIdx}
-                className={`tv-input ${focusIndex === formExeIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(formExeIdx)}
-                onFocus={() => onFocus(formExeIdx)}
-                placeholder="D:\Games\MyGame\game.exe"
-                value={exePath}
-                onChange={(e) => setExePath(e.target.value)}
-              />
-            </label>
-            <label>
-              <span className="tv-field-label">启动参数（可选）</span>
-              <input
-                data-tv-idx={formArgsIdx}
-                className={`tv-input ${focusIndex === formArgsIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(formArgsIdx)}
-                onFocus={() => onFocus(formArgsIdx)}
-                placeholder="-fullscreen"
-                value={args}
-                onChange={(e) => setArgs(e.target.value)}
-              />
-            </label>
-            <label>
-              <span className="tv-field-label">封面图片路径或 URL（可选）</span>
-              <input
-                data-tv-idx={formCoverIdx}
-                className={`tv-input ${focusIndex === formCoverIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(formCoverIdx)}
-                onFocus={() => onFocus(formCoverIdx)}
-                placeholder="D:\Covers\game.jpg 或 https://..."
-                value={coverUrl}
-                onChange={(e) => setCoverUrl(e.target.value)}
-              />
-            </label>
+            {([
+              [formNameIdx, "游戏名称", "例如：黑神话：悟空", name, setName],
+              [formExeIdx, "可执行文件路径 (.exe)", "D:\\Games\\MyGame\\game.exe", exePath, setExePath],
+              [formArgsIdx, "启动参数（可选）", "-fullscreen", args, setArgs],
+              [formCoverIdx, "封面图片路径或 URL（可选）", "D:\\Covers\\game.jpg 或 https://...", coverUrl, setCoverUrl],
+            ] as const).map(([fieldIdx, label, placeholder, val, setVal]) => (
+              <label key={fieldIdx}>
+                <span className="tv-field-label">{label}</span>
+                <input {...focusProps(fieldIdx, "tv-input")} placeholder={placeholder} value={val} onChange={(e) => setVal(e.target.value)} />
+              </label>
+            ))}
             <div className="tv-page-actions">
-              <button
-                type="submit"
-                data-tv-idx={formSubmitIdx}
-                disabled={submitting}
-                className={`tv-btn primary ${focusIndex === formSubmitIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(formSubmitIdx)}
-                onFocus={() => onFocus(formSubmitIdx)}
-              >
+              <button type="submit" disabled={submitting} {...focusProps(formSubmitIdx, "tv-btn primary")}>
                 {submitting ? "保存中…" : "保存"}
               </button>
-              <button
-                type="button"
-                data-tv-idx={formCancelIdx}
-                className={`tv-btn ${focusIndex === formCancelIdx ? "focused" : ""}`}
-                onMouseEnter={() => onFocus(formCancelIdx)}
-                onFocus={() => onFocus(formCancelIdx)}
-                onClick={closeForm}
-              >
+              <button type="button" {...focusProps(formCancelIdx, "tv-btn")} onClick={closeForm}>
                 <X size={16} /> 取消
               </button>
             </div>
@@ -499,51 +365,27 @@ export const GamesView: React.FC<GamesViewProps> = ({
               </span>
               <h1 className="ps5-home-hero-title">{activeGame.name}</h1>
               <div className="ps5-hero-actions">
-                <button
-                  type="button"
-                  data-tv-idx={heroLaunchIdx}
-                  className={`tv-btn primary ${focusIndex === heroLaunchIdx ? "focused" : ""}`}
-                  onMouseEnter={() => onFocus(heroLaunchIdx)}
-                  onFocus={() => onFocus(heroLaunchIdx)}
-                  onClick={() => onLaunchGame(activeGame)}
-                >
+                <button type="button" {...focusProps(heroLaunchIdx, "tv-btn primary")} onClick={() => onLaunchGame(activeGame)}>
                   立即启动
                 </button>
-                <button
-                  type="button"
-                  data-tv-idx={heroFavIdx}
-                  className={`tv-btn ${focusIndex === heroFavIdx ? "focused" : ""}`}
-                  onMouseEnter={() => onFocus(heroFavIdx)}
-                  onFocus={() => onFocus(heroFavIdx)}
-                  onClick={() => void handleToggleFavorite(activeGame.id)}
-                >
+                <button type="button" {...focusProps(heroFavIdx, "tv-btn")} onClick={() => void onToggleFavoriteGame(activeGame.id)}>
                   <Star size={16} fill={favorites.has(activeGame.id) ? "currentColor" : "none"} />
                   {favorites.has(activeGame.id) ? "取消收藏" : "收藏"}
                 </button>
-                {activeGame.source === "custom" && heroEditIdx >= 0 && (
-                  <button
-                    type="button"
-                    data-tv-idx={heroEditIdx}
-                    className={`tv-btn ${focusIndex === heroEditIdx ? "focused" : ""}`}
-                    onMouseEnter={() => onFocus(heroEditIdx)}
-                    onFocus={() => onFocus(heroEditIdx)}
-                    onClick={() => openEditForm(activeGame)}
-                  >
-                    <Pencil size={16} /> 编辑
-                  </button>
-                )}
-                {activeGame.source === "custom" && heroRemoveIdx >= 0 && (
-                  <button
-                    type="button"
-                    data-tv-idx={heroRemoveIdx}
-                    className={`tv-btn danger ${confirmRemoveId === activeGame.id ? "tv-confirm-danger" : ""} ${focusIndex === heroRemoveIdx ? "focused" : ""}`}
-                    onMouseEnter={() => onFocus(heroRemoveIdx)}
-                    onFocus={() => onFocus(heroRemoveIdx)}
-                    onClick={() => handleRemoveWithConfirm(activeGame.id)}
-                  >
-                    <Trash2 size={16} />
-                    {confirmRemoveId === activeGame.id ? "再次确认移除" : "移除自定义游戏"}
-                  </button>
+                {activeGame.source === "custom" && (
+                  <>
+                    <button type="button" {...focusProps(heroEditIdx, "tv-btn")} onClick={() => openEditForm(activeGame)}>
+                      <Pencil size={16} /> 编辑
+                    </button>
+                    <button
+                      type="button"
+                      {...focusProps(heroRemoveIdx, `tv-btn danger ${confirmRemoveId === activeGame.id ? "tv-confirm-danger" : ""}`)}
+                      onClick={() => armConfirm(activeGame.id, () => onRemoveCustomGame(activeGame.id))}
+                    >
+                      <Trash2 size={16} />
+                      {confirmRemoveId === activeGame.id ? "再次确认移除" : "移除自定义游戏"}
+                    </button>
+                  </>
                 )}
               </div>
             </div>

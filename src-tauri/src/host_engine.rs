@@ -201,6 +201,20 @@ fn find_apollo_exe(app: &AppHandle) -> Option<String> {
         .and_then(|t| t.path)
 }
 
+fn build_apollo_command(apollo_exe: &str, conf_path: &Path) -> Command {
+    let mut cmd = Command::new(apollo_exe);
+    cmd.arg(conf_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(parent) = Path::new(apollo_exe).parent() {
+        cmd.current_dir(parent);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 impl HostEngineState {
     pub(crate) async fn managed_process_running(&self) -> bool {
         let mut child = self.child.lock().await;
@@ -256,35 +270,14 @@ impl HostEngineState {
         let (conf_path, state_path) =
             write_isolated_config(&dir, &device_name, &custom_games, &steam_games, tailscale_streaming)?;
 
-        let mut guard = self.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                drop(guard);
-                return Ok(self.status(app).await);
-            }
-            *guard = None;
-        }
-
-        // If an external Apollo/Sunshine instance is already listening on 47990, don't double-spawn
-        if is_web_ui_listening().await {
-            drop(guard);
+        if self.managed_process_running().await || is_web_ui_listening().await {
             return Ok(self.status(app).await);
         }
 
         // Initialize credentials on first launch if state file does not exist
         if !state_path.exists() {
-            let mut init_cmd = Command::new(&apollo_exe);
-            init_cmd
-                .arg(&conf_path)
-                .args(["--creds", &creds.username, &creds.password])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if let Some(parent) = Path::new(&apollo_exe).parent() {
-                init_cmd.current_dir(parent);
-            }
-            #[cfg(windows)]
-            init_cmd.creation_flags(CREATE_NO_WINDOW);
-            init_cmd.kill_on_drop(true);
+            let mut init_cmd = build_apollo_command(&apollo_exe, &conf_path);
+            init_cmd.args(["--creds", &creds.username, &creds.password]);
             let status = tokio::time::timeout(Duration::from_secs(30), init_cmd.status())
                 .await.map_err(|_| "初始化主机凭据超时".to_string())?
                 .map_err(|e| format!("无法初始化主机凭据：{e}"))?;
@@ -293,41 +286,13 @@ impl HostEngineState {
             }
         }
 
-        let mut cmd = Command::new(&apollo_exe);
-        cmd.arg(&conf_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if let Some(parent) = Path::new(&apollo_exe).parent() {
-            cmd.current_dir(parent);
-        }
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let child = cmd
+        let child = build_apollo_command(&apollo_exe, &conf_path)
             .spawn()
             .map_err(|e| format!("无法启动 Apollo 主机引擎：{e}"))?;
-        *guard = Some(child);
-        drop(guard);
+        *self.child.lock().await = Some(child);
 
         for _ in 0..20 {
-            if is_web_ui_listening().await {
-                break;
-            }
-            let exited = {
-                let mut guard = self.child.lock().await;
-                if let Some(child) = guard.as_mut() {
-                    if !matches!(child.try_wait(), Ok(None)) {
-                        *guard = None;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                }
-            };
-            if exited {
+            if is_web_ui_listening().await || !self.managed_process_running().await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -336,14 +301,7 @@ impl HostEngineState {
         // before reporting the host engine ready for pairing/streaming.
         if is_web_ui_listening().await {
             for _ in 0..15 {
-                let gs_ready = tokio::time::timeout(
-                    Duration::from_millis(300),
-                    tokio::net::TcpStream::connect(("127.0.0.1", 47989)),
-                )
-                .await
-                .map(|res| res.is_ok())
-                .unwrap_or(false);
-                if gs_ready {
+                if crate::streaming::is_gamestream_listening("127.0.0.1").await {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -384,18 +342,7 @@ impl HostEngineState {
             let cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
             (cfg.host_enabled, cfg.custom_games.clone(), cfg.tailscale_streaming)
         };
-        let managed = {
-            let mut guard = self.child.lock().await;
-            match guard.as_mut().map(|c| c.try_wait()) {
-                Some(Ok(None)) => true,
-                Some(_) => {
-                    *guard = None;
-                    false
-                }
-                None => false,
-            }
-        };
-        if !host_enabled && !managed {
+        if !host_enabled && !self.managed_process_running().await {
             return Ok(());
         }
         let device_name = app.state::<crate::peer::PeerState>().local_info(host_enabled).device_name;
@@ -510,6 +457,20 @@ impl HostEngineState {
         Ok(())
     }
 
+    async fn open_web_ui_session(
+        timeout: Duration,
+    ) -> Result<(reqwest::Client, ManagedCreds, Option<String>), String> {
+        let creds = load_or_create_creds(&engine_dir())?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("无法创建本地主机引擎客户端：{e}"))?;
+        let session_cookie = Self::build_web_ui_auth_cookie(&client, &creds).await;
+        Ok((client, creds, session_cookie))
+    }
+
     /// Clears any stale pending pairing sessions for `caller_ip` on newer Sunshine
     /// hosts (`GET /api/pin` + `DELETE /api/pin`) so a new `moonlight pair` never
     /// hits HTTP 409 ("A pairing session with this uniqueid already exists").
@@ -518,19 +479,9 @@ impl HostEngineState {
         if !self.managed_process_running().await {
             return;
         }
-        let dir = engine_dir();
-        let Ok(creds) = load_or_create_creds(&dir) else {
+        let Ok((client, creds, session_cookie)) = Self::open_web_ui_session(Duration::from_secs(4)).await else {
             return;
         };
-        let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .danger_accept_invalid_certs(true)
-            .timeout(Duration::from_secs(4))
-            .build()
-        else {
-            return;
-        };
-        let session_cookie = Self::build_web_ui_auth_cookie(&client, &creds).await;
         let url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/pin");
         let Ok(resp) = Self::apply_web_ui_auth(client.get(&url), &creds, session_cookie.as_deref())
             .send()
@@ -590,14 +541,7 @@ impl HostEngineState {
                     .into(),
             );
         }
-        let dir = engine_dir();
-        let creds = load_or_create_creds(&dir)?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .danger_accept_invalid_certs(true)
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("无法创建本地主机引擎客户端：{e}"))?;
+        let (client, creds, session_cookie) = Self::open_web_ui_session(Duration::from_secs(15)).await?;
 
         let safe_name = if client_name.trim().is_empty() {
             "BigScreen".to_string()
@@ -605,7 +549,6 @@ impl HostEngineState {
             client_name.trim().chars().take(64).collect()
         };
 
-        let session_cookie = Self::build_web_ui_auth_cookie(&client, &creds).await;
         let url = format!("https://127.0.0.1:{WEB_UI_PORT}/api/pin");
 
         // Check if this host implements Sunshine's `GET /api/pin` (which requires `pairing_id`).
@@ -739,7 +682,8 @@ pub async fn get_host_engine_status(
     Ok(engine.status(&app).await)
 }
 
-pub(crate) async fn submit_manual_streaming_pin_for_app(app: &AppHandle, pin: &str) -> Result<(), String> {
+#[tauri::command]
+pub async fn submit_manual_streaming_pin(app: AppHandle, pin: String) -> Result<(), String> {
     let host_enabled = app.state::<ConfigState>().0.lock()
         .map_err(|error| error.to_string())?.host_enabled;
     if !host_enabled {
@@ -749,12 +693,7 @@ pub(crate) async fn submit_manual_streaming_pin_for_app(app: &AppHandle, pin: &s
     if !engine.managed_process_running().await {
         return Err("请先启动 BigScreen 托管的主机引擎，再在 iPhone 上发起配对。".into());
     }
-    engine.submit_local_pin(app, pin, "iPhone", None).await
-}
-
-#[tauri::command]
-pub async fn submit_manual_streaming_pin(app: AppHandle, pin: String) -> Result<(), String> {
-    submit_manual_streaming_pin_for_app(&app, &pin).await
+    engine.submit_local_pin(&app, &pin, "iPhone", None).await
 }
 
 #[tauri::command]
@@ -1023,26 +962,18 @@ fn build_one_click_setup_script(
     }
 
     // Add idempotent Windows Defender Firewall rules for LAN discovery, mTLS control, and streaming.
-    let exe_str = esc(bigscreen_exe);
-    lines.push(format!(
-        "netsh advfirewall firewall delete rule name='BigScreen TV Peer Control' 2>$null | Out-Null; \
-         netsh advfirewall firewall add rule name='BigScreen TV Peer Control' dir=in action=allow program='{exe_str}' enable=yes profile=private,domain | Out-Null"
-    ));
-    lines.push(
-        "netsh advfirewall firewall delete rule name='BigScreen TV mDNS' 2>$null | Out-Null; \
-         netsh advfirewall firewall add rule name='BigScreen TV mDNS' dir=in action=allow protocol=UDP localport=5353 enable=yes profile=private,domain | Out-Null"
-            .to_string(),
-    );
-    lines.push(
-        "netsh advfirewall firewall delete rule name='BigScreen TV Streaming TCP' 2>$null | Out-Null; \
-         netsh advfirewall firewall add rule name='BigScreen TV Streaming TCP' dir=in action=allow protocol=TCP localport=47984-47990,48010 enable=yes profile=private,domain | Out-Null"
-            .to_string(),
-    );
-    lines.push(
-        "netsh advfirewall firewall delete rule name='BigScreen TV Streaming UDP' 2>$null | Out-Null; \
-         netsh advfirewall firewall add rule name='BigScreen TV Streaming UDP' dir=in action=allow protocol=UDP localport=47998-48010 enable=yes profile=private,domain | Out-Null"
-            .to_string(),
-    );
+    let exe_rule = format!("program='{}'", esc(bigscreen_exe));
+    for (name, spec) in [
+        ("BigScreen TV Peer Control", exe_rule.as_str()),
+        ("BigScreen TV mDNS", "protocol=UDP localport=5353"),
+        ("BigScreen TV Streaming TCP", "protocol=TCP localport=47984-47990,48010"),
+        ("BigScreen TV Streaming UDP", "protocol=UDP localport=47998-48010"),
+    ] {
+        lines.push(format!(
+            "netsh advfirewall firewall delete rule name='{name}' 2>$null | Out-Null; \
+             netsh advfirewall firewall add rule name='{name}' dir=in action=allow {spec} enable=yes profile=private,domain | Out-Null"
+        ));
+    }
     lines.push("exit $failed".to_string());
     lines.join("\r\n")
 }
@@ -1079,7 +1010,7 @@ pub(crate) async fn prepare_host_for_stream_request(app: &AppHandle) -> Result<(
 
 fn enable_stream_host(app: &AppHandle, configure_tray: bool) -> Result<(), String> {
     let cfg_state = app.state::<ConfigState>();
-    let (revision, updated_at) = {
+    {
         let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
         let mut updated = cfg.clone();
         updated.host_enabled = true;
@@ -1095,9 +1026,8 @@ fn enable_stream_host(app: &AppHandle, configure_tray: bool) -> Result<(), Strin
         }
         crate::config::save_config_to_disk(&updated)?;
         *cfg = updated;
-        (cfg.shared_config_rev, cfg.shared_config_updated_at)
-    };
-    app.state::<crate::peer::PeerState>().refresh_mdns_registration(true, revision, updated_at);
+    }
+    app.state::<crate::peer::PeerState>().refresh_mdns_registration(true);
     let _ = app.emit("settings:changed", ());
     let _ = app.emit("peer:updated", ());
     Ok(())

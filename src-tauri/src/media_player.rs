@@ -1002,15 +1002,37 @@ pub fn media_player_control(
     Ok(None)
 }
 
+fn finalize_session(session: &mut PlaybackSession, history: &WatchHistory) -> Result<(), String> {
+    session.poll();
+    let result = session.remember(history, true);
+    session.dispatch_server_report(true, true, true);
+    result
+}
+
+fn reset_player_ui(app: &AppHandle, close_overlay: bool) {
+    if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
+        if *mode == InputMode::MediaPlayer {
+            *mode = InputMode::UiNav;
+        }
+    }
+    if let Ok(mut active) = app.state::<ProcessTracker>().active.lock() {
+        if active.as_ref().is_some_and(|info| info.kind == "media-player") {
+            *active = None;
+        }
+    }
+    if close_overlay {
+        let _ = crate::windows_sys::toggle_overlay(app.clone(), Some(false));
+    }
+    let _ = app.emit_to("main", "media:closed", ());
+}
+
 #[tauri::command]
 pub async fn media_player_close(app: AppHandle) -> Result<(), String> {
     let state = app.state::<MediaPlayerState>();
     let _serial = state.serial.lock().await;
     let session = state.session.lock().map_err(|e| e.to_string())?.take();
     let result = if let Some(mut session) = session {
-        session.poll();
-        let result = session.remember(&state.history, true);
-        session.dispatch_server_report(true, true, true);
+        let result = finalize_session(&mut session, &state.history);
         tauri::async_runtime::spawn_blocking(move || drop(session))
             .await
             .map_err(|e| e.to_string())?;
@@ -1018,62 +1040,30 @@ pub async fn media_player_close(app: AppHandle) -> Result<(), String> {
     } else {
         Ok(())
     };
-    if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
-        if *mode == InputMode::MediaPlayer {
-            *mode = InputMode::UiNav;
-        }
-    }
-    if let Ok(mut active) = app.state::<ProcessTracker>().active.lock() {
-        if active
-            .as_ref()
-            .is_some_and(|info| info.kind == "media-player")
-        {
-            *active = None;
-        }
-    }
-    let _ = crate::windows_sys::toggle_overlay(app.clone(), Some(false));
-    let _ = app.emit_to("main", "media:closed", ());
+    reset_player_ui(&app, true);
     result
 }
 
 /// Synchronously closes an active player session when hiding BigScreen to the system tray.
 pub fn close_for_tray(app: &AppHandle) {
     let state = app.state::<MediaPlayerState>();
-    let taken = state.session.lock().ok().and_then(|mut s| s.take());
-    let Some(mut session) = taken else {
+    let Some(mut session) = state.session.lock().ok().and_then(|mut s| s.take()) else {
         return;
     };
-    session.poll();
-    if let Err(error) = session.remember(&state.history, true) {
+    if let Err(error) = finalize_session(&mut session, &state.history) {
         eprintln!("{error}");
     }
-    session.dispatch_server_report(true, true, true);
     tauri::async_runtime::spawn_blocking(move || drop(session));
-    if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
-        if *mode == InputMode::MediaPlayer {
-            *mode = InputMode::UiNav;
-        }
-    }
-    if let Ok(mut active) = app.state::<ProcessTracker>().active.lock() {
-        if active
-            .as_ref()
-            .is_some_and(|info| info.kind == "media-player")
-        {
-            *active = None;
-        }
-    }
-    let _ = app.emit_to("main", "media:closed", ());
+    reset_player_ui(app, false);
 }
 
 pub fn remember_before_exit(app: &AppHandle) {
     let state = app.state::<MediaPlayerState>();
     if let Ok(mut session) = state.session.lock() {
         if let Some(session) = session.as_mut() {
-            session.poll();
-            if let Err(error) = session.remember(&state.history, true) {
+            if let Err(error) = finalize_session(session, &state.history) {
                 eprintln!("{error}");
             }
-            session.dispatch_server_report(true, true, true);
         }
     };
 }

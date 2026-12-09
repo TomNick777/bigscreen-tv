@@ -92,43 +92,45 @@ fn decoded_webdav_path(url: &Url) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
-fn parse_webdav_xml(xml: &str, directory: &Url) -> Result<Vec<ShareEntry>, String> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+fn ensure_trailing_slash(directory: &Url) -> Result<Url, String> {
     let mut base = directory.clone();
     if !base.path().ends_with('/') {
         base.path_segments_mut()
             .map_err(|_| "无效的 WebDAV 目录")?
             .push("");
     }
-    let base_decoded = decoded_webdav_path(&base);
+    Ok(base)
+}
+
+fn webdav_response_items<'a>(
+    doc: &'a roxmltree::Document<'a>,
+    base: &'a Url,
+) -> impl Iterator<Item = (roxmltree::Node<'a, 'a>, Url, String)> + 'a {
+    let base_decoded = decoded_webdav_path(base);
+    doc.descendants()
+        .filter(|n| n.has_tag_name("response"))
+        .filter_map(move |response| {
+            let href = response
+                .children()
+                .find(|n| n.has_tag_name("href"))
+                .and_then(|n| n.text())?;
+            let url = base.join(href.trim()).ok()?;
+            if url.origin() != base.origin() || decoded_webdav_path(&url) == base_decoded {
+                return None;
+            }
+            let segment = url.path().trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            let name = urlencoding::decode(segment)
+                .unwrap_or_else(|_| segment.into())
+                .into_owned();
+            (!name.is_empty()).then_some((response, url, name))
+        })
+}
+
+fn parse_webdav_xml(xml: &str, directory: &Url) -> Result<Vec<ShareEntry>, String> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+    let base = ensure_trailing_slash(directory)?;
     let mut entries = Vec::new();
-    for response in doc.descendants().filter(|n| n.has_tag_name("response")) {
-        let Some(href) = response
-            .children()
-            .find(|n| n.has_tag_name("href"))
-            .and_then(|n| n.text())
-        else {
-            continue;
-        };
-        let Ok(url) = base.join(href.trim()) else {
-            continue;
-        };
-        let decoded = decoded_webdav_path(&url);
-        if url.origin() != base.origin() || decoded == base_decoded {
-            continue;
-        }
-        let segment = url
-            .path()
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("");
-        let name = urlencoding::decode(segment)
-            .unwrap_or_else(|_| segment.into())
-            .into_owned();
-        if name.is_empty() {
-            continue;
-        }
+    for (response, url, name) in webdav_response_items(&doc, &base) {
         let is_dir = url.path().ends_with('/')
             || response.descendants().any(|n| n.has_tag_name("collection"));
         let size_bytes = (!is_dir)
@@ -158,37 +160,16 @@ fn parse_webdav_subtitles(xml: &str, directory: &Url, video_stem: &str) -> Vec<(
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return Vec::new();
     };
-    let mut base = directory.clone();
-    if !base.path().ends_with('/') {
-        if let Ok(mut segs) = base.path_segments_mut() {
-            segs.push("");
-        }
-    }
+    let Ok(base) = ensure_trailing_slash(directory) else {
+        return Vec::new();
+    };
     let stem_lower = video_stem.to_lowercase();
     let mut found = Vec::new();
-    for response in doc.descendants().filter(|n| n.has_tag_name("response")) {
-        let Some(href) = response
-            .children()
-            .find(|n| n.has_tag_name("href"))
-            .and_then(|n| n.text())
-        else {
-            continue;
-        };
-        let Ok(url) = base.join(href.trim()) else {
-            continue;
-        };
-        if url.origin() != base.origin() || url.path().ends_with('/') {
+    for (_, url, name) in webdav_response_items(&doc, &base) {
+        if url.path().ends_with('/') || !is_subtitle_file(&name) {
             continue;
         }
-        let segment = url.path().rsplit('/').next().unwrap_or("");
-        let name = urlencoding::decode(segment)
-            .unwrap_or_else(|_| segment.into())
-            .into_owned();
-        if !is_subtitle_file(&name) {
-            continue;
-        }
-        let lower = name.to_lowercase();
-        if !stem_lower.is_empty() && lower.starts_with(&stem_lower) {
+        if !stem_lower.is_empty() && name.to_lowercase().starts_with(&stem_lower) {
             let ext = name.rsplit('.').next().unwrap_or("srt").to_lowercase();
             found.push((ext, url));
         }
@@ -245,6 +226,32 @@ fn webdav_browse_client(url: &Url) -> Result<reqwest::Client, String> {
     Ok(client)
 }
 
+async fn webdav_propfind(
+    target_url: Url,
+    username: Option<&str>,
+    password: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<(Url, String), String> {
+    let client = webdav_browse_client(&target_url)?;
+    let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+    let mut req = client.request(method, target_url).header("Depth", "1");
+    if let Some(user) = username.filter(|u| !u.is_empty()) {
+        req = req.basic_auth(user, password);
+    }
+    let resp = match timeout {
+        Some(limit) => tokio::time::timeout(limit, req.send())
+            .await
+            .map_err(|_| "WebDAV 请求超时".to_string())?
+            .map_err(|e| e.to_string())?,
+        None => req.send().await.map_err(|e| e.to_string())?,
+    }
+    .error_for_status()
+    .map_err(|e| e.to_string())?;
+    let dir = resp.url().clone();
+    let xml = resp.text().await.map_err(|e| e.to_string())?;
+    Ok((dir, xml))
+}
+
 async fn discover_webdav_subtitles(
     video_url: &Url,
     username: Option<&str>,
@@ -264,24 +271,7 @@ async fn discover_webdav_subtitles(
     if stem.is_empty() {
         return Vec::new();
     }
-    let Ok(client) = webdav_browse_client(&parent) else {
-        return Vec::new();
-    };
-    let Ok(method) = reqwest::Method::from_bytes(b"PROPFIND") else {
-        return Vec::new();
-    };
-    let mut req = client.request(method, parent.clone()).header("Depth", "1");
-    if let Some(user) = username.filter(|u| !u.is_empty()) {
-        req = req.basic_auth(user, password);
-    }
-    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(3), req.send()).await else {
-        return Vec::new();
-    };
-    let Ok(resp) = resp.error_for_status() else {
-        return Vec::new();
-    };
-    let dir = resp.url().clone();
-    let Ok(xml) = resp.text().await else {
+    let Ok((dir, xml)) = webdav_propfind(parent, username, password, Some(Duration::from_secs(3))).await else {
         return Vec::new();
     };
     parse_webdav_subtitles(&xml, &dir, &stem)
@@ -357,60 +347,29 @@ async fn start_webdav_relay(
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     let base_token = uuid::Uuid::new_v4().to_string();
     let video_path = format!("/{base_token}");
-    let mut router = Router::new().route(
-        &video_path,
-        get({
-            let client = client.clone();
-            let username = username.clone();
-            let password = password.clone();
-            move |method: Method, headers: HeaderMap| {
+    let add_proxy = |router: Router, path: &str, target: Url| {
+        let client = client.clone();
+        let username = username.clone();
+        let password = password.clone();
+        router.route(
+            path,
+            get(move |method: Method, headers: HeaderMap| {
                 let client = client.clone();
-                let url = url.clone();
+                let target = target.clone();
                 let username = username.clone();
                 let password = password.clone();
                 async move {
-                    proxy_upstream(
-                        &client,
-                        method,
-                        url,
-                        headers,
-                        username.as_deref(),
-                        password.as_deref(),
-                    )
-                    .await
+                    proxy_upstream(&client, method, target, headers, username.as_deref(), password.as_deref()).await
                 }
-            }
-        }),
-    );
+            }),
+        )
+    };
+    let mut router = add_proxy(Router::new(), &video_path, url);
     let mut sub_urls = Vec::with_capacity(subtitles.len());
     for (idx, (ext, sub_url)) in subtitles.into_iter().enumerate() {
         let sub_path = format!("/{base_token}/sub/{idx}.{ext}");
         sub_urls.push(format!("http://{address}{sub_path}"));
-        router = router.route(
-            &sub_path,
-            get({
-                let client = client.clone();
-                let username = username.clone();
-                let password = password.clone();
-                move |method: Method, headers: HeaderMap| {
-                    let client = client.clone();
-                    let sub_url = sub_url.clone();
-                    let username = username.clone();
-                    let password = password.clone();
-                    async move {
-                        proxy_upstream(
-                            &client,
-                            method,
-                            sub_url,
-                            headers,
-                            username.as_deref(),
-                            password.as_deref(),
-                        )
-                        .await
-                    }
-                }
-            }),
-        );
+        router = add_proxy(router, &sub_path, sub_url);
     }
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -476,19 +435,8 @@ pub async fn browse_network_share(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| share.path.clone());
             let target_url = webdav_target(&share, &target_url)?;
-            let client = webdav_browse_client(&target_url)?;
-            let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
-            let mut req = client.request(method, target_url).header("Depth", "1");
-            if let Some(ref user) = share.username.as_deref().filter(|u| !u.is_empty()) {
-                req = req.basic_auth(user, share.password.as_deref());
-            }
-            let resp = req
-                .send()
-                .await
-                .and_then(|resp| resp.error_for_status())
-                .map_err(|e| e.to_string())?;
-            let directory = resp.url().clone();
-            let xml = resp.text().await.map_err(|e| e.to_string())?;
+            let (directory, xml) =
+                webdav_propfind(target_url, share.username.as_deref(), share.password.as_deref(), None).await?;
             parse_webdav_xml(&xml, &directory)
         }
     }

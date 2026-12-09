@@ -145,7 +145,6 @@ export function MediaDetailView({
   const overviewRef = useRef<HTMLParagraphElement>(null);
   const [overviewClipped, setOverviewClipped] = useState(false);
   const initialFocusSet = useRef(false);
-  const matchedTmdbRef = useRef<number | null>(null);
   const lastFetchedScrapeRev = useRef(-1);
 
   // Only re-fetch file details on background scrape revision bumps if this item hasn't matched yet.
@@ -163,7 +162,6 @@ export function MediaDetailView({
     request.then(data => {
       if (!active) return;
       setInfo(data.info);
-      matchedTmdbRef.current = data.info.tmdb_id ?? null;
       if (data.episodes) setRemoteEpisodes(data.episodes);
       else if (series && source.kind === "server") setFailed(true);
     }).catch(() => { if (active && source.kind === "server") setFailed(true); })

@@ -1,4 +1,4 @@
-use crate::config::{write_json_atomic, ConfigState, NetworkShare, NetworkShareKind};
+use crate::config::{write_json_atomic, write_json_compact_atomic, ConfigState, NetworkShare, NetworkShareKind};
 use crate::media_details::{
     read_nfo_file, scrape_season, scrape_title, EpisodeMetadata, FileMediaTarget, MediaMetadata,
     ScrapeStatus, TitleQuery,
@@ -11,7 +11,7 @@ use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -24,15 +24,6 @@ const RETRY_DELAY: u64 = 15 * 60;
 const DAY: u64 = 24 * 60 * 60;
 const MAX_SHARED_SCRAPE_BYTES: u64 = 32 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(600);
-
-fn write_json_compact_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
-    let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer(&mut temporary, value)?;
-    temporary.flush()?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path)?;
-    Ok(())
-}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Cache {

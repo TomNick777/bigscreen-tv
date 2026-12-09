@@ -1,14 +1,11 @@
 use crate::config::{save_config_to_disk, ConfigState};
 use crate::games::ProcessTracker;
 use crate::host_engine::HostEngineState;
-use crate::peer::{
-    connect_peer_stream_for_app, fetch_peer_stream_apps_for_app, request_peer_trust_with_state,
-    respond_peer_trust_for_app, sync_peer_config_with_state, update_local_device_name_with_state,
-    PeerState,
-};
+use crate::peer::PeerState;
 use crate::streaming::StreamStatusEvent;
-use axum::extract::State as AxumState;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Request, State as AxumState};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -64,24 +61,29 @@ struct ControlState {
     last_stream_error: Arc<Mutex<Option<String>>>,
 }
 
-fn authorized(headers: &HeaderMap, expected: &str) -> bool {
-    let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    raw.strip_prefix("Bearer ").map(str::trim) == Some(expected)
+async fn require_auth(
+    AxumState(state): AxumState<ControlState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.strip_prefix("Bearer "))
+        .map(str::trim)
+        == Some(state.token.as_str());
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
 }
 
 fn err_response(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
 }
 
-async fn handle_status(
-    AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
-) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn handle_status(AxumState(state): AxumState<ControlState>) -> Response {
     let (host_enabled, theme) = state
         .app
         .state::<ConfigState>()
@@ -101,16 +103,8 @@ async fn handle_status(
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    let stream_events = state
-        .stream_events
-        .lock()
-        .map(|v| v.clone())
-        .unwrap_or_default();
-    let last_stream_error = state
-        .last_stream_error
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let stream_events = state.stream_events.lock().map(|v| v.clone()).unwrap_or_default();
+    let last_stream_error = state.last_stream_error.lock().ok().and_then(|g| g.clone());
 
     Json(serde_json::json!({
         "local_peer": local_peer,
@@ -133,13 +127,9 @@ struct HostEnablePayload {
 
 async fn handle_host_enable(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<HostEnablePayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let (shared_rev, shared_updated_at) = {
+    {
         let cfg_state = state.app.state::<ConfigState>();
         let mut cfg = match cfg_state.0.lock() {
             Ok(c) => c,
@@ -149,12 +139,8 @@ async fn handle_host_enable(
         if let Err(e) = save_config_to_disk(&cfg) {
             return err_response(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-        (cfg.shared_config_rev, cfg.shared_config_updated_at)
-    };
-    state
-        .app
-        .state::<PeerState>()
-        .refresh_mdns_registration(payload.enabled, shared_rev, shared_updated_at);
+    }
+    state.app.state::<PeerState>().refresh_mdns_registration(payload.enabled);
 
     let engine = state.app.state::<HostEngineState>();
     if payload.enabled {
@@ -175,13 +161,9 @@ struct ThemePayload {
 
 async fn handle_set_theme(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<ThemePayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let (host_enabled, shared_rev, shared_updated_at) = {
+    let shared_rev = {
         let cfg_state = state.app.state::<ConfigState>();
         let mut cfg = match cfg_state.0.lock() {
             Ok(c) => c,
@@ -193,16 +175,8 @@ async fn handle_set_theme(
         if let Err(e) = save_config_to_disk(&cfg) {
             return err_response(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-        (
-            cfg.host_enabled,
-            cfg.shared_config_rev,
-            cfg.shared_config_updated_at,
-        )
+        cfg.shared_config_rev
     };
-    state
-        .app
-        .state::<PeerState>()
-        .refresh_mdns_registration(host_enabled, shared_rev, shared_updated_at);
     Json(serde_json::json!({ "ok": true, "shared_config_rev": shared_rev })).into_response()
 }
 
@@ -213,15 +187,13 @@ struct DeviceNamePayload {
 
 async fn handle_device_name(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<DeviceNamePayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let peer_state = state.app.state::<PeerState>();
-    let cfg_state = state.app.state::<ConfigState>();
-    match update_local_device_name_with_state(payload.name, &peer_state, &cfg_state) {
+    match crate::peer::update_local_device_name(
+        payload.name,
+        state.app.state::<PeerState>(),
+        state.app.state::<ConfigState>(),
+    ) {
         Ok(info) => Json(info).into_response(),
         Err(e) => err_response(StatusCode::BAD_REQUEST, e),
     }
@@ -239,22 +211,17 @@ struct TrustRequestPayload {
 
 async fn handle_trust_request(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<TrustRequestPayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let peer_state = state.app.state::<PeerState>();
-    match request_peer_trust_with_state(
+    match crate::peer::request_peer_trust(
         state.app.clone(),
         payload.node_id,
         payload.device_name,
         payload.ip,
         payload.port,
         None,
-        payload.stream_only,
-        &peer_state,
+        Some(payload.stream_only),
+        state.app.state::<PeerState>(),
     )
     .await
     {
@@ -271,13 +238,9 @@ struct TrustRespondPayload {
 
 async fn handle_trust_respond(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<TrustRespondPayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    match respond_peer_trust_for_app(&state.app, payload.request_id, payload.accept).await {
+    match crate::peer::respond_peer_trust(state.app.clone(), payload.request_id, payload.accept).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => err_response(StatusCode::BAD_REQUEST, e),
     }
@@ -290,14 +253,15 @@ struct NodeIdPayload {
 
 async fn handle_config_sync(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<NodeIdPayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let peer_state = state.app.state::<PeerState>();
-    match sync_peer_config_with_state(&state.app, payload.node_id, &peer_state).await {
+    match crate::peer::sync_peer_config(
+        state.app.clone(),
+        payload.node_id,
+        state.app.state::<PeerState>(),
+    )
+    .await
+    {
         Ok(res) => Json(res).into_response(),
         Err(e) => err_response(StatusCode::BAD_GATEWAY, e),
     }
@@ -305,12 +269,8 @@ async fn handle_config_sync(
 
 async fn handle_remove_trust(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<NodeIdPayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     match crate::peer::remove_trusted_peer(
         state.app.clone(), payload.node_id, state.app.state::<PeerState>(),
     ) {
@@ -321,13 +281,9 @@ async fn handle_remove_trust(
 
 async fn handle_stream_apps(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<NodeIdPayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    match fetch_peer_stream_apps_for_app(&state.app, &payload.node_id).await {
+    match crate::peer::fetch_peer_stream_apps(state.app.clone(), payload.node_id).await {
         Ok(apps) => Json(serde_json::json!({ "apps": apps })).into_response(),
         Err(e) => err_response(StatusCode::BAD_GATEWAY, e),
     }
@@ -340,13 +296,9 @@ struct ManualPinPayload {
 
 async fn handle_manual_streaming_pin(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<ManualPinPayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    match crate::host_engine::submit_manual_streaming_pin_for_app(&state.app, &payload.pin).await {
+    match crate::host_engine::submit_manual_streaming_pin(state.app.clone(), payload.pin).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(message) => err_response(StatusCode::BAD_REQUEST, message),
     }
@@ -360,12 +312,8 @@ struct StreamStartPayload {
 
 async fn handle_stream_start(
     AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
     Json(payload): Json<StreamStartPayload>,
 ) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     if let Ok(mut events) = state.stream_events.lock() {
         events.clear();
     }
@@ -375,8 +323,7 @@ async fn handle_stream_start(
     let app = state.app.clone();
     let last_err = state.last_stream_error.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = connect_peer_stream_for_app(&app, &payload.node_id, payload.app_name, None).await
-        {
+        if let Err(e) = crate::peer::connect_peer_stream(app, payload.node_id, payload.app_name, None).await {
             if let Ok(mut guard) = last_err.lock() {
                 *guard = Some(e);
             }
@@ -385,13 +332,7 @@ async fn handle_stream_start(
     Json(serde_json::json!({ "started": true })).into_response()
 }
 
-async fn handle_stream_stop(
-    AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
-) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn handle_stream_stop(AxumState(state): AxumState<ControlState>) -> Response {
     let tracker = state.app.state::<ProcessTracker>();
     let pid = tracker.active.lock().ok().and_then(|g| {
         g.as_ref().filter(|info| info.kind == "moonlight").and_then(|info| info.pid)
@@ -404,13 +345,7 @@ async fn handle_stream_stop(
     Json(serde_json::json!({ "stopped": true, "pid": pid })).into_response()
 }
 
-async fn handle_shutdown(
-    AxumState(state): AxumState<ControlState>,
-    headers: HeaderMap,
-) -> Response {
-    if !authorized(&headers, &state.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn handle_shutdown(AxumState(state): AxumState<ControlState>) -> Response {
     let app = state.app.clone();
     tauri::async_runtime::spawn(async move {
         app.state::<HostEngineState>().stop().await;
@@ -480,6 +415,7 @@ pub fn start_streaming_control_server(app: AppHandle) {
             .route("/control/v1/stream/start", post(handle_stream_start))
             .route("/control/v1/stream/stop", post(handle_stream_stop))
             .route("/control/v1/shutdown", post(handle_shutdown))
+            .layer(middleware::from_fn_with_state(control_state.clone(), require_auth))
             .with_state(control_state);
 
         let _ = axum::serve(listener, router).await;

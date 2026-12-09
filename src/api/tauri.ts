@@ -109,36 +109,41 @@ function fileMediaTarget(sourceId: string, item: MediaItem, series: boolean) {
   };
 }
 
-function fetchSmbMedia(shareId: string, refresh = false) {
-  const cached = smbLibraries.get(shareId);
+function cachedMapFetch<T>(
+  map: Map<string, { request: Promise<T>; expires: number }>,
+  key: string,
+  load: () => Promise<T>,
+  refresh = false,
+) {
+  const cached = map.get(key);
   if (cached && cached.expires > Date.now() && (!refresh || cached.expires === Infinity)) return cached.request;
-  const request = safeInvoke<MediaItem[]>("fetch_smb_media", { shareId }, []).then(items =>
-    items.map(item => ({
-      ...item,
-      poster_url: mediaAssetUrl(item.poster_url),
-      backdrop_url: mediaAssetUrl(item.backdrop_url),
-      thumbnail_url: mediaAssetUrl(item.thumbnail_url),
-    }))
-  );
+  const request = load();
   const entry = { request, expires: Infinity };
-  smbLibraries.set(shareId, entry);
+  map.set(key, entry);
   request.then(() => { entry.expires = Date.now() + CACHE_TTL_MS; }, () => {
-    if (smbLibraries.get(shareId) === entry) smbLibraries.delete(shareId);
+    if (map.get(key) === entry) map.delete(key);
   });
   return request;
 }
 
+function fetchSmbMedia(shareId: string, refresh = false) {
+  return cachedMapFetch(smbLibraries, shareId, () =>
+    safeInvoke<MediaItem[]>("fetch_smb_media", { shareId }, []).then(items =>
+      items.map(item => ({
+        ...item,
+        poster_url: mediaAssetUrl(item.poster_url),
+        backdrop_url: mediaAssetUrl(item.backdrop_url),
+        thumbnail_url: mediaAssetUrl(item.thumbnail_url),
+      }))
+    ),
+    refresh,
+  );
+}
+
 function fetchMediaItemsCached(serverId: string, catalog = false) {
-  const cacheKey = `${serverId}:${catalog ? 1 : 0}`;
-  const cached = mediaServerLibraries.get(cacheKey);
-  if (cached && cached.expires > Date.now()) return cached.request;
-  const request = safeInvoke<MediaItem[]>("fetch_media_items", { serverId, catalog }, []);
-  const entry = { request, expires: Infinity };
-  mediaServerLibraries.set(cacheKey, entry);
-  request.then(() => { entry.expires = Date.now() + CACHE_TTL_MS; }, () => {
-    if (mediaServerLibraries.get(cacheKey) === entry) mediaServerLibraries.delete(cacheKey);
-  });
-  return request;
+  return cachedMapFetch(mediaServerLibraries, `${serverId}:${catalog ? 1 : 0}`, () =>
+    safeInvoke<MediaItem[]>("fetch_media_items", { serverId, catalog }, [])
+  );
 }
 
 function fetchBiliFeed(feed: BiliFeed, page: number, offset: string): Promise<BiliFeedResult> {
@@ -196,54 +201,32 @@ export const api = {
   toggleOverlay: (show?: boolean) => safeInvoke<boolean>("toggle_overlay", { show }),
 
   getGamepadCount: () => safeInvoke<number>("get_gamepad_count", undefined, 0),
-  sendUnicodeText: (text: string) => safeInvoke<void>("send_unicode_text", { text }),
-  sendSpecialKey: (key: string) => safeInvoke<void>("send_special_key", { key }),
   commitVirtualKeyboardText: (text: string, pressEnter: boolean) =>
     safeInvoke<void>("commit_virtual_keyboard_text", { text, pressEnter }),
 
   biliFeed: fetchBiliFeed,
   biliSearch: (query: string, page = 1) =>
-    safeInvoke<BiliFeedResult>(
-      "bili_search",
-      { query, page },
-      { videos: [], needsLogin: false, offset: null }
-    ),
+    safeInvoke<BiliFeedResult>("bili_search", { query, page }, { videos: [], needsLogin: false, offset: null }),
   openBilibiliLogin: () => {
     clearBiliFeedCache();
     return safeInvoke<void>("open_bilibili_login");
   },
   openBilibili: (bvid: string) => safeInvoke<void>("open_bilibili", { bvid }),
-  closeWebViewer: () => safeInvoke<void>("close_web_viewer"),
 
-  scanSteamGames: async () => {
-    const games = await safeInvoke<GameEntry[]>("scan_steam_games", undefined, []);
-    return games.map((game) => ({
+  scanSteamGames: async () =>
+    (await safeInvoke<GameEntry[]>("scan_steam_games", undefined, [])).map(game => ({
       ...game,
       cover_url: mediaAssetUrl(game.cover_url),
-    }));
-  },
+    })),
   addCustomGame: async (name: string, exePath: string, args?: string, coverUrl?: string) => {
     const game = await safeInvoke<CustomGame>("add_custom_game", {
-      name,
-      exePath,
-      args: args || null,
-      coverUrl: coverUrl || null,
+      name, exePath, args: args || null, coverUrl: coverUrl || null,
     });
     return { ...game, cover_url: mediaAssetUrl(game.cover_url) };
   },
-  updateCustomGame: async (
-    id: string,
-    name: string,
-    exePath: string,
-    args?: string | null,
-    coverUrl?: string | null
-  ) => {
+  updateCustomGame: async (id: string, name: string, exePath: string, args?: string | null, coverUrl?: string | null) => {
     const game = await safeInvoke<CustomGame>("update_custom_game", {
-      id,
-      name,
-      exePath,
-      args: args || null,
-      coverUrl: coverUrl || null,
+      id, name, exePath, args: args || null, coverUrl: coverUrl || null,
     });
     return { ...game, cover_url: mediaAssetUrl(game.cover_url) };
   },
@@ -265,8 +248,6 @@ export const api = {
   discoverStreamingHosts: () =>
     safeInvoke<{ name: string; ip: string }[]>("discover_streaming_hosts", undefined, []),
   fetchMoonlightApps: (host: string) => safeInvoke<string[]>("fetch_moonlight_apps", { host }, []),
-  pairMoonlightHost: (host: string, pin: string) =>
-    safeInvoke<void>("pair_moonlight_host", { host, pin }),
   openMoonlightPairing: (host: string) => safeInvoke<string[]>("open_moonlight_pairing", { host }, []),
   launchMoonlightStream: (host: string, appName: string, attemptId: number) =>
     safeInvoke<boolean>("launch_moonlight_stream", {

@@ -543,22 +543,18 @@ pub(crate) async fn list_apps_cancelable(
         .spawn()
         .map_err(|e| format!("无法启动 Moonlight：{e}"))?;
 
-    let output = match cancel {
-        Some(rx) => {
-            tokio::select! {
-                res = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output()) => {
-                    res.map_err(|_| "获取串流应用超时".to_string())?
-                        .map_err(|e| format!("无法启动 Moonlight：{e}"))?
-                }
-                _ = rx.changed() => {
-                    return Err("已取消串流连接".into());
-                }
-            }
-        }
-        None => tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
+    let wait_output = async {
+        tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
             .await
             .map_err(|_| "获取串流应用超时".to_string())?
-            .map_err(|e| format!("无法启动 Moonlight：{e}"))?,
+            .map_err(|e| format!("无法启动 Moonlight：{e}"))
+    };
+    let output = match cancel {
+        Some(rx) => tokio::select! {
+            res = wait_output => res?,
+            _ = rx.changed() => return Err("已取消串流连接".into()),
+        },
+        None => wait_output.await?,
     };
 
     let stdout = decode_moonlight_list_output(&output.stdout);
@@ -614,6 +610,11 @@ pub async fn pair_moonlight_host(
     Err("BigScreen 内配对保持停用：当前上游没有可供本应用核验并持久绑定主机证书的免 PIN 授权接口。请先在 Moonlight 官方客户端完成配对。".into())
 }
 
+async fn kill_and_wait(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 /// Let Moonlight show its own PIN and complete its native pairing flow.
 #[tauri::command]
 pub async fn open_moonlight_pairing(
@@ -625,53 +626,30 @@ pub async fn open_moonlight_pairing(
     let moonlight = MoonlightClient::new(&cfg_state, None)?;
     let _guard = session.0.try_lock().map_err(|_| "请先结束当前串流或配对")?;
     let mut cancel_rx = session.subscribe_cancel();
-    let _gamepad_guard = StreamGamepadGuard::enter(Some(&app));
+    let _gamepad_guard = StreamGamepadGuard::enter(&app);
     let mut child = moonlight.command()
         .args(["pair", "--", &host])
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("无法打开 Moonlight 配对窗口：{e}"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    loop {
+    let result = loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            _ = cancel_rx.changed() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err("已取消配对".into());
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err("等待 Moonlight 配对超时。可以再次尝试配对。".into());
-            }
+            _ = cancel_rx.changed() => break Err("已取消配对".into()),
+            _ = tokio::time::sleep_until(deadline) => break Err("等待 Moonlight 配对超时。可以再次尝试配对。".into()),
         }
         let child_exited = child.try_wait().map_err(|e| e.to_string())?.is_some();
-        match tokio::time::timeout_at(
-            deadline,
-            list_apps_cancelable(&moonlight, &host, Some(&mut cancel_rx)),
-        )
-        .await
-        {
-            Ok(Ok(apps)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Ok(apps);
-            }
-            Ok(Err(e)) if e == "已取消串流连接" => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err("已取消配对".into());
-            }
+        match tokio::time::timeout_at(deadline, list_apps_cancelable(&moonlight, &host, Some(&mut cancel_rx))).await {
+            Ok(Ok(apps)) => break Ok(apps),
+            Ok(Err(e)) if e == "已取消串流连接" => break Err("已取消配对".into()),
             Ok(Err(_)) if !child_exited && child.try_wait().map_err(|e| e.to_string())?.is_none() => {}
             Ok(Err(_)) => return Err("Moonlight 配对窗口已关闭。可以再次尝试配对。".into()),
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err("等待 Moonlight 配对超时。可以再次尝试配对。".into());
-            }
+            Err(_) => break Err("等待 Moonlight 配对超时。可以再次尝试配对。".into()),
         }
-    }
+    };
+    kill_and_wait(&mut child).await;
+    result
 }
 
 #[tauri::command]
@@ -817,15 +795,13 @@ fn detect_client_display(app: Option<&AppHandle>) -> (u32, u32, u32) {
 }
 
 struct StreamGamepadGuard<'a> {
-    app: Option<&'a AppHandle>,
+    app: &'a AppHandle,
 }
 
 impl<'a> StreamGamepadGuard<'a> {
-    fn enter(app: Option<&'a AppHandle>) -> Self {
-        if let Some(handle) = app {
-            if let Ok(mut mode) = handle.state::<GamepadState>().mode.lock() {
-                *mode = InputMode::PassThrough;
-            }
+    fn enter(app: &'a AppHandle) -> Self {
+        if let Ok(mut mode) = app.state::<GamepadState>().mode.lock() {
+            *mode = InputMode::PassThrough;
         }
         Self { app }
     }
@@ -833,14 +809,12 @@ impl<'a> StreamGamepadGuard<'a> {
 
 impl Drop for StreamGamepadGuard<'_> {
     fn drop(&mut self) {
-        if let Some(handle) = self.app {
-            if let Ok(mut mode) = handle.state::<GamepadState>().mode.lock() {
-                *mode = InputMode::UiNav;
-            }
-            if let Some(main) = handle.get_webview_window("main") {
-                let _ = main.show();
-                let _ = main.set_focus();
-            }
+        if let Ok(mut mode) = self.app.state::<GamepadState>().mode.lock() {
+            *mode = InputMode::UiNav;
+        }
+        if let Some(main) = self.app.get_webview_window("main") {
+            let _ = main.show();
+            let _ = main.set_focus();
         }
     }
 }
@@ -1157,7 +1131,14 @@ impl StreamLaunch<'_> {
             format!("Moonlight ({host_connect})")
         };
 
-        let _gamepad_guard = StreamGamepadGuard::enter(Some(self.report.app));
+        let _gamepad_guard = StreamGamepadGuard::enter(self.report.app);
+        let clear_active = |pid: Option<u32>| {
+            if let Ok(mut active) = self.tracker.active.lock() {
+                if active.as_ref().is_some_and(|info| info.kind == "moonlight" && info.pid == pid) {
+                    *active = None;
+                }
+            }
+        };
         let mut child = {
             let mut active = self.tracker.active.lock().map_err(|e| e.to_string())?;
             let child = cmd
@@ -1185,16 +1166,8 @@ impl StreamLaunch<'_> {
         );
         let stream_pid = child.id();
         let Some(stderr) = child.stderr.take() else {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Ok(mut active) = self.tracker.active.lock() {
-                if active
-                    .as_ref()
-                    .is_some_and(|info| info.kind == "moonlight" && info.pid == stream_pid)
-                {
-                    *active = None;
-                }
-            }
+            kill_and_wait(&mut child).await;
+            clear_active(stream_pid);
             let message = "无法读取 Moonlight 日志".to_string();
             self.emit("failed", &message, false);
             return Err(message);
@@ -1207,11 +1180,7 @@ impl StreamLaunch<'_> {
         let mut stderr_tail: Vec<String> = Vec::new();
         let startup_deadline = tokio::time::Instant::now() + startup_timeout;
         let mut timed_out = false;
-        let mut canceled = false;
-        let mut interruption = None;
-        let mut host_lookup_failed = false;
-        let mut pairing_required = false;
-        let mut video_path_failed = false;
+        let mut early_end: Option<StreamEnd> = None;
         let can_switch_route = host.health.as_ref().is_some_and(|health| health.has_alternate_route);
         let host_stopped = async {
             let Some(health) = &host.health else { return std::future::pending::<&str>().await };
@@ -1225,12 +1194,12 @@ impl StreamLaunch<'_> {
             let read = tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => {
-                    canceled = true;
+                    early_end = Some(StreamEnd::Closed(connected));
                     break;
                 }
                 _ = tokio::time::sleep_until(startup_deadline), if !connected && self.app_name.is_some() => {
                     if can_switch_route {
-                        video_path_failed = true;
+                        early_end = Some(StreamEnd::VideoPathFailed);
                         break;
                     }
                     timed_out = true;
@@ -1239,7 +1208,7 @@ impl StreamLaunch<'_> {
                     break;
                 }
                 reason = &mut host_stopped, if saw_video_stream => {
-                    interruption = Some(reason.to_string());
+                    early_end = Some(StreamEnd::Interrupted(reason.to_string()));
                     break;
                 }
                 read = log.read_until(b'\n', &mut line) => read,
@@ -1257,7 +1226,7 @@ impl StreamLaunch<'_> {
             }
             // These lines precede Moonlight's external port diagnostics. The managed alternate is reauthorized before use.
             if can_switch_route && moonlight_media_failure_before_diagnostics(trimmed) {
-                video_path_failed = true;
+                early_end = Some(StreamEnd::VideoPathFailed);
                 break;
             }
             if message.contains("Video stream is ") {
@@ -1266,34 +1235,26 @@ impl StreamLaunch<'_> {
             // Moonlight 6.2.0 logs "Video stream is <w>x<h>x<fps>" once the decoder/stream window initializes.
             if !connected && (saw_video_stream || message.contains("Initial window dimensions:")) {
                 connected = true;
-                self.emit(
-                    "window_ready",
-                    "Moonlight 串流窗口已就绪；尚未核实首帧",
-                    true,
-                );
+                self.emit("window_ready", "Moonlight 串流窗口已就绪；尚未核实首帧", true);
             }
             if let Some(code) = moonlight_network_termination(trimmed) {
                 if host.health.is_some() && moonlight_video_start_failed(code) {
-                    video_path_failed = true;
+                    early_end = Some(StreamEnd::VideoPathFailed);
                     break;
                 }
                 if saw_video_stream {
-                    interruption = Some(format!("串流连接中断（{code}）"));
+                    early_end = Some(StreamEnd::Interrupted(format!("串流连接中断（{code}）")));
                     break;
                 }
             }
-            if !connected
-                && host.health.is_some()
-                && moonlight_host_lookup_failed(trimmed, host_connect)
-            {
-                host_lookup_failed = true;
+            if !connected && host.health.is_some() && moonlight_host_lookup_failed(trimmed, host_connect) {
+                early_end = Some(StreamEnd::HostLookupFailed);
                 break;
             }
             if !connected && host.health.is_some()
-                && trimmed.split_once(" - Qt Critical: ")
-                    .is_some_and(|(_, message)| moonlight_requires_pairing(message))
+                && trimmed.split_once(" - Qt Critical: ").is_some_and(|(_, msg)| moonlight_requires_pairing(msg))
             {
-                pairing_required = true;
+                early_end = Some(StreamEnd::PairingRequired);
                 break;
             }
             if message.contains("Qt Critical:") || message.contains("Qt Fatal:") {
@@ -1301,44 +1262,26 @@ impl StreamLaunch<'_> {
             }
             line.clear();
         }
-        if canceled || video_path_failed {
-            // Let the receiver release the host session before a new stream can start.
-            let grace = if canceled { Duration::from_secs(3) } else { Duration::from_millis(750) };
-            close_moonlight_process(&mut child, grace).await;
-        } else if (interruption.is_some() || host_lookup_failed || pairing_required)
-            && tokio::time::timeout(Duration::from_millis(750), child.wait()).await.is_err()
-        {
-            // The CLI can leave an error dialog open after the video session ends.
-            let _ = child.start_kill();
+        match &early_end {
+            Some(StreamEnd::Closed(_)) => close_moonlight_process(&mut child, Duration::from_secs(3)).await,
+            Some(StreamEnd::VideoPathFailed) => close_moonlight_process(&mut child, Duration::from_millis(750)).await,
+            Some(_) if tokio::time::timeout(Duration::from_millis(750), child.wait()).await.is_err() => {
+                // The CLI can leave an error dialog open after the video session ends.
+                let _ = child.start_kill();
+            }
+            _ => {}
         }
         let status = child
             .wait()
             .await
             .map_err(|e| format!("无法读取 Moonlight 的退出状态：{e}"))?;
-        {
-            let mut active = self.tracker.active.lock().map_err(|e| e.to_string())?;
-            if active
-                .as_ref()
-                .is_some_and(|info| info.kind == "moonlight" && info.pid == stream_pid)
-            {
-                *active = None;
-            }
-        }
-        if canceled || cancel_rx.has_changed().unwrap_or(false) {
+        clear_active(stream_pid);
+        if matches!(early_end, Some(StreamEnd::Closed(_))) || cancel_rx.has_changed().unwrap_or(false) {
             self.emit("exited", "已停止串流", false);
             return Ok(StreamEnd::Closed(connected));
         }
-        if let Some(reason) = interruption {
-            return Ok(StreamEnd::Interrupted(reason));
-        }
-        if host_lookup_failed {
-            return Ok(StreamEnd::HostLookupFailed);
-        }
-        if pairing_required {
-            return Ok(StreamEnd::PairingRequired);
-        }
-        if video_path_failed {
-            return Ok(StreamEnd::VideoPathFailed);
+        if let Some(end) = early_end {
+            return Ok(end);
         }
         if timed_out
             || !status.success()

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api, isTauriEnv } from "../api/tauri";
 import type { PeerView, StreamingHost, StreamStatusEvent, TrustResultEvent } from "../types";
@@ -318,7 +317,7 @@ export function useStreaming(saveHost: (host: StreamingHost) => Promise<void>) {
     current?.controller.abort();
     setStatus(null);
     if (isTauriEnv()) {
-      void invoke("cancel_stream_attempt").catch(() => {});
+      void api.cancelStreamAttempt().catch(() => {});
     }
   }, []);
 

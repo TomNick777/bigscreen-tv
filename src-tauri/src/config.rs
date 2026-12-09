@@ -269,16 +269,24 @@ fn read_config(path: &Path) -> Result<AppConfig, String> {
 }
 
 pub fn save_config_to_disk(cfg: &AppConfig) -> Result<(), String> {
-    write_config(&config_file_path(), cfg).map_err(|e| e.to_string())
-}
-
-fn write_config(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
-    write_json_atomic(path, cfg)
+    write_json_atomic(&config_file_path(), cfg).map_err(|e| e.to_string())
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    write_json_atomic_inner(path, value, true)
+}
+
+pub(crate) fn write_json_compact_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    write_json_atomic_inner(path, value, false)
+}
+
+fn write_json_atomic_inner(path: &Path, value: &impl Serialize, pretty: bool) -> std::io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer_pretty(&mut temporary, value)?;
+    if pretty {
+        serde_json::to_writer_pretty(&mut temporary, value)?;
+    } else {
+        serde_json::to_writer(&mut temporary, value)?;
+    }
     temporary.flush()?;
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
@@ -331,12 +339,8 @@ pub fn save_config(
     if tailscale_changed {
         peer_state.refresh_tailscale(&app, config.tailscale_streaming);
     }
-    if host_changed || shared_changed {
-        peer_state.refresh_mdns_registration(
-            config.host_enabled,
-            config.shared_config_rev,
-            config.shared_config_updated_at,
-        );
+    if host_changed {
+        peer_state.refresh_mdns_registration(config.host_enabled);
     }
     if shared_changed && config.auto_sync_config {
         peer_state.push_shared_config_to_peers(app);
@@ -377,9 +381,9 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         assert!(read_config(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{");
-        write_config(&path, &config).unwrap();
+        write_json_atomic(&path, &config).unwrap();
         config.ui_sounds = false;
-        write_config(&path, &config).unwrap();
+        write_json_atomic(&path, &config).unwrap();
         assert!(!read_config(&path).unwrap().ui_sounds);
     }
 

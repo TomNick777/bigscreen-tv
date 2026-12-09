@@ -5,8 +5,6 @@
   --border-subtle: rgba(255, 255, 255, 0.12);
   --text-primary: #f5f7fa;
   --text-secondary: rgba(235, 240, 250, 0.65);
-  --accent-blue: #ffffff;
-  --accent-glow: rgba(255, 255, 255, 0.35);
   --focus-ring: 0 0 0 2.5px rgba(255, 255, 255, 0.96), 0 22px 48px rgba(0, 0, 0, 0.72), 0 0 26px rgba(255, 255, 255, 0.22);
   --ease-tv: cubic-bezier(0.22, 1, 0.36, 1);
   --page-gutter: clamp(24px, 4.2vw, 56px);
@@ -102,10 +100,6 @@ textarea {
   align-items: center;
   gap: 26px;
   padding: 4px 0;
-  border-radius: 0;
-  background: transparent;
-  backdrop-filter: none;
-  border: none;
 }
 
 .tv-nav-pill {
@@ -123,10 +117,6 @@ textarea {
   white-space: nowrap;
   cursor: pointer;
   transition: color 200ms var(--ease-tv), transform 200ms var(--ease-tv);
-}
-
-.tv-nav-pills .tv-nav-pill {
-  cursor: pointer;
 }
 
 .tv-nav-pill:hover:not(.active) {
@@ -201,7 +191,11 @@ textarea {
   scrollbar-width: none;
 }
 
-.tv-content::-webkit-scrollbar {
+.tv-content::-webkit-scrollbar,
+.media-episode-row::-webkit-scrollbar,
+.media-cast-grid::-webkit-scrollbar,
+.ps5-games-strip::-webkit-scrollbar,
+.home-shelf::-webkit-scrollbar {
   display: none;
 }
 
@@ -651,20 +645,6 @@ textarea {
   margin-bottom: 20px;
 }
 
-.feature-heading {
-  margin-bottom: 20px;
-}
-
-.feature-heading h2 {
-  margin: 0;
-  font-size: 28px;
-}
-
-.feature-heading p {
-  margin: 6px 0 0;
-  color: var(--text-secondary);
-}
-
 .feature-toolbar, .feature-nav, .feature-actions {
   display: flex;
   flex-wrap: wrap;
@@ -676,13 +656,7 @@ textarea {
 .feature-toolbar {
   justify-content: space-between;
   gap: 12px;
-  padding: 0;
   margin-bottom: 20px;
-  background: transparent;
-  backdrop-filter: none;
-  border: none;
-  border-radius: 0;
-  min-height: auto;
 }
 
 .feature-nav {
@@ -819,35 +793,12 @@ textarea {
   text-wrap: balance;
 }
 
-.media-detail-facts, .media-detail-actions {
+.media-detail-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-}
-
-.media-detail-facts {
-  gap: 6px clamp(14px, 1.35vw, 26px);
-  color: #f1f4f9;
-  font-size: clamp(15px, 1.35vw, 22px);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.media-detail-genres {
-  color: #d9e1ee;
-  margin: 8px 0 0;
-  font-size: clamp(15px, 1.25vw, 20px);
-}
-
-.media-rating {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 10px;
-  color: #f9ce78;
-  font-size: clamp(15px, 1.25vw, 20px);
-  font-weight: 650;
+  margin-top: 18px;
 }
 
 .media-detail-overview {
@@ -868,8 +819,6 @@ textarea {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-
-.media-detail-actions { margin-top: 18px; }
 
 .media-manual-scrape {
   display: grid;
@@ -965,12 +914,6 @@ textarea {
   box-shadow: var(--focus-ring);
 }
 
-.media-detail-back {
-  position: absolute;
-  top: clamp(18px, 4vh, 48px);
-  left: var(--page-gutter);
-}
-
 .media-detail-play {
   min-height: 46px;
   min-width: 0;
@@ -992,35 +935,11 @@ textarea {
   padding: 24px var(--page-gutter) clamp(24px, 4vh, 42px);
 }
 
-.ps5-expand-sentinel {
-  display: block;
-  width: 100%;
-  height: 1px;
-  padding: 0;
-  margin: 0;
-  border: none;
-  background: transparent;
-  opacity: 0;
-  pointer-events: none;
-}
-
 .ps5-scrape-inline {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.62);
   white-space: nowrap;
   margin-right: 8px;
-}
-
-.ps5-media-collapsed {
-  min-height: calc(100vh - 230px);
-  display: flex;
-  flex-direction: column;
-}
-.ps5-media-library-block {
-  margin-top: auto;
-}
-.ps5-media-library-block .tv-poster-grid {
-  padding-bottom: 4px;
 }
 
 .ps5-ep-header {
@@ -1044,7 +963,6 @@ textarea {
 }
 
 .media-detail-section { min-width: 0; }
-.media-detail-maintenance { width: min(100%, 52rem); }
 
 .media-detail-heading {
   width: fit-content;
@@ -1174,19 +1092,20 @@ textarea {
 .media-detail-empty { color: var(--text-secondary); margin: 0 0 12px; }
 
 .media-episode-row,
-.media-cast-grid {
+.media-cast-grid,
+.ps5-games-strip,
+.home-shelf {
   display: grid;
   grid-auto-flow: column;
-  margin: -6px -14px;
-  padding: 12px 16px 20px;
   overflow-x: auto;
   scroll-padding-inline: 16px;
   scrollbar-width: none;
 }
 
-.media-episode-row::-webkit-scrollbar,
-.media-cast-grid::-webkit-scrollbar {
-  display: none;
+.media-episode-row,
+.media-cast-grid {
+  margin: -6px -14px;
+  padding: 12px 16px 20px;
 }
 
 .media-episode-row {
@@ -1258,12 +1177,8 @@ textarea {
 .media-cast-photo { aspect-ratio: 1; border-radius: 50%; margin-bottom: 10px; }
 .media-cast-photo img { object-position: center 34%; }
 .media-cast strong, .media-cast span { display: block; line-height: 1.4; }
-.media-cast span, .media-directors, .media-credits dt, .media-provider { color: var(--text-secondary); }
+.media-cast span, .media-directors { color: var(--text-secondary); }
 .media-directors strong { color: var(--text-primary); margin-right: 8px; }
-.media-credits { margin: 0; display: grid; gap: 14px; }
-.media-credits div { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: 8px; }
-.media-credits dd { margin: 0; }
-.media-provider { display: flex; align-items: center; gap: 10px; margin-top: 20px; }
 
 @media (max-width: 680px) {
   .media-detail-hero { min-height: auto; padding-top: clamp(160px, 54vw, 265px); }
@@ -1505,11 +1420,6 @@ textarea {
 }
 .settings-panel-heading { margin-bottom: 16px; }
 .settings-tool-path button { flex-shrink: 0; }
-.settings-fields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 192px), 1fr));
-  gap: 16px;
-}
 
 .mobile-pairing {
   display: flex;
@@ -1588,8 +1498,7 @@ html.mobile-remote-page, .mobile-remote-page body, .mobile-remote-page #root {
 .mobile-remote-pad [data-direction="right"] { grid-area: 2 / 3; }
 .mobile-remote-pad [data-direction="down"] { grid-area: 3 / 2; }
 
-.tv-input,
-.tv-select {
+.tv-input {
   width: 100%;
   min-width: 0;
   padding: 12px 16px;
@@ -1602,7 +1511,6 @@ html.mobile-remote-page, .mobile-remote-page body, .mobile-remote-page #root {
 }
 
 .tv-input:focus,
-.tv-select:focus,
 .tv-input.focused {
   border-color: #60a5fa;
   outline: 2px solid #ffffff;
@@ -1843,17 +1751,11 @@ html.mobile-remote-page, .mobile-remote-page body, .mobile-remote-page #root {
   max-width: 640px;
 }
 .ps5-games-strip {
-  display: grid;
-  grid-auto-flow: column;
   grid-auto-columns: clamp(156px, 12.8vw, 200px);
   gap: 18px;
-  overflow-x: auto;
   padding: 14px 16px 22px;
   margin: 0 -16px;
-  scroll-padding-inline: 16px;
-  scrollbar-width: none;
 }
-.ps5-games-strip::-webkit-scrollbar { display: none; }
 .ps5-poster-tile {
   position: relative;
   border-radius: 14px;
@@ -1945,17 +1847,11 @@ html.mobile-remote-page, .mobile-remote-page body, .mobile-remote-page #root {
 }
 
 .home-shelf {
-  display: grid;
-  grid-auto-flow: column;
   grid-auto-columns: clamp(190px, 17vw, 290px);
   gap: 20px;
-  overflow-x: auto;
   overscroll-behavior-x: contain;
   padding: 12px 16px 22px;
-  scroll-padding-inline: 16px;
-  scrollbar-width: none;
 }
-.home-shelf::-webkit-scrollbar { display: none; }
 .home-empty { color: var(--text-secondary); margin: 0 0 24px; }
 
 .artwork-settings h3 {

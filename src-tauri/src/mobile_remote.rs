@@ -350,8 +350,8 @@ async fn asset(
     web_asset(&server.app, &format!("assets/{name}"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", try_from = "RawRemoteAction")]
 enum RemoteAction {
     Up,
     Down,
@@ -370,63 +370,41 @@ enum RemoteAction {
     VolumeUp,
 }
 
-impl<'de> Deserialize<'de> for RemoteAction {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RawRemoteAction {
-            action: String,
-            query: Option<String>,
-        }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRemoteAction {
+    action: String,
+    query: Option<String>,
+}
 
-        let raw = RawRemoteAction::deserialize(deserializer)?;
+impl TryFrom<RawRemoteAction> for RemoteAction {
+    type Error = &'static str;
+
+    fn try_from(raw: RawRemoteAction) -> Result<Self, Self::Error> {
         if raw.action == "search" {
-            let query = raw
-                .query
-                .ok_or_else(|| serde::de::Error::missing_field("query"))?;
-            return Ok(RemoteAction::Search { query });
+            return Ok(Self::Search {
+                query: raw.query.ok_or("missing field `query`")?,
+            });
         }
         if raw.query.is_some() {
-            return Err(serde::de::Error::unknown_field("query", &["action"]));
+            return Err("unexpected field `query`");
         }
         match raw.action.as_str() {
-            "up" => Ok(RemoteAction::Up),
-            "down" => Ok(RemoteAction::Down),
-            "left" => Ok(RemoteAction::Left),
-            "right" => Ok(RemoteAction::Right),
-            "confirm" => Ok(RemoteAction::Confirm),
-            "back" => Ok(RemoteAction::Back),
-            "home" => Ok(RemoteAction::Home),
-            "games" => Ok(RemoteAction::Games),
-            "streaming" => Ok(RemoteAction::Streaming),
-            "media" => Ok(RemoteAction::Media),
-            "video" => Ok(RemoteAction::Video),
-            "play_pause" => Ok(RemoteAction::PlayPause),
-            "volume_down" => Ok(RemoteAction::VolumeDown),
-            "volume_up" => Ok(RemoteAction::VolumeUp),
-            other => Err(serde::de::Error::unknown_variant(
-                other,
-                &[
-                    "up",
-                    "down",
-                    "left",
-                    "right",
-                    "confirm",
-                    "back",
-                    "home",
-                    "games",
-                    "streaming",
-                    "media",
-                    "video",
-                    "search",
-                    "play_pause",
-                    "volume_down",
-                    "volume_up",
-                ],
-            )),
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "confirm" => Ok(Self::Confirm),
+            "back" => Ok(Self::Back),
+            "home" => Ok(Self::Home),
+            "games" => Ok(Self::Games),
+            "streaming" => Ok(Self::Streaming),
+            "media" => Ok(Self::Media),
+            "video" => Ok(Self::Video),
+            "play_pause" => Ok(Self::PlayPause),
+            "volume_down" => Ok(Self::VolumeDown),
+            "volume_up" => Ok(Self::VolumeUp),
+            _ => Err("unknown action"),
         }
     }
 }
@@ -442,17 +420,6 @@ async fn control(
         "请在电视上打开 BigScreen TV 对应页面。",
     );
     let failed = (StatusCode::INTERNAL_SERVER_ERROR, "电视暂时无法执行操作。");
-
-    {
-        let remote = app.state::<MobileRemote>();
-        let session = remote.0.lock().map_err(|_| failed)?;
-        if !session
-            .as_ref()
-            .is_some_and(|session| session.is_active(&server.token))
-        {
-            return Err((StatusCode::UNAUTHORIZED, "遥控会话已结束。"));
-        }
-    }
 
     if let Search { query } = &mut action {
         *query = query.trim().to_owned();

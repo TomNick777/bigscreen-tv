@@ -415,7 +415,6 @@ pub(crate) fn cached_scan(
     Ok(snapshot)
 }
 
-#[allow(dead_code)]
 pub(crate) fn invalidate_scan_cache(share_id: Option<&str>) {
     if let Ok(mut guard) = SCAN_CACHE.lock() {
         match share_id {
@@ -605,6 +604,15 @@ async fn probe_video(path: &std::ffi::OsStr) -> Option<VideoSize> {
     VideoSize::new(size.width, size.height)
 }
 
+fn cache_probe(path: String, size: Option<VideoSize>) {
+    if let Ok(mut cache) = PROBE_CACHE.lock() {
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(path, size);
+    }
+}
+
 #[tauri::command]
 pub async fn probe_file_video(
     path: String,
@@ -618,12 +626,7 @@ pub async fn probe_file_video(
     }
     let filename_fallback = resolution_from_filename(&path);
     if FFPROBE_AVAILABLE.get() == Some(&false) {
-        if let Ok(mut cache) = PROBE_CACHE.lock() {
-            if cache.len() > 4096 {
-                cache.clear();
-            }
-            cache.insert(path, filename_fallback);
-        }
+        cache_probe(path, filename_fallback);
         return Ok(filename_fallback);
     }
     let _permit = VIDEO_PROCESSES.acquire().await.map_err(|e| e.to_string())?;
@@ -653,12 +656,7 @@ pub async fn probe_file_video(
         }
     };
     let result = probed.or(filename_fallback);
-    if let Ok(mut cache) = PROBE_CACHE.lock() {
-        if cache.len() > 4096 {
-            cache.clear();
-        }
-        cache.insert(path, result);
-    }
+    cache_probe(path, result);
     Ok(result)
 }
 

@@ -280,52 +280,53 @@ export function HomeView({
   const secondaryRows = rows.filter(r => r !== primaryRow);
 
   let index = 0;
-  if (homeLayout === "shelves") {
-    return (
-      <div className="home-shelves">
-        {rows.map(row => (
-          <section key={row.title}>
-            <h2 className="tv-section-title">{row.title}</h2>
-            {row.cards.length ? (
-              <div className="home-shelf" data-tv-horizontal-row="">
-                {row.cards.map(card => {
-                  const idx = index++;
-                  return (
-                    <button
-                      key={card.key}
-                      type="button"
-                      data-tv-idx={idx}
-                      className={`tv-card ps5-tile-card ${focusIndex === idx ? "focused" : ""}`}
-                      onMouseEnter={() => {
-                        onFocus(idx);
-                        onBackdropChange(card.item?.backdrop_url || card.cover);
-                      }}
-                      onClick={card.open}
-                    >
-                      <div className="tv-card-media">
-                        {card.item ? (
-                          <MediaPoster item={card.item} landscape />
-                        ) : card.cover ? (
-                          <img loading="lazy" decoding="async" src={card.cover} referrerPolicy="no-referrer" alt="" />
-                        ) : (
-                          <row.icon size={38} />
-                        )}
-                      </div>
-                      <div className="ps5-tile-overlay">
-                        <div className="tv-card-title">{card.title}</div>
-                        <div className="tv-card-meta">{card.label}</div>
-                      </div>
-                    </button>
-                  );
-                })}
+  const renderShelf = (row: (typeof rows)[number], extraClass = "") =>
+    row.cards.length ? (
+      <div className={`home-shelf${extraClass ? ` ${extraClass}` : ""}`} data-tv-horizontal-row="">
+        {row.cards.map(card => {
+          const idx = index++;
+          return (
+            <button
+              key={card.key}
+              type="button"
+              data-tv-idx={idx}
+              className={`tv-card ps5-tile-card ${focusIndex === idx ? "focused" : ""}`}
+              onMouseEnter={() => {
+                onFocus(idx);
+                onBackdropChange(card.item?.backdrop_url || card.cover);
+              }}
+              onClick={card.open}
+            >
+              <div className="tv-card-media">
+                {card.item ? (
+                  <MediaPoster item={card.item} landscape />
+                ) : card.cover ? (
+                  <img loading="lazy" decoding="async" src={card.cover} referrerPolicy="no-referrer" alt="" />
+                ) : (
+                  <row.icon size={38} />
+                )}
               </div>
-            ) : (
-              <p className="home-empty">{row.empty}</p>
-            )}
-          </section>
-        ))}
+              <div className="ps5-tile-overlay">
+                <div className="tv-card-title">{card.title}</div>
+                <div className="tv-card-meta">{card.label}</div>
+              </div>
+            </button>
+          );
+        })}
       </div>
+    ) : (
+      <p className="home-empty">{row.empty}</p>
     );
+
+  const renderSection = (row: (typeof rows)[number]) => (
+    <section key={row.title}>
+      <h2 className="tv-section-title">{row.title}</h2>
+      {renderShelf(row)}
+    </section>
+  );
+
+  if (homeLayout === "shelves") {
+    return <div className="home-shelves">{rows.map(renderSection)}</div>;
   }
 
   return (
@@ -333,42 +334,7 @@ export function HomeView({
       <section className="ps5-home-stage">
         <div>
           <div className="ps5-shelf-kicker">{primaryRow.title}</div>
-          {primaryRow.cards.length ? (
-            <div className="home-shelf ps5-top-shelf" data-tv-horizontal-row="">
-              {primaryRow.cards.map(card => {
-                const idx = index++;
-                return (
-                  <button
-                    key={card.key}
-                    type="button"
-                    data-tv-idx={idx}
-                    className={`tv-card ps5-tile-card ${focusIndex === idx ? "focused" : ""}`}
-                    onMouseEnter={() => {
-                      onFocus(idx);
-                      onBackdropChange(card.item?.backdrop_url || card.cover);
-                    }}
-                    onClick={card.open}
-                  >
-                    <div className="tv-card-media">
-                      {card.item ? (
-                        <MediaPoster item={card.item} landscape />
-                      ) : card.cover ? (
-                        <img loading="lazy" decoding="async" src={card.cover} referrerPolicy="no-referrer" alt="" />
-                      ) : (
-                        <primaryRow.icon size={38} />
-                      )}
-                    </div>
-                    <div className="ps5-tile-overlay">
-                      <div className="tv-card-title">{card.title}</div>
-                      <div className="tv-card-meta">{card.label}</div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="home-empty">{primaryRow.empty}</p>
-          )}
+          {renderShelf(primaryRow, "ps5-top-shelf")}
         </div>
 
         {focusedCard && (
@@ -385,47 +351,7 @@ export function HomeView({
         )}
       </section>
 
-      {secondaryRows.map(row => (
-        <section key={row.title}>
-          <h2 className="tv-section-title">{row.title}</h2>
-          {row.cards.length ? (
-            <div className="home-shelf" data-tv-horizontal-row="">
-              {row.cards.map(card => {
-                const idx = index++;
-                return (
-                  <button
-                    key={card.key}
-                    type="button"
-                    data-tv-idx={idx}
-                    className={`tv-card ps5-tile-card ${focusIndex === idx ? "focused" : ""}`}
-                    onMouseEnter={() => {
-                      onFocus(idx);
-                      onBackdropChange(card.item?.backdrop_url || card.cover);
-                    }}
-                    onClick={card.open}
-                  >
-                    <div className="tv-card-media">
-                      {card.item ? (
-                        <MediaPoster item={card.item} landscape />
-                      ) : card.cover ? (
-                        <img loading="lazy" decoding="async" src={card.cover} referrerPolicy="no-referrer" alt="" />
-                      ) : (
-                        <row.icon size={38} />
-                      )}
-                    </div>
-                    <div className="ps5-tile-overlay">
-                      <div className="tv-card-title">{card.title}</div>
-                      <div className="tv-card-meta">{card.label}</div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="home-empty">{row.empty}</p>
-          )}
-        </section>
-      ))}
+      {secondaryRows.map(renderSection)}
     </div>
   );
 }

@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'AcceptanceCommon.ps1')
 $report = [ordered]@{
     schema    = 1
     result    = 'FAIL'
@@ -26,129 +27,6 @@ $dirA = $null
 $dirB = $null
 $mutex = $null
 $owned = $false
-
-function Skip-Run($reason) {
-    throw [OperationCanceledException]::new($reason)
-}
-
-function Invoke-NodeApi {
-    param(
-        [int]$Port,
-        [string]$Token,
-        [string]$Method,
-        [string]$Path,
-        $Body = $null,
-        [int]$TimeoutSec = 30
-    )
-    $uri = "http://127.0.0.1:$Port$Path"
-    $headers = @{ Authorization = "Bearer $Token" }
-    $params = @{
-        Uri             = $uri
-        Method          = $Method
-        Headers         = $headers
-        TimeoutSec      = $TimeoutSec
-        UseBasicParsing = $true
-    }
-    if ($null -ne $Body) {
-        $params.ContentType = 'application/json; charset=utf-8'
-        $params.Body = ($Body | ConvertTo-Json -Depth 6 -Compress)
-    }
-    try {
-        return Invoke-RestMethod @params
-    } catch {
-        $detail = $_.ErrorDetails.Message
-        if ($detail) {
-            throw "$Method $Path failed: $detail"
-        }
-        throw
-    }
-}
-
-function Capture-WindowFrame {
-    param(
-        [IntPtr]$Hwnd,
-        [Drawing.Rectangle]$Region,
-        [string]$OutPath,
-        [Diagnostics.Stopwatch]$Clock
-    )
-    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    $left = [Math]::Max($vs.Left, $Region.Left)
-    $top = [Math]::Max($vs.Top, $Region.Top)
-    $right = [Math]::Min($vs.Right, $Region.Right)
-    $bottom = [Math]::Min($vs.Bottom, $Region.Bottom)
-    $w = $right - $left
-    $h = $bottom - $top
-    if ($w -lt 160 -or $h -lt 90) {
-        throw "Moonlight window bounds too small or offscreen: ${w}x${h}"
-    }
-    $bmp = New-Object System.Drawing.Bitmap($w, $h)
-    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
-    try {
-        $copied = $false
-        $lastErr = $null
-        for ($attempt = 0; $attempt -lt 4; $attempt++) {
-            try {
-                $gfx.CopyFromScreen($left, $top, 0, 0, (New-Object System.Drawing.Size($w, $h)))
-                $copied = $true
-                break
-            } catch {
-                $lastErr = $_
-                Start-Sleep -Milliseconds 500
-            }
-        }
-        if (!$copied) {
-            $hdc = $gfx.GetHdc()
-            try {
-                $copied = [AcceptanceStreaming]::PrintWindow($Hwnd, $hdc, 2)
-            } finally {
-                $gfx.ReleaseHdc($hdc)
-            }
-        }
-        if (!$copied) {
-            if ($lastErr) { throw $lastErr }
-            throw 'Failed to capture Moonlight window frame'
-        }
-        $capturedAtMs = $Clock.ElapsedMilliseconds
-        $stepX = [Math]::Max(1, [int]($w / 64))
-        $stepY = [Math]::Max(1, [int]($h / 36))
-        $total = 0
-        $markerSamples = 0
-        $nonBlack = 0
-        $lumaSum = 0.0
-        for ($y = 0; $y -lt $h; $y += $stepY) {
-            for ($x = 0; $x -lt $w; $x += $stepX) {
-                $px = $bmp.GetPixel($x, $y)
-                $total++
-                if ($x -lt $w / 2 -and $y -lt $h / 2 -and
-                    [Math]::Abs($px.R - $markerColor.R) -lt 32 -and
-                    [Math]::Abs($px.G - $markerColor.G) -lt 32 -and
-                    [Math]::Abs($px.B - $markerColor.B) -lt 32) { $markerSamples++ }
-                $maxCh = [Math]::Max($px.R, [Math]::Max($px.G, $px.B))
-                if ($maxCh -gt 12) { $nonBlack++ }
-                $lumaSum += (0.2126 * $px.R + 0.7152 * $px.G + 0.0722 * $px.B)
-            }
-        }
-        if ($OutPath) {
-            $parent = Split-Path -Parent $OutPath
-            if ($parent -and !(Test-Path -LiteralPath $parent)) {
-                New-Item -ItemType Directory -Path $parent -Force | Out-Null
-            }
-            $bmp.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Png)
-        }
-        return [ordered]@{
-            markerSamples  = $markerSamples
-            width          = $w
-            height         = $h
-            samples        = $total
-            nonBlackRatio  = [Math]::Round(($nonBlack / [Math]::Max(1, $total)), 4)
-            meanLuma       = [Math]::Round(($lumaSum / [Math]::Max(1, $total)), 2)
-            captured_at_ms = $capturedAtMs
-        }
-    } finally {
-        $gfx.Dispose()
-        $bmp.Dispose()
-    }
-}
 
 function Test-StreamFrames([string]$prefix = '', [int]$interruptedPid = 0, [int]$hostEnginePid = 0) {
     $f1Path = if ($ArtifactsDir) { Join-Path $ArtifactsDir "${prefix}frame1.png" } else { $null }
@@ -196,7 +74,7 @@ function Test-StreamFrames([string]$prefix = '', [int]$interruptedPid = 0, [int]
             if ($readyEvents.Count -ge $requiredWindows -and $stA.active_app.pid -and $stA.active_app.pid -ne $interruptedPid) {
                 if ($null -eq $windowReadyMs) { $windowReadyMs = $sw.ElapsedMilliseconds }
                 $moonlightPid = [int]$stA.active_app.pid
-                $moonlightHwnd = [AcceptanceStreaming]::FindVisibleWindowByPid([uint32]$moonlightPid)
+                $moonlightHwnd = [AcceptanceWin32]::FindVisibleStreamWindow([uint32]$moonlightPid)
                 if ($moonlightHwnd -ne [IntPtr]::Zero) { break }
             }
             [Windows.Forms.Application]::DoEvents()
@@ -219,7 +97,7 @@ function Test-StreamFrames([string]$prefix = '', [int]$interruptedPid = 0, [int]
         $h = [int]($screen.Height / 2)
         $topmost = [IntPtr](-1)
         $noActivate = 0x10
-        if (![AcceptanceStreaming]::SetWindowPos($moonlightHwnd, $topmost, $screen.Right-$w, $screen.Bottom-$h, $w, $h, $noActivate)) {
+        if (![AcceptanceWin32]::SetWindowPos($moonlightHwnd, $topmost, $screen.Right-$w, $screen.Bottom-$h, $w, $h, $noActivate)) {
             throw 'Unable to position the Moonlight receiver for loopback verification'
         }
         $frames = foreach ($index in 1,2) {
@@ -234,8 +112,8 @@ function Test-StreamFrames([string]$prefix = '', [int]$interruptedPid = 0, [int]
             $paintColor = $markerColor
             do {
                 [Windows.Forms.Application]::DoEvents()
-                $rect = New-Object AcceptanceStreaming+RECT
-                if (![AcceptanceStreaming]::GetWindowRect($moonlightHwnd, [ref]$rect)) { throw 'Moonlight window disappeared' }
+                $rect = New-Object AcceptanceWin32+RECT
+                if (![AcceptanceWin32]::GetWindowRect($moonlightHwnd, [ref]$rect)) { throw 'Moonlight window disappeared' }
                 $receiver = [Drawing.Rectangle]::FromLTRB($rect.Left,$rect.Top,$rect.Right,$rect.Bottom)
                 $overlaps = $false
                 foreach ($form in $markers) {
@@ -243,21 +121,21 @@ function Test-StreamFrames([string]$prefix = '', [int]$interruptedPid = 0, [int]
                 }
                 if ($overlaps) {
                     # Moonlight can apply its fullscreen geometry after window_ready.
-                    if (![AcceptanceStreaming]::SetWindowPos($moonlightHwnd, $topmost, $screen.Right-$w, $screen.Bottom-$h, $w, $h, $noActivate)) {
+                    if (![AcceptanceWin32]::SetWindowPos($moonlightHwnd, $topmost, $screen.Right-$w, $screen.Bottom-$h, $w, $h, $noActivate)) {
                         throw 'Unable to reposition the Moonlight receiver'
                     }
                 } else {
                     # A fullscreen transition can cover the markers after the
                     # window moves. Restore their topmost position before sampling.
                     foreach ($form in $markers) {
-                        if (![AcceptanceStreaming]::SetWindowPos($form.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)) {
+                        if (![AcceptanceWin32]::SetWindowPos($form.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x13)) {
                             throw 'Unable to position the loopback source marker'
                         }
                         $form.BackColor = $paintColor
                         $form.Refresh()
                     }
                     $out = if ($index -eq 1) { $f1Path } else { $f2Path }
-                    $frame = Capture-WindowFrame -Hwnd $moonlightHwnd -Region $receiver -OutPath $out -Clock $sw
+                    $frame = Capture-WindowFrame -Hwnd $moonlightHwnd -Region $receiver -OutPath $out -MarkerColor $markerColor -Clock $sw
                     if ($frame.markerSamples -ge 12) { break }
                     # Desktop duplication can wait for changed pixels when the
                     # same session resumes. Vary the paint within the color match.
@@ -326,21 +204,7 @@ function Assert-StreamDenied([string]$reason) {
 try {
     if (!$IsWindows) { Skip-Run 'Windows desktop required' }
 
-    if (!$Exe) {
-        $repoExe = Join-Path $PSScriptRoot '..\src-tauri\target\release\bigscreen-tv.exe'
-        if (Test-Path -LiteralPath $repoExe) {
-            $Exe = (Resolve-Path -LiteralPath $repoExe).Path
-        } else {
-            $shell = New-Object -ComObject WScript.Shell
-            $targets = @(foreach ($scope in 'DesktopDirectory', 'CommonDesktopDirectory') {
-                $link = Join-Path ([Environment]::GetFolderPath($scope)) 'BigScreen TV.lnk'
-                if (Test-Path -LiteralPath $link) { $shell.CreateShortcut($link).TargetPath }
-            })
-            $targets = @($targets | Sort-Object -Unique)
-            if ($targets.Count -ne 1) { throw 'Specify -Exe to resolve missing or ambiguous BigScreen binary' }
-            $Exe = $targets[0]
-        }
-    }
+    $Exe = Resolve-BigScreenExe -Exe $Exe -PreferRepo
     $file = Get-Item -LiteralPath $Exe
     $report.phases[$phase] = 'PASS'
 
@@ -350,80 +214,10 @@ try {
         Skip-Run 'Binary predates isolated streaming acceptance'
     }
 
-    Add-Type -AssemblyName System.Drawing
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -TypeDefinition @"
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class AcceptanceStreaming {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-
-    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
-
-    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-    [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint tid);
-    [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint f, bool i, uint access);
-    [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desk);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr d, int i, StringBuilder b, int n, out int used);
-    [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformation(IntPtr server, int id, int info, out IntPtr data, out int bytes);
-    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
-    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int capacity);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
-    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
-    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
-    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
-
-    static bool IsDefaultDesktop(IntPtr desk) {
-        if (desk == IntPtr.Zero) return false;
-        var name = new StringBuilder(128); int used;
-        return GetUserObjectInformation(desk, 2, name, 256, out used) && name.ToString() == "Default";
-    }
-
-    public static bool Interactive(int session) {
-        IntPtr state; int size;
-        if (session == 0 || !WTSQuerySessionInformation(IntPtr.Zero, session, 8, out state, out size)) return false;
-        try { if (size < 4 || Marshal.ReadInt32(state) != 0) return false; } finally { WTSFreeMemory(state); }
-        if (!IsDefaultDesktop(GetThreadDesktop(GetCurrentThreadId()))) return false;
-        IntPtr desk = OpenInputDesktop(0, false, 1);
-        if (desk == IntPtr.Zero) return false;
-        try {
-            return IsDefaultDesktop(desk);
-        } finally { CloseDesktop(desk); }
-    }
-
-    public static IntPtr FindVisibleWindowByPid(uint targetPid) {
-        IntPtr found = IntPtr.Zero;
-        EnumWindows((hwnd, lParam) => {
-            uint pid;
-            GetWindowThreadProcessId(hwnd, out pid);
-            if (pid == targetPid && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
-                var windowClass = new StringBuilder(64);
-                GetClassName(hwnd, windowClass, windowClass.Capacity);
-                RECT r;
-                // Moonlight's Qt window can stay visible while SDL creates the video surface.
-                if (windowClass.ToString() == "SDL_app" && GetWindowRect(hwnd, out r)
-                    && (r.Right - r.Left) >= 160 && (r.Bottom - r.Top) >= 90) {
-                    found = hwnd;
-                    return false;
-                }
-            }
-            return true;
-        }, IntPtr.Zero);
-        return found;
-    }
-}
-"@
+    Ensure-AcceptanceWin32 -WithForms
 
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    if (![AcceptanceStreaming]::Interactive($session)) { Skip-Run 'No unlocked active input desktop' }
+    if (![AcceptanceWin32]::Interactive($session)) { Skip-Run 'No unlocked active input desktop' }
 
     $mutex = [Threading.Mutex]::new($false, 'Local\BigScreenStreamingAcceptance')
     try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
@@ -449,49 +243,10 @@ public static class AcceptanceStreaming {
         }
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $dirA 'config.json') -Encoding utf8
 
-    $startNode = {
-        param($exeFile, $id, $dir)
-        $psi = [Diagnostics.ProcessStartInfo]::new($exeFile.FullName)
-        $psi.UseShellExecute = $false
-        # Moonlight uses portable settings when portable.dat exists in its working directory.
-        [IO.File]::WriteAllText((Join-Path $dir 'portable.dat'), '')
-        $psi.WorkingDirectory = $dir
-        $psi.Environment['BIGSCREEN_ACCEPTANCE_ISOLATED_V1'] = $id
-        $psi.Environment['BIGSCREEN_ACCEPTANCE_STREAMING_V1'] = '1'
-        $psi.Environment['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $dir 'webview'
-        return [Diagnostics.Process]::Start($psi)
-    }
-
-    $waitReady = {
-        param($child, $dir, $label)
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $readyPath = Join-Path $dir 'ready.json'
-        $ctrlPath = Join-Path $dir 'control.json'
-        while ($true) {
-            if ($child.HasExited) { throw "$label exited prematurely ($($child.ExitCode))" }
-            $hasReady = Test-Path -LiteralPath $readyPath
-            $hasCtrl = Test-Path -LiteralPath $ctrlPath
-            $peerPort = 0
-            if ($hasReady -and $hasCtrl) {
-                $ready = Get-Content -LiteralPath $readyPath -Raw | ConvertFrom-Json
-                $ctrl = Get-Content -LiteralPath $ctrlPath -Raw | ConvertFrom-Json
-                $status = Invoke-NodeApi -Port $ctrl.port -Token $ctrl.token -Method 'GET' -Path '/control/v1/status'
-                $peerPort = [int]$status.local_peer.port
-                if ($peerPort -gt 0) {
-                    return [ordered]@{ ready = $ready; ctrl = $ctrl; status = $status }
-                }
-            }
-            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                throw "$label did not become ready in time (ready=$hasReady, ctrl=$hasCtrl, peerPort=$peerPort)"
-            }
-            Start-Sleep -Milliseconds 150
-        }
-    }
-
-    $childB = & $startNode $file $idB $dirB
-    $nodeB = & $waitReady $childB $dirB 'Node B (Host)'
-    $childA = & $startNode $file $idA $dirA
-    $nodeA = & $waitReady $childA $dirA 'Node A (Client)'
+    $childB = Start-IsolatedNode -ExeFile $file -RunId $idB -Dir $dirB -Streaming
+    $nodeB = Wait-LocalNodeReady -Child $childB -Dir $dirB -Label 'Node B (Host)' -TimeoutSeconds $TimeoutSeconds
+    $childA = Start-IsolatedNode -ExeFile $file -RunId $idA -Dir $dirA -Streaming
+    $nodeA = Wait-LocalNodeReady -Child $childA -Dir $dirA -Label 'Node A (Client)' -TimeoutSeconds $TimeoutSeconds
     $portA = [int]$nodeA.ctrl.port; $tokA = [string]$nodeA.ctrl.token
     $portB = [int]$nodeB.ctrl.port; $tokB = [string]$nodeB.ctrl.token
     $hostNameB = "BigScreen-Loopback-$($idB.Substring(0, 6))"
@@ -501,41 +256,7 @@ public static class AcceptanceStreaming {
     $report.phases[$phase] = 'PASS'
 
     $phase = 'trust'
-    $trustReq = Invoke-NodeApi -Port $portA -Token $tokA -Method 'POST' -Path '/control/v1/trust/request' -Body @{
-        node_id     = $nodeIdB
-        device_name = $hostNameB
-        ip          = '127.0.0.1'
-        port        = $peerPortB
-    }
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $reqId = [string]$trustReq.request_id
-    $foundReq = $false
-    while ($sw.Elapsed.TotalSeconds -lt 15) {
-        $stB = Invoke-NodeApi -Port $portB -Token $tokB -Method 'GET' -Path '/control/v1/status'
-        if ($stB.pending_trust | Where-Object { $_.request_id -eq $reqId }) {
-            $foundReq = $true
-            break
-        }
-        Start-Sleep -Milliseconds 150
-    }
-    if (!$foundReq) { throw 'Node B did not receive trust request' }
-
-    $null = Invoke-NodeApi -Port $portB -Token $tokB -Method 'POST' -Path '/control/v1/trust/respond' -Body @{
-        request_id = $reqId
-        accept     = $true
-    }
-    $sw.Restart()
-    $trusted = $false
-    while ($sw.Elapsed.TotalSeconds -lt 15) {
-        $stA = Invoke-NodeApi -Port $portA -Token $tokA -Method 'GET' -Path '/control/v1/status'
-        $peerB = $stA.peers | Where-Object { $_.node_id -eq $nodeIdB } | Select-Object -First 1
-        if ($peerB -and $peerB.trusted) {
-            $trusted = $true
-            break
-        }
-        Start-Sleep -Milliseconds 250
-    }
-    if (!$trusted) { throw 'Node A did not finalize mutual trust with Node B' }
+    Complete-MutualTrust -PortA $portA -TokA $tokA -PortB $portB -TokB $tokB -NodeIdB $nodeIdB -HostNameB $hostNameB -HostIpB '127.0.0.1' -PeerPortB $peerPortB
     $report.phases[$phase] = 'PASS'
 
     $phase = 'directionalGuard'
@@ -552,10 +273,7 @@ public static class AcceptanceStreaming {
     $report.phases[$phase] = 'PASS'
 
     $phase = 'configSync'
-    $null = Invoke-NodeApi -Port $portB -Token $tokB -Method 'POST' -Path '/control/v1/config/theme' -Body @{ theme = 'liquid-glass' }
-    $null = Invoke-NodeApi -Port $portA -Token $tokA -Method 'POST' -Path '/control/v1/config/sync' -Body @{ node_id = $nodeIdB }
-    $stA = Invoke-NodeApi -Port $portA -Token $tokA -Method 'GET' -Path '/control/v1/status'
-    if ($stA.theme -ne 'liquid-glass') { throw "Expected synced theme 'liquid-glass', got '$($stA.theme)'" }
+    Assert-ConfigSyncTheme -PortA $portA -TokA $tokA -PortB $portB -TokB $tokB -NodeIdB $nodeIdB
     $report.phases[$phase] = 'PASS'
 
     $phase = 'hostEngine'
@@ -583,7 +301,7 @@ public static class AcceptanceStreaming {
         request_id = $streamRequest.request_id
         accept = $true
     }
-    $sw.Restart()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     do {
         $stA = Invoke-NodeApi -Port $portA -Token $tokA -Method GET -Path '/control/v1/status'
         $peerB = $stA.peers | Where-Object { $_.node_id -eq $nodeIdB }
@@ -599,8 +317,7 @@ public static class AcceptanceStreaming {
         try {
             $null = Invoke-NodeApi -Port $pair.port -Token $pair.token -Method POST -Path '/control/v1/config/sync' -Body @{ node_id = $pair.node }
         } catch {
-            $detail = $_.Exception.Message -replace '(?s)^[^{]*', ''
-            if (($detail | ConvertFrom-Json -ErrorAction Stop).error -notlike '*尚未允许共享配置') { throw }
+            if ($_.Exception.Message -notlike '*尚未允许共享配置*') { throw }
             $blocked = $true
         }
         if (!$blocked) { throw 'Streaming-only approval allowed shared config sync' }
@@ -652,7 +369,7 @@ public static class AcceptanceStreaming {
 
     if ($MeasureInput) {
         $phase = 'inputToVideo'
-        $receiver = [AcceptanceStreaming]::FindVisibleWindowByPid([uint32]$first.pid)
+        $receiver = [AcceptanceWin32]::FindVisibleStreamWindow([uint32]$first.pid)
         $inputProbe = Join-Path $PSScriptRoot 'measure-streaming-input.ps1'
         $inputResult = & $inputProbe -Loopback -WindowHandle $receiver.ToInt64() -Samples 16 | ConvertFrom-Json
         $report.evidence.input_to_video = $inputResult
@@ -706,8 +423,8 @@ public static class AcceptanceStreaming {
     $report.phases[$phase] = 'PASS'
 
     $phase = 'teardown'
-    $null = [AcceptanceStreaming]::PostMessage([IntPtr]([long]$nodeA.ready.hwnd), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
-    $null = [AcceptanceStreaming]::PostMessage([IntPtr]([long]$nodeB.ready.hwnd), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = [AcceptanceWin32]::PostMessage([IntPtr]([long]$nodeA.ready.hwnd), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = [AcceptanceWin32]::PostMessage([IntPtr]([long]$nodeB.ready.hwnd), 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
     if (!$childA.WaitForExit($TimeoutSeconds * 1000) -or $childA.ExitCode -ne 0) {
         throw "Node A failed to exit cleanly ($($childA.ExitCode))"
     }
@@ -745,16 +462,7 @@ public static class AcceptanceStreaming {
                 $report.forcedCleanup = $true
             }
         }
-        foreach ($d in @($dirA, $dirB)) {
-            if ($d -and [IO.Directory]::Exists($d)) {
-                for ($attempt = 0; $attempt -lt 20; $attempt++) {
-                    try { [IO.Directory]::Delete($d, $true); break } catch [IO.IOException] {
-                        if ($attempt -eq 19) { break }
-                        Start-Sleep -Milliseconds 200
-                    }
-                }
-            }
-        }
+        foreach ($d in @($dirA, $dirB)) { Remove-AcceptanceDir -Path $d }
     } catch {
         $report.result = 'FAIL'
         $report.cleanupError = $_.Exception.Message

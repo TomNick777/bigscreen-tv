@@ -388,6 +388,23 @@ pub async fn scan_steam_games(
     Ok(games)
 }
 
+fn normalize_custom_game_input(
+    app: &AppHandle,
+    name: String,
+    exe_path: String,
+    args: Option<CustomGameArgsInput>,
+    cover_url: Option<String>,
+) -> Result<(String, String, Option<String>, Option<String>), String> {
+    let name = name.trim().to_string();
+    let exe_path = exe_path.trim().to_string();
+    if name.is_empty() || exe_path.is_empty() {
+        return Err("游戏名称和可执行文件路径不能为空".into());
+    }
+    let cover_url = normalize_opt_string(cover_url);
+    allow_local_cover_asset(app, cover_url.as_deref());
+    Ok((name, exe_path, args.and_then(CustomGameArgsInput::into_normalized), cover_url))
+}
+
 #[tauri::command]
 pub fn add_custom_game(
     app: AppHandle,
@@ -397,13 +414,8 @@ pub fn add_custom_game(
     cover_url: Option<String>,
     cfg_state: State<'_, ConfigState>,
 ) -> Result<CustomGame, String> {
-    let name = name.trim().to_string();
-    let exe_path = exe_path.trim().to_string();
-    if name.is_empty() || exe_path.is_empty() {
-        return Err("游戏名称和可执行文件路径不能为空".into());
-    }
-    let cover_url = normalize_opt_string(cover_url);
-    allow_local_cover_asset(&app, cover_url.as_deref());
+    let (name, exe_path, args, cover_url) =
+        normalize_custom_game_input(&app, name, exe_path, args, cover_url)?;
     let game = CustomGame {
         id: format!(
             "custom_{}",
@@ -414,7 +426,7 @@ pub fn add_custom_game(
         ),
         name,
         exe_path,
-        args: args.and_then(CustomGameArgsInput::into_normalized),
+        args,
         cover_url,
     };
     {
@@ -436,13 +448,8 @@ pub fn update_custom_game(
     cover_url: Option<String>,
     cfg_state: State<'_, ConfigState>,
 ) -> Result<CustomGame, String> {
-    let name = name.trim().to_string();
-    let exe_path = exe_path.trim().to_string();
-    if name.is_empty() || exe_path.is_empty() {
-        return Err("游戏名称和可执行文件路径不能为空".into());
-    }
-    let cover_url = normalize_opt_string(cover_url);
-    allow_local_cover_asset(&app, cover_url.as_deref());
+    let (name, exe_path, args, cover_url) =
+        normalize_custom_game_input(&app, name, exe_path, args, cover_url)?;
     let updated = {
         let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
         let target = cfg
@@ -452,7 +459,7 @@ pub fn update_custom_game(
             .ok_or_else(|| "未找到该自定义游戏".to_string())?;
         target.name = name;
         target.exe_path = exe_path;
-        target.args = args.and_then(CustomGameArgsInput::into_normalized);
+        target.args = args;
         target.cover_url = cover_url;
         let snapshot = target.clone();
         save_config_to_disk(&cfg)?;
@@ -537,7 +544,7 @@ pub fn launch_game(
     tracker: State<'_, ProcessTracker>,
     gamepad: State<'_, GamepadState>,
 ) -> Result<(), String> {
-    if source == "steam" || launch_target.starts_with("steam://") {
+    let active = if source == "steam" || launch_target.starts_with("steam://") {
         let app_id = launch_target
             .strip_prefix("steam://rungameid/")
             .and_then(|id| id.parse::<u32>().ok())
@@ -547,35 +554,21 @@ pub fn launch_game(
             .args(["-applaunch", &app_id.to_string()])
             .spawn()
             .map_err(|e| format!("无法启动 Steam 游戏：{e}"))?;
-        let mut g = tracker.active.lock().map_err(|e| e.to_string())?;
-        *g = Some(ActiveAppInfo {
+        ActiveAppInfo {
             name,
             kind: "steam".to_string(),
             pid: None,
-            steam: Some(SteamSession {
-                app_id,
-                launched_at: Instant::now(),
-                seen_running: false,
-            }),
-        });
-        if let Ok(mut mode) = gamepad.mode.lock() {
-            *mode = InputMode::PassThrough;
+            steam: Some(SteamSession { app_id, launched_at: Instant::now(), seen_running: false }),
         }
-        return Ok(());
-    }
+    } else {
+        validate_custom_executable(&launch_target)?;
+        let child = custom_game_command(&launch_target, args.as_deref())
+            .spawn()
+            .map_err(|e| format!("无法启动游戏 {launch_target}：{e}"))?;
+        ActiveAppInfo { name, kind: "external".to_string(), pid: Some(child.id()), steam: None }
+    };
 
-    validate_custom_executable(&launch_target)?;
-    let child = custom_game_command(&launch_target, args.as_deref())
-        .spawn()
-        .map_err(|e| format!("无法启动游戏 {launch_target}：{e}"))?;
-
-    let mut g = tracker.active.lock().map_err(|e| e.to_string())?;
-    *g = Some(ActiveAppInfo {
-        name,
-        kind: "external".to_string(),
-        pid: Some(child.id()),
-        steam: None,
-    });
+    *tracker.active.lock().map_err(|e| e.to_string())? = Some(active);
     if let Ok(mut mode) = gamepad.mode.lock() {
         *mode = InputMode::PassThrough;
     }

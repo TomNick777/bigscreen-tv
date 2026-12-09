@@ -297,7 +297,7 @@ mod win_impl {
         Ok(())
     }
 
-    pub fn get_master_volume() -> Result<f32, String> {
+    fn default_audio_volume() -> Result<IAudioEndpointVolume, String> {
         init_com();
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -306,27 +306,19 @@ mod win_impl {
             let dev = enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
                 .map_err(|e| e.to_string())?;
-            let vol: IAudioEndpointVolume = dev
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| e.to_string())?;
-            vol.GetMasterVolumeLevelScalar().map_err(|e| e.to_string())
+            dev.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())
         }
     }
 
+    pub fn get_master_volume() -> Result<f32, String> {
+        let vol = default_audio_volume()?;
+        unsafe { vol.GetMasterVolumeLevelScalar().map_err(|e| e.to_string()) }
+    }
+
     pub fn set_master_volume(level: f32) -> Result<(), String> {
-        init_com();
-        let clamped = level.clamp(0.0, 1.0);
+        let vol = default_audio_volume()?;
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|e| e.to_string())?;
-            let dev = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| e.to_string())?;
-            let vol: IAudioEndpointVolume = dev
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| e.to_string())?;
-            vol.SetMasterVolumeLevelScalar(clamped, std::ptr::null())
+            vol.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null())
                 .map_err(|e| e.to_string())
         }
     }
@@ -634,11 +626,17 @@ pub fn adjust_master_volume(delta: f32) -> Result<(), String> {
     win_impl::set_master_volume((current + delta).clamp(0.0, 1.0))
 }
 
+fn prepare_power_exit(app: &AppHandle, stop_host: bool) {
+    if stop_host {
+        crate::host_engine::stop_managed_blocking(app);
+    }
+    crate::media_player::remember_before_exit(app);
+    restore_environment_on_exit(app);
+}
+
 #[tauri::command]
 pub fn exit_to_desktop(app: AppHandle) {
-    crate::host_engine::stop_managed_blocking(&app);
-    crate::media_player::remember_before_exit(&app);
-    restore_environment_on_exit(&app);
+    prepare_power_exit(&app, true);
     app.exit(0);
 }
 
@@ -669,16 +667,13 @@ pub fn hide_to_tray(app: AppHandle) {
 
 #[tauri::command]
 pub fn system_sleep(app: AppHandle) -> Result<(), String> {
-    crate::media_player::remember_before_exit(&app);
-    restore_environment_on_exit(&app);
+    prepare_power_exit(&app, false);
     win_impl::sleep_system()
 }
 
 #[tauri::command]
 pub fn system_shutdown(app: AppHandle) -> Result<(), String> {
-    crate::host_engine::stop_managed_blocking(&app);
-    crate::media_player::remember_before_exit(&app);
-    restore_environment_on_exit(&app);
+    prepare_power_exit(&app, true);
     win_impl::shutdown_system()
 }
 

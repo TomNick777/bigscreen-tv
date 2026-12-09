@@ -17,7 +17,6 @@ try {
   // The scanned link also works with storage disabled.
 }
 if (scannedToken) history.replaceState(null, "", location.pathname);
-document.documentElement.dataset.theme = "default";
 
 type Command =
   | RemoteNavigation
@@ -156,53 +155,50 @@ function RemotePage() {
       ) : (
         <>
           <nav className="mobile-remote-tabs" aria-label="电视页面">
-            <button type="button" className="tv-btn" onClick={() => send({ action: "home" })}>
-              <Home aria-hidden="true" />首页
-            </button>
-            <button type="button" className="tv-btn" onClick={() => send({ action: "games" })}>
-              <Gamepad2 aria-hidden="true" />游戏
-            </button>
-            <button type="button" className="tv-btn" onClick={() => send({ action: "streaming" })}>
-              <Wifi aria-hidden="true" />串流
-            </button>
-            <button type="button" className="tv-btn" onClick={() => send({ action: "media" })}>
-              <Film aria-hidden="true" />影视
-            </button>
-            <button type="button" className="tv-btn" onClick={() => send({ action: "video" })}>
-              <Tv aria-hidden="true" />视频
-            </button>
+            {([
+              ["home", "首页", Home],
+              ["games", "游戏", Gamepad2],
+              ["streaming", "串流", Wifi],
+              ["media", "影视", Film],
+              ["video", "视频", Tv],
+            ] as const).map(([action, label, Icon]) => (
+              <button key={action} type="button" className="tv-btn" onClick={() => send({ action })}>
+                <Icon aria-hidden="true" />{label}
+              </button>
+            ))}
           </nav>
           <div className="tv-panel mobile-remote-controls">
             <div className="mobile-remote-pad" role="group" aria-label="方向键">
-              <button type="button" className="tv-btn" data-direction="up" aria-label="上" onClick={() => send({ action: "up" })}>
-                <ChevronUp aria-hidden="true" />
-              </button>
-              <button type="button" className="tv-btn" data-direction="left" aria-label="左" onClick={() => send({ action: "left" })}>
-                <ChevronLeft aria-hidden="true" />
-              </button>
-              <button type="button" className="tv-btn primary" data-direction="confirm" onClick={() => send({ action: "confirm" })}>
-                确定
-              </button>
-              <button type="button" className="tv-btn" data-direction="right" aria-label="右" onClick={() => send({ action: "right" })}>
-                <ChevronRight aria-hidden="true" />
-              </button>
-              <button type="button" className="tv-btn" data-direction="down" aria-label="下" onClick={() => send({ action: "down" })}>
-                <ChevronDown aria-hidden="true" />
-              </button>
+              {([
+                ["up", "上", <ChevronUp aria-hidden="true" />],
+                ["left", "左", <ChevronLeft aria-hidden="true" />],
+                ["confirm", undefined, "确定"],
+                ["right", "右", <ChevronRight aria-hidden="true" />],
+                ["down", "下", <ChevronDown aria-hidden="true" />],
+              ] as const).map(([action, ariaLabel, content]) => (
+                <button
+                  key={action}
+                  type="button"
+                  className={action === "confirm" ? "tv-btn primary" : "tv-btn"}
+                  data-direction={action}
+                  aria-label={ariaLabel}
+                  onClick={() => send({ action })}
+                >
+                  {content}
+                </button>
+              ))}
             </div>
             <div className="mobile-remote-actions">
-              <button type="button" className="tv-btn" onClick={() => send({ action: "back" })}>
-                <ArrowLeft aria-hidden="true" />返回
-              </button>
-              <button type="button" className="tv-btn" onClick={() => send({ action: "play_pause" })}>
-                <Play aria-hidden="true" />播放 / 暂停
-              </button>
-              <button type="button" className="tv-btn" onClick={() => send({ action: "volume_down" })}>
-                <Volume1 aria-hidden="true" />音量 −
-              </button>
-              <button type="button" className="tv-btn" onClick={() => send({ action: "volume_up" })}>
-                <Volume2 aria-hidden="true" />音量 +
-              </button>
+              {([
+                ["back", "返回", ArrowLeft],
+                ["play_pause", "播放 / 暂停", Play],
+                ["volume_down", "音量 −", Volume1],
+                ["volume_up", "音量 +", Volume2],
+              ] as const).map(([action, label, Icon]) => (
+                <button key={action} type="button" className="tv-btn" onClick={() => send({ action })}>
+                  <Icon aria-hidden="true" />{label}
+                </button>
+              ))}
             </div>
           </div>
           <form className="mobile-remote-search" onSubmit={search}>

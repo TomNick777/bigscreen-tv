@@ -1,6 +1,6 @@
 import { gameKey, mediaKey, recordActivity } from "./utils/activity";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Download, Film, Gamepad2, Home, Monitor, Settings, Smartphone, Tv, Wifi } from "lucide-react";
+import { Download, Gamepad2, Monitor, Smartphone } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api, clearMediaLibraryCache, isTauriEnv } from "./api/tauri";
@@ -22,13 +22,43 @@ import { useMobileRemote } from "./views/MobilePairing";
 import { StreamingView } from "./views/StreamingView";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 
-const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
-  { id: "home", label: "首页", icon: <Home size={18} /> },
-  { id: "games", label: "游戏", icon: <Gamepad2 size={18} /> },
-  { id: "streaming", label: "串流", icon: <Wifi size={18} /> },
-  { id: "media", label: "影视", icon: <Film size={18} /> },
-  { id: "video", label: "在线视频", icon: <Tv size={18} /> },
-  { id: "settings", label: "设置", icon: <Settings size={18} /> },
+const TABS: { id: TabId; label: string }[] = [
+  { id: "home", label: "首页" },
+  { id: "games", label: "游戏" },
+  { id: "streaming", label: "串流" },
+  { id: "media", label: "影视" },
+  { id: "video", label: "在线视频" },
+  { id: "settings", label: "设置" },
+];
+
+const SHORTCUT_ROWS: [string, string][] = [
+  ["方向键 / WASD", "移动焦点"],
+  ["Enter / 空格 / 左键", "确认 / 启动"],
+  ["Esc / Backspace / 侧键返回", "返回上一级 / 回首页"],
+  ["Q / E 或 1 - 6", "切换主页面 / 点击顶部导航"],
+  ["[ / ]", "切换页内栏目 / 点击栏目"],
+  ["/ 或 Ctrl+F", "聚焦页面搜索框"],
+  ["F1 / M", "呼出或关闭控制中心"],
+  ["?", "打开或关闭快捷键说明"],
+  ["B 站播放页 Esc / 左上角按钮", "退出内嵌播放器返回主界面"],
+];
+
+const GAMEPAD_HINTS: [string, string, string?][] = [
+  ["A", "确认 / 启动", "tv-keycap-a"],
+  ["B", "返回", "tv-keycap-b"],
+  ["LB / RB", "切换页面"],
+  ["LT / RT", "切换页内栏目"],
+  ["Start / F1", "控制中心"],
+];
+
+const KEYBOARD_HINTS: [string, string, boolean?][] = [
+  ["方向键 / WASD", "移动"],
+  ["Enter / 点击", "确认"],
+  ["Q / E · 1-6", "切换页面"],
+  ["[ / ]", "切换栏目", true],
+  ["Esc", "返回"],
+  ["/", "搜索", true],
+  ["F1", "控制中心", true],
 ];
 const streamRetryIndex = 1000000;
 const streamDetailsIndex = streamRetryIndex + 1;
@@ -87,10 +117,6 @@ export const App: React.FC = () => {
       void subProgress.then(unlisten => unlisten());
     };
   }, [refreshWatchProgress]);
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = "default";
-  }, []);
 
   useEffect(() => {
     if (!config || !isTauriEnv()) return;
@@ -418,6 +444,12 @@ export const App: React.FC = () => {
       </div>
     );
   }
+  const streamFocusProps = (i: number) => ({
+    "data-tv-idx": i,
+    className: `tv-btn ${bodyFocusIdx === i ? "focused" : ""}`,
+    onMouseEnter: () => setBodyFocusIdx(i),
+    onFocus: () => setBodyFocusIdx(i),
+  });
   const playbackSource = playback && mediaSources(config).find(source => source.id === playback.sourceId);
 
   return (
@@ -495,19 +527,13 @@ export const App: React.FC = () => {
             {streamStatus.steps.length > 1 && <p className="stream-progress-path">{streamStatus.steps.join(" → ")}</p>}
             {streamFailed && streamLog && (
               <details className="stream-progress-details">
-                <summary data-tv-idx={streamDetailsIndex} tabIndex={0}
-                  className={`tv-btn ${bodyFocusIdx === streamDetailsIndex ? "focused" : ""}`}
-                  onMouseEnter={() => setBodyFocusIdx(streamDetailsIndex)}
-                  onFocus={() => setBodyFocusIdx(streamDetailsIndex)}>Moonlight 日志</summary>
+                <summary tabIndex={0} {...streamFocusProps(streamDetailsIndex)}>Moonlight 日志</summary>
                 <pre>{streamLog.replace(/\]$/, "").split(" | ").join("\n")}</pre>
               </details>
             )}
             <div className="tv-page-actions">
               {(streamStatus.cancelable || streamStatus.retry) && (
-                <button type="button" data-tv-idx={streamRetryIndex}
-                  className={`tv-btn ${bodyFocusIdx === streamRetryIndex ? "focused" : ""}`}
-                  onMouseEnter={() => setBodyFocusIdx(streamRetryIndex)}
-                  onFocus={() => setBodyFocusIdx(streamRetryIndex)}
+                <button type="button" {...streamFocusProps(streamRetryIndex)}
                   onClick={() => {
                     setBodyFocusIdx(0);
                     (streamStatus.retry ?? streaming.cancel)();
@@ -515,11 +541,10 @@ export const App: React.FC = () => {
                   {streamStatus.pending ? "取消连接" : "重试串流"}
                 </button>
               )}
-              {streamFailed && <button type="button" data-tv-idx={streamDismissIndex}
-                className={`tv-btn ${bodyFocusIdx === streamDismissIndex ? "focused" : ""}`}
-                onMouseEnter={() => setBodyFocusIdx(streamDismissIndex)}
-                onFocus={() => setBodyFocusIdx(streamDismissIndex)}
-                onClick={() => { setBodyFocusIdx(0); streaming.dismiss(); }}>关闭诊断</button>}
+              {streamFailed && (
+                <button type="button" {...streamFocusProps(streamDismissIndex)}
+                  onClick={() => { setBodyFocusIdx(0); streaming.dismiss(); }}>关闭诊断</button>
+              )}
             </div>
           </section>
         )}
@@ -712,15 +737,9 @@ export const App: React.FC = () => {
               </button>
             </div>
             <div className="shortcuts-grid">
-              <div className="shortcuts-row"><span className="tv-keycap">方向键 / WASD</span><span>移动焦点</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">Enter / 空格 / 左键</span><span>确认 / 启动</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">Esc / Backspace / 侧键返回</span><span>返回上一级 / 回首页</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">Q / E 或 1 - 6</span><span>切换主页面 / 点击顶部导航</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">[ / ]</span><span>切换页内栏目 / 点击栏目</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">/ 或 Ctrl+F</span><span>聚焦页面搜索框</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">F1 / M</span><span>呼出或关闭控制中心</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">?</span><span>打开或关闭快捷键说明</span></div>
-              <div className="shortcuts-row"><span className="tv-keycap">B 站播放页 Esc / 左上角按钮</span><span>退出内嵌播放器返回主界面</span></div>
+              {SHORTCUT_ROWS.map(([key, label]) => (
+                <div key={key} className="shortcuts-row"><span className="tv-keycap">{key}</span><span>{label}</span></div>
+              ))}
             </div>
           </div>
         </div>
@@ -728,25 +747,17 @@ export const App: React.FC = () => {
 
       <footer className="tv-footer">
         <div className="tv-hints">
-          {gamepadCount > 0 ? (
-            <>
-              <span className="tv-hint-item"><span className="tv-keycap tv-keycap-a">A</span> 确认 / 启动</span>
-              <span className="tv-hint-item"><span className="tv-keycap tv-keycap-b">B</span> 返回</span>
-              <span className="tv-hint-item"><span className="tv-keycap">LB / RB</span> 切换页面</span>
-              <span className="tv-hint-item"><span className="tv-keycap">LT / RT</span> 切换页内栏目</span>
-              <span className="tv-hint-item"><span className="tv-keycap">Start / F1</span> 控制中心</span>
-            </>
-          ) : (
-            <>
-              <span className="tv-hint-item"><span className="tv-keycap">方向键 / WASD</span> 移动</span>
-              <span className="tv-hint-item"><span className="tv-keycap">Enter / 点击</span> 确认</span>
-              <span className="tv-hint-item"><span className="tv-keycap">Q / E · 1-6</span> 切换页面</span>
-              <span className="tv-hint-item tv-hint-optional"><span className="tv-keycap">[ / ]</span> 切换栏目</span>
-              <span className="tv-hint-item"><span className="tv-keycap">Esc</span> 返回</span>
-              <span className="tv-hint-item tv-hint-optional"><span className="tv-keycap">/</span> 搜索</span>
-              <span className="tv-hint-item tv-hint-optional"><span className="tv-keycap">F1</span> 控制中心</span>
-            </>
-          )}
+          {gamepadCount > 0
+            ? GAMEPAD_HINTS.map(([key, label, extra]) => (
+                <span key={key} className="tv-hint-item">
+                  <span className={`tv-keycap${extra ? ` ${extra}` : ""}`}>{key}</span> {label}
+                </span>
+              ))
+            : KEYBOARD_HINTS.map(([key, label, optional]) => (
+                <span key={key} className={`tv-hint-item${optional ? " tv-hint-optional" : ""}`}>
+                  <span className="tv-keycap">{key}</span> {label}
+                </span>
+              ))}
         </div>
         <div style={{ display: "flex", gap: 10 }}>
           <button type="button" className="tv-btn" style={{ padding: "8px 16px", fontSize: 14 }} onClick={() => setShowShortcuts((s) => !s)}>

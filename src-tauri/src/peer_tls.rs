@@ -134,22 +134,10 @@ impl PeerIdentity {
         expected_fingerprint: &str,
         timeout: Duration,
     ) -> Result<reqwest::Client, String> {
-        ensure_crypto_provider();
-        let verifier = Arc::new(PinnedServerVerifier {
-            expected_fingerprint: expected_fingerprint.to_ascii_lowercase(),
-        });
-        let tls_config = rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(self.cert_chain(), self.private_key())
-            .map_err(|e| format!("构建客户端 mTLS 配置失败：{e}"))?;
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .use_preconfigured_tls(tls_config)
-            .build()
-            .map_err(|e| format!("创建安全 HTTP 客户端失败：{e}"))
+        let verifier = Arc::new(PeerServerVerifier::Pinned(
+            expected_fingerprint.to_ascii_lowercase(),
+        ));
+        Self::build_client(verifier, Some(self), timeout, "构建客户端 mTLS 配置失败")
     }
 
     pub fn build_tofu_client(
@@ -169,29 +157,35 @@ impl PeerIdentity {
         identity: Option<&Self>,
         timeout: Duration,
     ) -> Result<(reqwest::Client, Arc<Mutex<Option<String>>>), String> {
-        ensure_crypto_provider();
         let captured = Arc::new(Mutex::new(None));
-        let verifier = Arc::new(CaptureServerVerifier {
-            captured: captured.clone(),
-        });
-        let tls_config = rustls::ClientConfig::builder()
+        let verifier = Arc::new(PeerServerVerifier::Capture(captured.clone()));
+        let client = Self::build_client(verifier, identity, timeout, "构建邀请 mTLS 配置失败")?;
+        Ok((client, captured))
+    }
+
+    fn build_client(
+        verifier: Arc<dyn ServerCertVerifier>,
+        identity: Option<&Self>,
+        timeout: Duration,
+        tls_err_ctx: &str,
+    ) -> Result<reqwest::Client, String> {
+        ensure_crypto_provider();
+        let builder = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(verifier);
-        let tls_config = if let Some(identity) = identity {
-            tls_config
-                .with_client_auth_cert(identity.cert_chain(), identity.private_key())
-                .map_err(|e| format!("构建邀请 mTLS 配置失败：{e}"))?
-        } else {
-            tls_config.with_no_client_auth()
+        let tls_config = match identity {
+            Some(id) => builder
+                .with_client_auth_cert(id.cert_chain(), id.private_key())
+                .map_err(|e| format!("{tls_err_ctx}：{e}"))?,
+            None => builder.with_no_client_auth(),
         };
-        let client = reqwest::Client::builder()
+        reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .use_preconfigured_tls(tls_config)
             .build()
-            .map_err(|e| format!("创建安全 HTTP 客户端失败：{e}"))?;
-        Ok((client, captured))
+            .map_err(|e| format!("创建安全 HTTP 客户端失败：{e}"))
     }
 }
 
@@ -205,21 +199,17 @@ pub fn cert_fingerprint_hex(der: &[u8]) -> String {
     out
 }
 
+fn ring_verify_algs() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
+}
+
 #[derive(Debug)]
 struct OptionalSelfSignedClientVerifier;
 
 impl ClientCertVerifier for OptionalSelfSignedClientVerifier {
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
-    }
-
-    fn offer_client_auth(&self) -> bool {
-        true
-    }
-
-    fn client_auth_mandatory(&self) -> bool {
-        false
-    }
+    fn root_hint_subjects(&self) -> &[DistinguishedName] { &[] }
+    fn offer_client_auth(&self) -> bool { true }
+    fn client_auth_mandatory(&self) -> bool { false }
 
     fn verify_client_cert(
         &self,
@@ -239,12 +229,7 @@ impl ClientCertVerifier for OptionalSelfSignedClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_tls12_signature(message, cert, dss, &ring_verify_algs())
     }
 
     fn verify_tls13_signature(
@@ -253,27 +238,21 @@ impl ClientCertVerifier for OptionalSelfSignedClientVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_tls13_signature(message, cert, dss, &ring_verify_algs())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        ring_verify_algs().supported_schemes()
     }
 }
 
 #[derive(Debug)]
-struct PinnedServerVerifier {
-    expected_fingerprint: String,
+enum PeerServerVerifier {
+    Pinned(String),
+    Capture(Arc<Mutex<Option<String>>>),
 }
 
-impl ServerCertVerifier for PinnedServerVerifier {
+impl ServerCertVerifier for PeerServerVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -283,73 +262,21 @@ impl ServerCertVerifier for PinnedServerVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         let actual = cert_fingerprint_hex(end_entity.as_ref());
-        if actual != self.expected_fingerprint {
-            return Err(TlsError::General(
-                "peer TLS certificate fingerprint mismatch".into(),
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-#[derive(Debug)]
-struct CaptureServerVerifier {
-    captured: Arc<Mutex<Option<String>>>,
-}
-
-impl ServerCertVerifier for CaptureServerVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let actual = cert_fingerprint_hex(end_entity.as_ref());
-        let mut guard = self.captured.lock().unwrap();
-        if let Some(prev) = guard.as_ref() {
-            if prev != &actual {
-                return Err(TlsError::General(
-                    "peer TLS certificate changed during invite".into(),
-                ));
+        match self {
+            Self::Pinned(expected) if &actual != expected => {
+                return Err(TlsError::General("peer TLS certificate fingerprint mismatch".into()));
             }
-        } else {
-            *guard = Some(actual);
+            Self::Capture(captured) => {
+                let mut guard = captured.lock().unwrap();
+                if let Some(prev) = guard.as_ref() {
+                    if prev != &actual {
+                        return Err(TlsError::General("peer TLS certificate changed during invite".into()));
+                    }
+                } else {
+                    *guard = Some(actual);
+                }
+            }
+            Self::Pinned(_) => {}
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -360,12 +287,7 @@ impl ServerCertVerifier for CaptureServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_tls12_signature(message, cert, dss, &ring_verify_algs())
     }
 
     fn verify_tls13_signature(
@@ -374,18 +296,11 @@ impl ServerCertVerifier for CaptureServerVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        verify_tls13_signature(message, cert, dss, &ring_verify_algs())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        ring_verify_algs().supported_schemes()
     }
 }
 

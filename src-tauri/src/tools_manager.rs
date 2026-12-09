@@ -295,32 +295,17 @@ pub async fn download_tool(
     tool: String,
     cfg_state: State<'_, ConfigState>,
 ) -> Result<String, String> {
-    let (repos, target_exe): (&[&str], &str) = match tool.as_str() {
-        "moonlight" => (&["moonlight-stream/moonlight-qt"], "Moonlight.exe"),
+    let (repo, target_exe) = match tool.as_str() {
+        "moonlight" => ("moonlight-stream/moonlight-qt", "Moonlight.exe"),
         "apollo" => {
             return Err("请使用串流页的「一键完成本机准备」或从 github.com/ClassicOldSong/Apollo/releases 安装。".into())
         }
         _ => return Err(format!("Unsupported tool: {tool}")),
     };
 
-    let mut download_url = None;
-    let mut last_error = None;
-    for repo in repos {
-        match list_github_release_assets(repo).await {
-            Ok(assets) => {
-                if let Some(url) = match_portable_zip_asset(&tool, &assets) {
-                    download_url = Some(url);
-                    break;
-                }
-            }
-            Err(err) => {
-                last_error = Some(err);
-            }
-        }
-    }
-    let download_url = download_url.ok_or_else(|| {
-        last_error.unwrap_or_else(|| format!("未找到适用于 Windows x64 的 {tool} 便携压缩包"))
-    })?;
+    let assets = list_github_release_assets(repo).await?;
+    let download_url = match_portable_zip_asset(&tool, &assets)
+        .ok_or_else(|| format!("未找到适用于 Windows x64 的 {tool} 便携压缩包"))?;
 
     let data_dir = app_data_dir();
     let staging = tempfile::tempdir_in(&data_dir).map_err(|e| e.to_string())?;
@@ -334,6 +319,12 @@ pub async fn download_tool(
     let mut file = fs::File::create(&archive_path).map_err(|e| e.to_string())?;
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let emit_stage = |stage: &str, downloaded: u64| {
+        let _ = app.emit(
+            "tool:download-progress",
+            DownloadProgress { tool: tool.clone(), downloaded, total, stage: stage.to_string() },
+        );
+    };
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("下载中断：{}", e.without_url()))?;
@@ -341,28 +332,12 @@ pub async fn download_tool(
         downloaded += bytes.len() as u64;
         if last_emit.elapsed() >= Duration::from_millis(100) || total.is_some_and(|t| downloaded >= t) {
             last_emit = Instant::now();
-            let _ = app.emit(
-                "tool:download-progress",
-                DownloadProgress {
-                    tool: tool.clone(),
-                    downloaded,
-                    total,
-                    stage: "downloading".to_string(),
-                },
-            );
+            emit_stage("downloading", downloaded);
         }
     }
     drop(file);
 
-    let _ = app.emit(
-        "tool:download-progress",
-        DownloadProgress {
-            tool: tool.clone(),
-            downloaded,
-            total,
-            stage: "extracting".to_string(),
-        },
-    );
+    emit_stage("extracting", downloaded);
 
     let tools_dir = data_dir.join("tools").join(&tool);
     let target_exe_owned = target_exe.to_string();
@@ -384,24 +359,11 @@ pub async fn download_tool(
 
     {
         let mut cfg = cfg_state.0.lock().map_err(|e| e.to_string())?;
-        if tool == "apollo" {
-            cfg.tools.apollo_path = Some(exe_path.clone());
-        } else {
-            cfg.tools.moonlight_path = Some(exe_path.clone());
-        }
+        cfg.tools.moonlight_path = Some(exe_path.clone());
         save_config_to_disk(&cfg)?;
     }
 
-    let _ = app.emit(
-        "tool:download-progress",
-        DownloadProgress {
-            tool,
-            downloaded,
-            total,
-            stage: "done".to_string(),
-        },
-    );
-
+    emit_stage("done", downloaded);
     Ok(exe_path)
 }
 
