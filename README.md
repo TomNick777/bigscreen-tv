@@ -42,19 +42,17 @@
 - **自动扫描与自定义**：自动读取 Windows 注册表与 Steam 库中的已安装游戏，支持添加/编辑自定义 EXE 游戏（含封面与启动参数）、收藏与排序并记录最近游玩历史。
 - **进程守护与自动回切**：启动游戏后自动切换为手柄直通模式并持续追踪进程状态；游戏退出时自动恢复 UI 导航模式并重新聚焦 BigScreen TV 主窗口。
 
-### 5. 游戏串流
-- 集成 **Moonlight** 串流管理：支持配置多台串流主机、**Wake-on-LAN** 远程唤醒与主机在线状态检测。
-- 支持拉取远程主机应用列表，并自定义串流分辨率、帧率（FPS）与码率（kbps）。
-- 从首页或串流页启动时会显示连接阶段。失败后可查看排查提示和可用的 Moonlight 日志，并直接重试同一主机和应用。
-- 两台 Windows 电脑安装 Tailscale 并加入同一网络后，在 BigScreen TV 的串流页分别开启「跨网串流」。选择发现的设备，首次在主机上确认，即可自动配对和启动。设备列表显示局域网或 Tailscale 的直连、中继状态。Tailscale 负责跨网传输，路由器无需做端口转发。
-- 同一台已互信主机有局域网和 Tailscale 地址时，客户端先探测局域网。250 毫秒内没有答复时，同时探测 Tailscale。完成主机身份和权限检查后才在选中的路径上配对或开播。
-- Moonlight 报告串流握手超时或收不到起播视频时，BigScreen 可尝试一次其他已互信地址。已有备用地址时，切换会在外部端口诊断完成前开始，并在重新核验主机权限后沿用已有配对。
-- Windows 串流起播或自动重连时会按连接类型设置自动画质。局域网和 Tailscale 直连按屏幕适配。使用中继时，自动档最高为 720p、60 FPS、8 Mbps。连接类型暂时未知时，Tailscale 自动档最高为 1080p、60 FPS、12 Mbps。各项手动设置继续生效。
-- iPhone 使用 [Moonlight Game Streaming](https://apps.apple.com/app/moonlight-game-streaming/id1000551566) 接收画面。在 Windows 主机启动本机串流，打开「串流 → 配对 iPhone」，在 Moonlight 添加面板显示的地址，再在 BigScreen TV 输入四位 PIN。跨网时两端连接同一 Tailscale 网络，蜂窝网络优先使用面板显示的 IPv6 地址。首次开启跨网串流时，若主机已启动，请重启一次本机串流。如果 Moonlight 要求在局域网添加主机，先在同一 Wi-Fi 配对，再添加跨网地址。
+### 5. 游戏串流与多机互信
+- **托管串流主机与一键开播**：内置托管 **Apollo** 主机引擎与 **Moonlight** 客户端（随安装包分发），在串流页开启「允许被串流」即可自动配置本机主机环境与防火墙；支持一键串流虚拟桌面，或在「串流 → 查看应用」中选择「当前屏幕（`Current Display`）」直接串流主机正在显示的画面。
+- **局域网发现、mTLS 互信与配置同步**：通过 mDNS 自动发现局域网内其他 BigScreen TV 设备，基于自签名证书与 mTLS 双向认证建立互信；支持完整互信（自动同步共享影视源与设置）或仅授权串流的「仅串流」模式，也支持手动添加主机、**Wake-on-LAN** 远程唤醒、在线检测与自定义分辨率、帧率（FPS）及码率（kbps）。
+- **连接阶段反馈与断线自动恢复**：从首页或串流页启动时会实时显示连接阶段，失败后可查看排查提示与可用 Moonlight 日志并直接重试；已建立的串流遇传输中断或主机引擎退出时会自动等待恢复并重连一次。
+- **Tailscale 跨网串流**：两台 Windows 电脑安装 Tailscale 并加入同一网络后，在 BigScreen TV 的串流页分别开启「跨网串流」。选择发现的设备，首次在主机上确认，即可自动配对和启动。设备列表显示局域网或 Tailscale 的直连、中继状态。Tailscale 负责跨网传输，路由器无需做端口转发。
+- **智能多路径探测与画质自适应**：同一台已互信主机同时存在局域网和 Tailscale 地址时，客户端先探测局域网，250 毫秒内无答复则并行探测 Tailscale，并在核验主机身份与权限后开播；起播超时或无视频时可自动切换备用已互信地址并沿用已有配对。自动画质档在局域网与 Tailscale 直连下按屏幕适配，中继时最高 720p / 60 FPS / 8 Mbps，连接类型暂未知时 Tailscale 最高 1080p / 60 FPS / 12 Mbps（手动设置始终生效）。
+- **iPhone 串流配对**：iPhone 使用 [Moonlight Game Streaming](https://apps.apple.com/app/moonlight-game-streaming/id1000551566) 接收画面。在 Windows 主机启动本机串流，打开「串流 → 配对 iPhone」，在 Moonlight 添加面板显示的地址，再在 BigScreen TV 输入四位 PIN。跨网时两端连接同一 Tailscale 网络，蜂窝网络优先使用面板显示的 IPv6 地址。首次开启跨网串流时，若主机已启动，请重启一次本机串流。如果 Moonlight 要求在局域网添加主机，先在同一 Wi-Fi 配对，再添加跨网地址。
 
 ### 6. 本地与 NAS 影视中心
 - **多源聚合**：支持连接 **Jellyfin / Emby / Plex** 媒体服务器，以及直接挂载 **SMB / WebDAV** 网络共享目录。
-- **自动刮削与详情页**：后台自动扫描共享目录并结合 TMDB API 刮削影视海报、背景图与剧集详情。SMB 剧集缺少可用剧照时，可通过 FFmpeg 自动抽帧。详情页显示媒体服务器提供的分辨率，或通过 FFprobe 读取共享文件的分辨率。
+- **自动刮削与手动校正**：后台自动扫描共享目录并结合 TMDB API 刮削影视海报、背景图与剧集详情，支持在详情页手动搜索修正匹配结果。SMB 剧集缺少可用剧照时，可通过 FFmpeg 自动抽帧。详情页显示媒体服务器提供的分辨率，或通过 FFprobe 读取共享文件的分辨率。
 - **内置播放器**：随安装包分发的 libVLC 支持播放本地或网络视频。手柄 X、Y 打开字幕和音轨列表，选择会按剧集或影片记住。长按方向键可以加速定位。看剧时按 LT 打开选集，左右切季，上下选集，按 A 播放。RT 跳过已有标记的片头或片尾。自动连播默认开启，播完有 5 秒倒计时，按 B 可取消本次连播。
 
 ### 7. 在线视频（Bilibili）
@@ -128,6 +126,9 @@ pnpm tauri dev
 # 仅构建并校验前端 TypeScript
 pnpm build
 
+# 运行 Rust 单元测试与控制面集成测试
+cargo test --manifest-path src-tauri/Cargo.toml
+
 # 打包 Windows 安装包
 pnpm tauri build
 
@@ -142,36 +143,48 @@ pnpm install:desktop
 ## 技术栈与项目结构
 
 - **前端**：React 18、TypeScript、Vite 5、Lucide Icons、`qrcode.react`
-- **后端（Rust / Tauri 2）**：`gilrs`（手柄）、`windows`（Win32 显示/音频/进程/模拟输入）、`axum`（手机遥控服务）、`reqwest` / `roxmltree`（媒体服务器与 TMDB 刮削）、`tauri-plugin-updater`
+- **后端（Rust / Tauri 2）**：`gilrs`（手柄）、`windows`（Win32 显示/音频/进程/模拟输入）、`axum`（手机遥控、mTLS 节点服务与验收控制面）、`rustls` / `rcgen` / `mdns-sd`（局域网设备发现与双向认证）、`libloading`（libVLC 播放引擎）、`reqwest` / `roxmltree`（媒体服务器与 TMDB 刮削）、`tauri-plugin-updater`
 
 ```text
 ├── src/                        # React 前端源码
-│   ├── api/                    # Tauri IPC 调用封装
-│   ├── hooks/                  # 手柄/键鼠输入、二次导航、串流与自动更新 Hooks
+│   ├── api/                    # Tauri IPC 调用封装与缓存
+│   ├── hooks/                  # 手柄/键鼠输入、二次导航、二次确认、串流与自动更新 Hooks
 │   ├── overlay/                # 全局透明浮层控制中心 (overlay.html)
-│   ├── styles/                 # 客厅大屏与手机遥控主题样式
+│   ├── styles/                 # 客厅大屏与手机遥控样式
 │   ├── utils/                  # 空间焦点导航、音效、影视库与活动记录
-│   ├── views/                  # 首页、游戏、串流、影视、详情页、B站、设置与手机配对页面
+│   ├── views/                  # 首页、游戏、串流、iPhone 配对、影视、手动刮削、详情页、B站、设置与手机配对页面
 │   └── mobileRemote.tsx        # 手机扫码遥控页面 (mobile-remote.html)
 ├── src-tauri/                  # Tauri / Rust 后端源码
 │   ├── src/
 │   │   ├── config.rs           # 配置读写与多端合并
 │   │   ├── gamepad.rs          # 手柄监听与多模式键鼠模拟
 │   │   ├── games.rs            # Steam / 自定义游戏扫描与进程守护
-│   │   ├── streaming.rs        # Moonlight 串流与 Wake-on-LAN
+│   │   ├── host_engine.rs      # 托管 Apollo 串流主机引擎与防火墙配置
+│   │   ├── streaming.rs        # Moonlight 串流、自动重连与 Wake-on-LAN
+│   │   ├── peer.rs             # mDNS 发现、设备互信、权限校验与配置同步
+│   │   ├── peer_tls.rs         # 自签名证书与 mTLS 双向认证
+│   │   ├── tailscale.rs        # Tailscale 状态检测与跨网节点发现
 │   │   ├── media_server.rs     # Jellyfin / Emby / Plex 客户端
 │   │   ├── nas_media.rs        # SMB / WebDAV 浏览与 WebDAV 播放转发
-│   │   ├── media_player.rs     # 内置播放窗口、会话与续播记录
+│   │   ├── smb_connection.rs   # SMB 会话复用与连接管理
 │   │   ├── smb_library.rs      # 网络共享媒体扫描与抽帧
-│   │   ├── media_scrape.rs     # 后台媒体刮削调度
+│   │   ├── media_player.rs     # 内置播放会话、音轨/字幕记忆与续播记录
+│   │   ├── libvlc_engine.rs    # libVLC 播放引擎绑定
+│   │   ├── media_scrape.rs     # 后台媒体刮削调度与手动匹配
 │   │   ├── media_artwork.rs    # TMDB 海报查找与缓存
 │   │   ├── media_details.rs    # 影视与剧集详情解析
 │   │   ├── mobile_remote.rs    # 局域网手机扫码遥控服务
 │   │   ├── web_viewer.rs       # Bilibili 信息流与内嵌网页查看器
-│   │   ├── tools_manager.rs    # Moonlight 检测与下载
-│   │   └── windows_sys.rs      # 显示器、音频、音量、电源与浮层管理
+│   │   ├── tools_manager.rs    # Moonlight / Apollo 工具检测与下载
+│   │   ├── windows_sys.rs      # 显示器、音频、音量、电源与浮层管理
+│   │   └── acceptance.rs       # 隔离验收模式与本地控制面接口
 │   └── tauri.conf.json         # Tauri 窗口、打包与更新配置
-├── scripts/install-desktop.ps1 # 本机 NSIS 打包与桌面快捷方式安装验证脚本
+├── scripts/                    # 构建打包、本机安装与自动化验收脚本
+│   ├── install-desktop.ps1     # 本机 NSIS 打包与桌面快捷方式安装验证
+│   ├── prepare-player.ps1      # 准备内置 libVLC 播放组件
+│   ├── prepare-streaming.ps1   # 准备内置 Moonlight / Apollo 组件
+│   ├── AcceptanceCommon.ps1    # 验收脚本公共模块（Win32/截帧/节点互信）
+│   └── acceptance-*.ps1        # 桌面、本机回环与跨机局域网/Tailscale 验收脚本
 └── RELEASE.md                  # Windows 签名发布与自动更新指南
 ```
 
